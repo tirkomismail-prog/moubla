@@ -5,23 +5,26 @@
 // refreshes each frame took), draw calls and triangles as a table and as
 // JSON to send back to the developer.
 // bench.html?parts: only the breakdown of the medium preset;
-// bench.html?corpses: the same battle with half the soldiers fallen.
+// bench.html?corpses: the same battle with half the soldiers fallen;
+// bench.html?melee, ?falls, ?duel, ?balance: the measurements of stage 4.6
+// (benchmodes.js).
 import * as THREE from 'three';
 import { mulberry32, nameSeed } from './core/rng.js';
 import { AutoResolution } from './battle/autores.js';
 import { textureMemory } from './battle/bc.js';
+import { MODES, runMode } from './benchmodes.js';
 
 // the commit the game was built on (tools/build.mjs)
-const BUILD = typeof __BUILD__ !== 'undefined' ? __BUILD__ : 'dev';
-const ARMY = {
+export const BUILD = typeof __BUILD__ !== 'undefined' ? __BUILD__ : 'dev';
+export const ARMY = {
   allies: [['velmar_sergeant', 30], ['velmar_crossbow', 15], ['velmar_knight', 25]],
   enemies: [['nord_veteran', 40], ['nord_archer', 15], ['kag_horse_archer', 25]],
 };
 const PRESETS = ['low', 'medium', 'high'];
-const BATTLE_SEED = 20261004;
+export const BATTLE_SEED = 20261004;
 const HEIGHTS = [720, 900, 1080];
-const WARMUP = 4; // seconds before measuring after each change
-const MEASURE = 10; // seconds of measurement per case
+export const WARMUP = 4; // seconds before measuring after each change
+export const MEASURE = 10; // seconds of measurement per case
 
 // Where the frame time of the medium preset goes: the same battle with one
 // part left out at a time
@@ -234,7 +237,7 @@ const STILL_PARTS = {
   },
 };
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+export const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
@@ -243,7 +246,7 @@ function percentile(sorted, p) {
 
 // The intervals (ms) between `n` animation frames, by their own timestamps
 // (requestAnimationFrame's: the display's refreshes they were drawn for)
-function frameStamps(n) {
+export function frameStamps(n) {
   return new Promise((resolve) => {
     const out = [];
     let last = null;
@@ -260,7 +263,7 @@ function frameStamps(n) {
 // The display's refresh period (ms) from the intervals between frames: a
 // frame is shown at a refresh, so they come at its multiples; the shortest
 // of them that are not rare
-function refreshOf(intervals) {
+export function refreshOf(intervals) {
   const sorted = intervals.filter((d) => d > 2).sort((a, b) => a - b);
   if (sorted.length < 10) return null;
   const low = percentile(sorted, 0.1);
@@ -270,7 +273,7 @@ function refreshOf(intervals) {
 // The share of frames that took 1, 2, 3 and 4 or more of the display's
 // refreshes (`refresh` ms): two refreshes are 30 frames a second on a 60 Hz
 // screen, three a visible hitch
-function pacing(intervals, refresh) {
+export function pacing(intervals, refresh) {
   if (!refresh || !intervals.length) return null;
   const n = [0, 0, 0, 0];
   for (const d of intervals) n[Math.min(4, Math.max(1, Math.round(d / refresh))) - 1]++;
@@ -332,7 +335,7 @@ function soldierShaders(renderer) {
 // A fixed piece of JavaScript work, timed: how fast the processor runs right
 // now (a hot laptop or one in power saving mode runs it slower), so that
 // runs on different days can be compared. Best of three, in milliseconds.
-function calibrate() {
+export function calibrate() {
   let best = Infinity;
   for (let k = 0; k < 3; k++) {
     const t0 = performance.now();
@@ -388,24 +391,36 @@ function gpuTimer(renderer) {
   };
 }
 
-function panel() {
+export function panel() {
   const el = document.createElement('div');
   el.style.cssText = 'position:fixed;left:12px;top:12px;z-index:100;max-width:min(760px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;background:rgba(20,16,12,.88);color:#f3e9d2;font:14px/1.45 system-ui,sans-serif;padding:12px 16px;border-radius:8px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
   document.body.append(el);
   return el;
 }
 
+// what counts as in an attack (the share of the living in one: the rows'
+// attackShare)
+export const ATTACKING = new Set(['windup', 'hold', 'swing', 'recover']);
+
 // Measure the running battle for `seconds` of visible frames: frame
-// intervals, CPU time of battle.frame(), draw calls, triangles. (Not in
+// intervals, CPU time of battle.frame(), of its simulation (stepMs) and of
+// posing (animMs), the share of the living in an attack, draw calls,
+// triangles. (Not in
 // the result's JSON: `stamps`, the intervals between the frames' own
 // timestamps, for their pacing once the display's refresh is known; `span`,
 // when the measured frames began and ended.)
-function measure(game, seconds, timeGpu = true) {
+export function measure(game, seconds, timeGpu = true) {
   return new Promise((resolve) => {
     const battle = game.battle;
     const frames = [];
     const cpu = [];
     const anim = [];
+    const stepT = [];
+    // living soldiers summed over the frames, and of them in an attack (and
+    // in a swing)
+    let living = 0;
+    let attacking = 0;
+    let swinging = 0;
     // how many soldiers (living, fallen) are at each level of detail, summed
     // over the frames
     const lods = { alive: [0, 0, 0, 0], dead: [0, 0, 0, 0] };
@@ -426,7 +441,14 @@ function measure(game, seconds, timeGpu = true) {
       if (gpu) gpu.end();
       cpu.push(performance.now() - t0);
       if (battle.animMs != null) anim.push(battle.animMs);
-      for (const a of battle.agents) if (a.body && a.body.lodLevel >= 0) lods[a.alive ? 'alive' : 'dead'][a.body.lodLevel]++;
+      if (battle.stepMs != null) stepT.push(battle.stepMs);
+      for (const a of battle.agents) {
+        if (a.body && a.body.lodLevel >= 0) lods[a.alive ? 'alive' : 'dead'][a.body.lodLevel]++;
+        if (!a.alive) continue;
+        living++;
+        if (ATTACKING.has(a.action.s)) attacking++;
+        if (a.action.s === 'swing') swinging++;
+      }
       calls += info.render.calls;
       tris += info.render.triangles;
       n++;
@@ -476,6 +498,12 @@ function measure(game, seconds, timeGpu = true) {
           cpuP90: +percentile(cpuSorted, 0.9).toFixed(1),
           // (of it: posing the soldiers, battle.js frame)
           animMs: anim.length ? +percentile([...anim].sort((a, b) => a - b), 0.5).toFixed(2) : null,
+          // (and of the simulation's steps, Battle.step, battle.js frame)
+          stepMs: stepT.length ? +percentile([...stepT].sort((a, b) => a - b), 0.5).toFixed(2) : null,
+          // the share of the living in an attack (ATTACKING) and in a swing,
+          // over the frames
+          attackShare: +(attacking / Math.max(1, living)).toFixed(3),
+          swingShare: +(swinging / Math.max(1, living)).toFixed(3),
           gpuP50: gpuSorted.length ? +percentile(gpuSorted, 0.5).toFixed(1) : null,
           gpuP90: gpuSorted.length ? +percentile(gpuSorted, 0.9).toFixed(1) : null,
           calls: Math.round(calls / Math.max(1, n)),
@@ -544,7 +572,7 @@ function watchAutoRes(auto) {
 
 // the camera 30 m from the middle of the armies, 9 m up, looking at it from
 // `angle`
-function viewAt(battle, angle) {
+export function viewAt(battle, angle) {
   let cx = 0;
   let cz = 0;
   let k = 0;
@@ -564,8 +592,8 @@ function viewAt(battle, angle) {
 // Circle the middle of the armies, ORBIT_STEP radians every 33 ms; `angle`
 // where the camera is on the circle (set: it goes there now)
 const ORBIT_STEP = 0.012;
-const ORBIT_SPEED = ORBIT_STEP / 0.033; // radians a second
-function orbit(battle) {
+export const ORBIT_SPEED = ORBIT_STEP / 0.033; // radians a second
+export function orbit(battle) {
   let angle = 0;
   const timer = setInterval(() => {
     if (!battle.agents) return;
@@ -588,7 +616,7 @@ function orbit(battle) {
 // soldier, 2 m up, a little to his right, looking the way he faces; on the
 // living foot soldier nearest the middle of the armies (picked again when
 // he falls). The soldiers up close at their full level of detail.
-function closeView(battle) {
+export function closeView(battle) {
   let who = battle.benchClose;
   if (!who || !who.alive) {
     const alive = battle.agents.filter((a) => a.alive);
@@ -612,7 +640,7 @@ function closeView(battle) {
   battle.debugCam = { x: who.pos.x - fx * 3.1 - fz * 0.45, y: y + 2, z: who.pos.z - fz * 3.1 + fx * 0.45, tx: who.pos.x + fx * 4, ty: y + 1.2, tz: who.pos.z + fz * 4 };
 }
 
-function follow(battle) {
+export function follow(battle) {
   battle.benchClose = null;
   closeView(battle);
   const timer = setInterval(() => battle.agents && closeView(battle), 33);
@@ -693,7 +721,12 @@ export async function stillBreakdown(battle, show, { parts = Object.keys(STILL_P
   return out;
 }
 
-async function startBattle(game, preset, fallen = false) {
+// A field battle of `army` (each soldier from his own stream: armySeed;
+// the same field, trees and ranks in every run, the battle itself then going
+// as fast as the frames come), the HUD hidden, nobody dying unless `realHp`
+// (the load the same through the whole run). `opened(b)`: before it starts.
+// (The benchmark's, and benchmodes.js's.)
+export async function openBattle(game, { preset, army = ARMY, armySeed = BATTLE_SEED, realHp = false, opened = null }) {
   if (game.battle) {
     game.battle.finish('retreat');
     await wait(300);
@@ -701,27 +734,77 @@ async function startBattle(game, preset, fallen = false) {
   }
   game.settings.graphics = preset;
   game.settings.battleSize = 200;
-  // the same field, trees and ranks in every run (the battle itself then
-  // goes as fast as the frames come); each soldier from a stream of his own
-  // (Battle.seedSoldier), the same men in a build that makes more or fewer
-  // objects for them (as stage 4.5's bowstrings): to compare builds
+  // each soldier from a stream of his own (Battle.seedSoldier), the same men
+  // in a build that makes more or fewer objects for them (as stage 4.5's
+  // bowstrings): to compare builds
   const random = Math.random;
-  Math.random = mulberry32(BATTLE_SEED);
+  Math.random = mulberry32(armySeed);
   try {
-    game.debugBattle('field', { terrain: 'plains', hour: 14, armySeed: BATTLE_SEED, ...ARMY });
+    game.debugBattle('field', { terrain: 'plains', hour: 14, armySeed, ...army });
   } finally {
     Math.random = random;
   }
   const b = game.battle;
-  // (before its first frame compiles the programs)
-  watchShaders(b.renderer);
+  if (opened) opened(b);
   b.debugStart();
   b.hud.root.style.display = 'none';
-  // nobody dies: the load stays the same through the whole run
-  for (const a of b.agents) {
-    a.hp = a.maxHp = 1e6;
-    if (a.horse) a.horse.hp = a.horse.maxHp = 1e6;
+  if (!realHp) {
+    for (const a of b.agents) {
+      a.hp = a.maxHp = 1e6;
+      if (a.horse) a.horse.hp = a.horse.maxHp = 1e6;
+    }
   }
+  return b;
+}
+
+// What the run was made on: the GPU, the browser, the screen, the display's
+// refresh (`refresh` ms), the processor's cores, the models' textures and
+// two of the browser's extensions. (The benchmark's, and benchmodes.js's.)
+export async function deviceInfo(renderer, refresh) {
+  const gl = renderer.getContext();
+  return {
+    gpu: gpuName(renderer),
+    userAgent: navigator.userAgent,
+    // (the full version, where the browser tells it)
+    browser: await browserVersion(),
+    screen: `${screen.width}x${screen.height}`,
+    window: `${window.innerWidth}x${window.innerHeight}`,
+    devicePixelRatio: window.devicePixelRatio,
+    refreshMs: refresh && +refresh.toFixed(2),
+    cores: navigator.hardwareConcurrency,
+    // the models' texture layers: video memory, how many compressed
+    textures: textureMemory(),
+    // whether the browser can draw with the first vertex as the
+    // provoking one (WEBGL_provoking_vertex: flat varyings without
+    // ANGLE's geometry shader on Direct3D 11), and show the shaders'
+    // translations (WEBGL_debug_shaders, soldierShaders)
+    provokingVertex: !!gl.getExtension('WEBGL_provoking_vertex'),
+    debugShaders: !!gl.getExtension('WEBGL_debug_shaders'),
+  };
+}
+
+// The finished run in the panel `out`: `html` (what it came to), then the
+// report as JSON to copy and send; window.__benchReport (what
+// tools/measure/bench.cjs saves). (The benchmark's, and benchmodes.js's.)
+export function resultPanel(out, html, report) {
+  out.innerHTML = `${html}
+    <textarea readonly style="width:100%;height:140px;font:12px monospace">${JSON.stringify(report)}</textarea>
+    <button id="bench-copy" style="margin-top:6px;padding:6px 14px">Копіювати JSON</button>`;
+  const ta = out.querySelector('textarea');
+  out.querySelector('#bench-copy').onclick = () => {
+    ta.select();
+    try {
+      navigator.clipboard.writeText(ta.value);
+    } catch {
+      document.execCommand('copy');
+    }
+  };
+  window.__benchReport = report;
+}
+
+async function startBattle(game, preset, fallen = false) {
+  // (before its first frame compiles the programs)
+  const b = await openBattle(game, { preset, opened: (battle) => watchShaders(battle.renderer) });
   // bring the armies into contact before measuring
   b.debugSimulate(9);
   // bench.html?corpses: every second soldier falls, the camera behind a
@@ -767,6 +850,10 @@ async function autoCase(game, battle) {
 }
 
 export async function runBenchmark(game) {
+  // bench.html?melee, ?falls, ?duel, ?balance (benchmodes.js)
+  const params = new URLSearchParams(location.search);
+  const mode = MODES.find((m) => params.has(m));
+  if (mode) return runMode(game, mode, params);
   // bench.html?parts: only the breakdown of the medium preset
   const partsOnly = /[?&]parts\b/.test(location.search);
   // bench.html?corpses: the medium preset with half the soldiers fallen
@@ -803,28 +890,7 @@ export async function runBenchmark(game) {
   for (const preset of presets) {
     const battle = await startBattle(game, preset, corpsesOnly);
     const cam = orbit(battle);
-    if (!device) {
-      const gl = battle.renderer.getContext();
-      device = {
-        gpu: gpuName(battle.renderer),
-        userAgent: navigator.userAgent,
-        // (the full version, where the browser tells it)
-        browser: await browserVersion(),
-        screen: `${screen.width}x${screen.height}`,
-        window: `${window.innerWidth}x${window.innerHeight}`,
-        devicePixelRatio: window.devicePixelRatio,
-        refreshMs: refresh && +refresh.toFixed(2),
-        cores: navigator.hardwareConcurrency,
-        // the models' texture layers: video memory, how many compressed
-        textures: textureMemory(),
-        // whether the browser can draw with the first vertex as the
-        // provoking one (WEBGL_provoking_vertex: flat varyings without
-        // ANGLE's geometry shader on Direct3D 11), and show the shaders'
-        // translations (WEBGL_debug_shaders, soldierShaders)
-        provokingVertex: !!gl.getExtension('WEBGL_provoking_vertex'),
-        debugShaders: !!gl.getExtension('WEBGL_debug_shaders'),
-      };
-    }
+    if (!device) device = await deviceInfo(battle.renderer, refresh);
     for (const h of heights) {
       battle.setRenderHeight(h);
       out.innerHTML = `<b>Бенчмарк битви</b><br>Графіка: ${preset}, роздільність: ${h}p… (${++fixedRows} з ${presets.length * heights.length})`;
@@ -901,13 +967,15 @@ export async function runBenchmark(game) {
   // animMs the CPU ms of posing, lods how many soldiers (living, fallen) at
   // each level of detail, buffer the drawing buffer's size, pacing the
   // share of frames that took 1, 2, 3, 4+ of the display's refreshes
-  // (device.refreshMs), autores what the automatic resolution did (auto
+  // (device.refreshMs), stepMs the CPU ms of the simulation's steps,
+  // attackShare (swingShare) the share of the living in an attack (in a
+  // swing: ATTACKING), autores what the automatic resolution did (auto
   // rows); breakdownArc: where on the orbit every part of the breakdown was
   // measured; fallen: half the soldiers fallen (?corpses)
   const report = { date: new Date().toISOString(), build: BUILD, device, calibMs: calib, army: ARMY, fallen: corpsesOnly, results, breakdown, breakdownArc, still, stillClose };
   const share = (p) => (p ? p.map((k) => Math.round(k * 100)).join('/') : '–');
   const rows = results
-    .map((r) => `<tr><td>${r.preset}</td><td>${r.height === 'auto' ? `авто ×${+r.scale.toFixed(2)}` : `${r.height}p`}${r.view === 'close' ? ', ближче' : ''}</td><td><b>${r.fps}</b></td><td>${r.p50}</td><td>${r.p90}</td><td>${share(r.pacing)}</td><td>${r.cpuP50}</td><td>${r.animMs ?? '–'}</td><td>${r.gpuP50 ?? '–'}</td><td>${r.calls}</td><td>${(r.triangles / 1e6).toFixed(2)}M</td></tr>`)
+    .map((r) => `<tr><td>${r.preset}</td><td>${r.height === 'auto' ? `авто ×${+r.scale.toFixed(2)}` : `${r.height}p`}${r.view === 'close' ? ', ближче' : ''}</td><td><b>${r.fps}</b></td><td>${r.p50}</td><td>${r.p90}</td><td>${share(r.pacing)}</td><td>${r.cpuP50}</td><td>${r.animMs ?? '–'}</td><td>${r.stepMs ?? '–'}</td><td>${Math.round(r.attackShare * 100)}</td><td>${r.gpuP50 ?? '–'}</td><td>${r.calls}</td><td>${(r.triangles / 1e6).toFixed(2)}M</td></tr>`)
     .join('');
   const breakdownRows = Object.entries(breakdown)
     .map(([name, r]) => `<tr><td>${PART_NAMES[name]}</td><td><b>${r.fps}</b></td><td>${r.cpuP50}</td><td>${r.gpuP50 ?? '–'}</td><td>${(r.triangles / 1e6).toFixed(2)}M</td></tr>`)
@@ -922,11 +990,11 @@ export async function runBenchmark(game) {
     </table>` : '';
   // the processor slower at the end than at the start: it got hot
   const hot = calib[1] > calib[0] * 1.25;
-  out.innerHTML = `<b>Готово.</b> Скопіюйте JSON нижче й надішліть його.<br>
+  resultPanel(out, `<b>Готово.</b> Скопіюйте JSON нижче й надішліть його.<br>
     <small>Версія ${BUILD}; ${device.gpu}; екран оновлюється кожні ${device.refreshMs ?? '?'} мс; тест процесора: ${calib.join(' / ')} мс${hot ? ' — <b>під кінець процесор сповільнився (перегрів чи режим економії): числа занижені</b>' : ''}</small>
     ${corpsesOnly ? '<br><small>Половина воїнів полягла (bench.html?corpses).</small>' : ''}
     <table style="border-collapse:collapse;margin:8px 0;width:100%" cellpadding="3">
-      <tr style="text-align:left;border-bottom:1px solid #8a7"><th>Графіка</th><th>Висота</th><th>FPS</th><th>кадр p50, мс</th><th>p90, мс</th><th>кадри в 1/2/3/4+ оновлення екрана, %</th><th>CPU, мс</th><th>пози, мс</th><th>GPU, мс</th><th>виклики</th><th>трикутники</th></tr>
+      <tr style="text-align:left;border-bottom:1px solid #8a7"><th>Графіка</th><th>Висота</th><th>FPS</th><th>кадр p50, мс</th><th>p90, мс</th><th>кадри в 1/2/3/4+ оновлення екрана, %</th><th>CPU, мс</th><th>пози, мс</th><th>крок, мс</th><th>в атаці, %</th><th>GPU, мс</th><th>виклики</th><th>трикутники</th></tr>
       ${rows}
     </table>
     ${breakdownRows ? `<small>Середня графіка, ${BREAKDOWN.height}p, без однієї частини (кожна на тій самій дузі обльоту):</small>
@@ -935,18 +1003,6 @@ export async function runBenchmark(game) {
       ${breakdownRows}
     </table>` : ''}
     ${stillTable(still, `Нерухомі кадри, ${BREAKDOWN.height}p: GPU без однієї частини і скільки це економить:`)}
-    ${stillTable(stillClose, `Те саме з-за спини воїна в бою, як у гравця:`)}
-    <textarea readonly style="width:100%;height:140px;font:12px monospace">${JSON.stringify(report)}</textarea>
-    <button id="bench-copy" style="margin-top:6px;padding:6px 14px">Копіювати JSON</button>`;
-  const ta = out.querySelector('textarea');
-  out.querySelector('#bench-copy').onclick = () => {
-    ta.select();
-    try {
-      navigator.clipboard.writeText(ta.value);
-    } catch {
-      document.execCommand('copy');
-    }
-  };
-  window.__benchReport = report;
+    ${stillTable(stillClose, `Те саме з-за спини воїна в бою, як у гравця:`)}`, report);
   return report;
 }

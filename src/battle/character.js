@@ -1230,7 +1230,6 @@ export class SkinnedHuman {
   }
 
   update(agent, dt) {
-    const r = agent.rig;
     const d2 = this.updateLod(agent.battle.camera, agent.pos);
     // animation level of detail: distant soldiers are posed less often
     this.pending += dt;
@@ -1244,10 +1243,22 @@ export class SkinnedHuman {
     this.posedOnce = true;
     dt = this.pending;
     this.pending = 0;
+    this.poseAt(agent, dt);
+  }
+
+  // Posed now, as he is this moment, whatever the level of detail of poses
+  // would do, and nothing moved on (the clips, their weights, the eased
+  // hands: dt 0). For a measurement of the pose at an exact moment of an
+  // action (bench.js), which sets the action's time, poses and puts it back.
+  poseNow(agent) {
+    this.poseAt(agent, 0);
+  }
+
+  poseAt(agent, dt) {
     // Pose in the soldier's own space, where its bones are (see
     // ownSpaceSkeleton): the pose rig's root stands at the origin meanwhile,
     // so that everything the pose code reads of the rig is in that space too.
-    const root = r.root;
+    const root = agent.rig.root;
     U.p.copy(root.position);
     U.q.copy(root.quaternion);
     U.toLocal.compose(U.p, U.q, U.one).invert();

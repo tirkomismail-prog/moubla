@@ -66,6 +66,14 @@ export class Battle {
     this.camTarget = null;
     this.teamAiT = 0;
     this.extraLosses = [new Map(), new Map()];
+    // a measurement's look at every melee hit check (benchmodes.js): called as
+    // probe(attacker, hit, dir) with what findMeleeTarget found (or null),
+    // before anything changes; nothing in the game reads it
+    this.probe = null;
+    // and at the camera (benchmodes.js): called as camProbe(pivot, dist)
+    // after updateCamera has put it, with the point it follows and how far
+    // behind it it wants to be; nothing in the game reads it
+    this.camProbe = null;
 
     this.gfx = gfxPreset(this.settings);
     setMaterialQuality(this.gfx.standard);
@@ -672,6 +680,7 @@ export class Battle {
     const w = att.weapon;
     const dir = att.action.dir;
     const hit = findMeleeTarget(this, att, w, dir);
+    if (this.probe) this.probe(att, hit, dir);
     if (!hit) return;
     const t = hit.target;
     if (!hit.horse && isBlocked(att, t, dir)) {
@@ -1218,6 +1227,7 @@ export class Battle {
     cam.lookAt(pivot.x + fx * 30 + rx, pivot.y + fy * 30 + 0.35, pivot.z + fz * 30 + rz);
     // shadows follow the camera focus
     this.env.follow(pivot, cam);
+    if (this.camProbe) this.camProbe(pivot, dist);
   }
 
   // ---- loose / dead horses -----------------------------------------------------------------------------
@@ -1267,9 +1277,14 @@ export class Battle {
 
   frame(dt) {
     dt = Math.min(dt, 0.05);
+    // (the processor's time of the simulation's steps: the benchmark reports
+    // it, as animMs below)
+    this.stepMs = 0;
     if (!this.paused && !this.ended) {
+      const t0 = performance.now();
       const steps = dt > 0.025 ? 2 : 1;
       for (let i = 0; i < steps && !this.ended; i++) this.step(dt / steps);
+      this.stepMs = performance.now() - t0;
     }
     if (this.ended) return; // disposed inside step()
     this.updateCamera(dt);

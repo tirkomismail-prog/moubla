@@ -1,0 +1,1303 @@
+// The measurements of stage 4.6 (docs/soldiers-plan.md, "Як перевіримо"),
+// the same before and after each of its steps:
+// - bench.html?melee: a foot melee of 75 on 75 where nobody dies: frame
+//   times (as the benchmark's rows), then the blows, feet and spines in
+//   simulated frames;
+// - bench.html?falls: the benchmark's army with its real hit points, riders
+//   killed in the saddle and horses killed under living riders at a steady
+//   rate: frame times, then the falls in simulated frames;
+// - bench.html?duel: one blow at a time, every weapon and direction, at the
+//   distances the AI fights at: where the blade is against the body;
+// - bench.html?balance(=N): N seeded foot battles of 65 on 65, simulated
+//   only: kills a minute, how long, hits, blocks and misses, who won.
+// Options: ?quick (short windows, to see that it works), ?seed=N (the
+// battle's stream: ?melee, ?falls, ?balance's first); ?melee&hp (with their
+// real hit points: the shares of hits, blocks and misses as they fight to
+// the death, 2 x 900 simulated frames, 60 s, or until the battle ends; no
+// frame times if it ended) and &frames=N (N simulated frames in each of
+// its two passes).
+// Math.random is a seeded stream (mulberry32) for the whole of each battle
+// (?melee, ?falls, ?balance): while the battle runs (its frames, the
+// simulated ones), the page's own between them (whatever else on the page
+// draws, a timer, does not take from the battle's), so that runs before and
+// after a change can be compared. Simulated at a fixed step (?balance and
+// the passes of ?melee and ?falls) a battle replays exactly in the same
+// build; the page's frames come as fast as they come. three.js draws from
+// it for every new object, so a build that makes more or fewer objects
+// replays differently: the spread between seeds is the tolerance.
+// The report is window.__benchReport (tools/measure/bench.cjs saves it).
+import * as THREE from 'three';
+import { mulberry32 } from './core/rng.js';
+import { wrapAngle } from './core/util.js';
+import { T, isBlocked } from './battle/combat.js';
+import { Agent } from './battle/agent.js';
+import { bladeOf, blowGauge, bodyOf, closest, gaps, handOf, horseParts, limbsOf, updateWorld } from './battle/gauge.js';
+import {
+  ARMY, ATTACKING, BATTLE_SEED, BUILD, MEASURE, ORBIT_SPEED, WARMUP,
+  calibrate, closeView, deviceInfo, follow, frameStamps, measure, openBattle as openField, orbit, pacing, panel, refreshOf, resultPanel, viewAt, wait,
+} from './bench.js';
+
+export const MODES = ['melee', 'falls', 'duel', 'balance'];
+
+// ?melee and ?balance: one-handers with shields, spears and two-handers on
+// both sides (velmar_sergeant: sword, mace or axe and a heater; footman:
+// sword or war spear and a kite; the sword sister: a greatsword; the Nord
+// veteran: axe, great axe or sword and a round shield (and throwing axes);
+// the huscarl: great axe, fine sword or axe; the Rodan spearman: a war
+// spear and a pavise)
+const MELEE_ARMY = {
+  allies: [['velmar_sergeant', 25], ['velmar_footman', 25], ['merc_sword_sister', 25]],
+  enemies: [['nord_veteran', 25], ['nord_huscarl', 25], ['rodan_trained_spearman', 25]],
+};
+const BALANCE_ARMY = {
+  allies: [['velmar_sergeant', 22], ['velmar_footman', 22], ['merc_sword_sister', 21]],
+  enemies: [['nord_veteran', 22], ['nord_huscarl', 22], ['rodan_trained_spearman', 21]],
+};
+const SEEDS = { melee: 46001, falls: 46101, balance: 46201 };
+// the simulated frames: as the game's at 30 frames a second (two steps)
+const SIM_DT = 1 / 30;
+// the soldiers posed every frame (character.js POSE_DIST[0])
+const NEAR = 17;
+// a foot on the ground: its sole lower than this (m) ...
+const PLANTED_H = 0.03;
+// ... and slower than this (m/s)
+const PLANTED_V = 0.3;
+// the pelvis on the ground: lower than this over it (m)
+const PELVIS_DOWN = 0.25;
+// how long a fall is followed (s), how long a rider who lost his horse
+const FALL_WATCH = 1.5;
+const THROWN_WATCH = 1.3;
+const DEATH_WATCH = 3;
+
+// ---- statistics --------------------------------------------------------------------------
+
+const r3 = (x) => (x == null || !Number.isFinite(x) ? null : +x.toFixed(3));
+export function stats(list) {
+  const s = list.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!s.length) return { n: 0 };
+  const q = (p) => r3(s[Math.min(s.length - 1, Math.round(p * (s.length - 1)))]);
+  return { n: s.length, p10: q(0.1), p50: q(0.5), p90: q(0.9), p95: q(0.95), max: r3(s[s.length - 1]), mean: r3(s.reduce((a, b) => a + b, 0) / s.length) };
+}
+const shareOf = (list, f) => (list.length ? r3(list.filter(f).length / list.length) : null);
+function spread(list) {
+  const s = list.filter(Number.isFinite);
+  if (!s.length) return { n: 0 };
+  const mean = s.reduce((a, b) => a + b, 0) / s.length;
+  const sd = Math.sqrt(s.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, s.length - 1));
+  return { n: s.length, mean: r3(mean), sd: r3(sd), min: r3(Math.min(...s)), max: r3(Math.max(...s)) };
+}
+const cm = (m) => (m == null ? '–' : Math.round(m * 100));
+// a number as the page writes it (a decimal comma, at most `digits` places)
+const num = (x, digits = 1) => (x == null || !Number.isFinite(x) ? '–' : x.toLocaleString('uk-UA', { maximumFractionDigits: digits, useGrouping: false }));
+
+// a row of frame times (bench.js measure), with how its frames were paced
+async function timedRow(game, ctx, seconds, fields) {
+  const r = await measure(game, seconds);
+  return { ...fields, ...r, pacing: pacing(r.stamps, ctx.refresh) };
+}
+
+// ---- the battle -----------------------------------------------------------------------------
+
+// A field battle of `army` (bench.js openBattle: each soldier from his own
+// stream, armySeed; the HUD hidden; nobody dies unless `realHp`); from then
+// on Math.random the stream `seed` while it runs (inStream: its frames, and
+// what the modes simulate). ctx.device: what the run is made on (bench.js
+// deviceInfo, and the drawing buffer's size).
+async function openBattle(game, ctx, { preset = 'medium', army, armySeed, realHp = false, seed = null }) {
+  const b = await openField(game, {
+    preset,
+    army,
+    armySeed,
+    realHp,
+    opened: seed == null ? null : (battle) => {
+      battle.benchStream = mulberry32(seed);
+      const frame = battle.frame;
+      battle.frame = (dt) => inStream(battle, () => frame.call(battle, dt), false);
+    },
+  });
+  if (!ctx.device) {
+    const gl = b.renderer.getContext();
+    ctx.device = { ...(await deviceInfo(b.renderer, ctx.refresh)), buffer: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}` };
+  }
+  return b;
+}
+
+// `fn` with Math.random the battle's own stream (openBattle), the one it
+// was put back after; `quiet`: no sounds meanwhile (the game's sounds are
+// let through or not by the wall clock, audio.js allow, and some draw from
+// Math.random: a simulation replays only without them)
+function inStream(b, fn, quiet = true) {
+  const random = Math.random;
+  if (b.benchStream) Math.random = b.benchStream;
+  if (quiet) b.sound = () => {};
+  try {
+    return fn();
+  } finally {
+    Math.random = random;
+    if (quiet) delete b.sound;
+  }
+}
+
+// The battle's frames without drawing (Battle.frame's simulation and
+// posing, as at 30 frames a second: two steps), the camera put where
+// `view` puts it first; the page's own loop stopped meanwhile (nothing drawn,
+// nothing moved but by these). Returns what gives the loop back.
+function simulateOnly(b) {
+  const frame = b.frame;
+  b.frame = () => {};
+  return () => {
+    delete b.frame;
+    if (b.frame !== frame) b.frame = frame;
+  };
+}
+function simFrame(b, view, dt = SIM_DT) {
+  const steps = dt > 0.025 ? 2 : 1;
+  for (let i = 0; i < steps && !b.ended; i++) b.step(dt / steps);
+  if (b.ended) return false;
+  if (view) view(dt);
+  b.updateCamera(dt);
+  b.camera.updateMatrixWorld();
+  b.animateAgents(dt);
+  b.fx.update(dt);
+  b.scene.updateMatrixWorld();
+  return true;
+}
+const orbitView = (b) => {
+  let angle = 0;
+  return (dt) => {
+    angle += ORBIT_SPEED * dt;
+    viewAt(b, angle);
+  };
+};
+const closeSim = (b) => {
+  b.benchClose = null;
+  return () => closeView(b);
+};
+
+// Run `frames` simulated frames in chunks (the page shows `text` and how far
+// it is between them), `each` after every frame
+async function simulate(b, frames, view, each, show, text) {
+  const back = simulateOnly(b);
+  try {
+    for (let i = 0; i < frames && !b.ended; ) {
+      const end = Math.min(frames, i + 30);
+      inStream(b, () => {
+        for (; i < end; i++) {
+          if (!simFrame(b, view)) break;
+          each(i);
+        }
+      });
+      show(`${text} (${i} з ${frames} кадрів)…`);
+      await wait(0);
+    }
+  } finally {
+    back();
+  }
+}
+
+// ---- a pose at an exact moment -----------------------------------------------------------
+
+// Pose `a` as he is now (the rig, and his realistic body whatever the level
+// of detail of poses: SkinnedHuman.poseNow), nothing eased on (dt 0), his
+// world matrices up to date; what the rig keeps of the pose (the way his
+// body faces, his hips in the saddle, where he looks) and his horse's
+// pending time and turn put back as they were.
+function poseExact(a) {
+  const hr = a.horse && a.horse.rig;
+  const keep = [a.bodyYaw, a.seatTurn, a.look, a.lookYaw];
+  const horse = hr && hr.skinned ? [hr.pending, hr.prevYaw] : null;
+  if (horse) hr.pending = 0;
+  a.animateRig(0);
+  if (a.body) a.body.poseNow(a);
+  [a.bodyYaw, a.seatTurn, a.look, a.lookYaw] = keep;
+  if (horse) [hr.pending, hr.prevYaw] = horse;
+  updateWorld(a);
+}
+// `look` at `a` posed at the time `t` of his action, then his action's time
+// and pose put back exactly
+function atMoment(a, t, look) {
+  const act = a.action;
+  const keep = act.t;
+  act.t = t;
+  poseExact(a);
+  const out = look();
+  act.t = keep;
+  poseExact(a);
+  return out;
+}
+
+// ---- the blows of a battle (?melee, ?balance) ---------------------------------------------
+
+// Counts every melee hit check (Battle.probe): missed (nobody in the
+// blow's reach and arc: findMeleeTarget), blocked (isBlocked, as
+// resolveMelee asks it), hit (the man or his horse). With `gauge`, each
+// check that found someone (its outcome: 'hit', 'horse' or 'block'), the
+// attacker posed at T.hitAt of his swing (atMoment): his blade against what
+// the rule hit (blowGauge: the man's body, or his horse's barrel), or,
+// blocked, against the defender's body.
+function blowProbe(b, gauge) {
+  const rec = { checks: 0, miss: 0, block: 0, hit: 0, horse: 0, samples: [] };
+  b.probe = (att, hit, dir) => {
+    rec.checks++;
+    if (!hit) {
+      rec.miss++;
+      return;
+    }
+    const t = hit.target;
+    const outcome = hit.horse ? 'horse' : isBlocked(att, t, dir) ? 'block' : 'hit';
+    rec[outcome]++;
+    if (!gauge || !att.weaponMesh) return;
+    const g = atMoment(att, T.hitAt * att.action.dur, () => blowGauge(bladeOf(att), t, b.terrain));
+    const w = att.weapon;
+    // (a horse hit: against the horse)
+    const gap = outcome === 'horse' ? g.horse : g.gap;
+    rec.samples.push({
+      outcome,
+      w: att.weapons[att.wi],
+      cls: w.cls,
+      dir,
+      mounted: !!att.horse,
+      vsRider: !!t.horse,
+      dist: Math.hypot(t.pos.x - att.pos.x, t.pos.z - att.pos.z),
+      gap,
+      depth: Math.max(0, -gap),
+      legs: g.legs,
+      horse: g.horse,
+      tipH: g.tipH,
+    });
+  };
+  return rec;
+}
+// The gauged checks `s`: the blade's gap and depth, the distance, and the
+// same by the kind of blow
+function gaugeSummary(s) {
+  const by = {};
+  for (const x of s) (by[`${x.cls}${x.mounted ? '@horse' : ''}:${x.dir}${x.vsRider ? '>rider' : ''}`] ||= []).push(x);
+  return {
+    n: s.length,
+    gap: stats(s.map((x) => x.gap)),
+    gapWithin15cm: shareOf(s, (x) => x.gap <= 0.15),
+    depth: stats(s.map((x) => x.depth)),
+    dist: stats(s.map((x) => x.dist)),
+    byKind: Object.fromEntries(Object.entries(by).sort().map(([k, v]) => [k, { n: v.length, gap: stats(v.map((x) => x.gap)), within15cm: shareOf(v, (x) => x.gap <= 0.15), depth50: stats(v.map((x) => x.depth)).p50, tipH50: stats(v.map((x) => x.tipH)).p50 }])),
+  };
+}
+// The shares of the outcomes, and the gauges: `struck` the checks that hit
+// (the man, or his horse against the horse: the plan's "the one the rule
+// really hit"), and each outcome apart
+function blowSummary(rec) {
+  const s = rec.samples;
+  const n = Math.max(1, rec.checks);
+  return {
+    checks: rec.checks,
+    shares: { hit: r3(rec.hit / n), horse: r3(rec.horse / n), block: r3(rec.block / n), miss: r3(rec.miss / n) },
+    gauged: s.length,
+    struck: gaugeSummary(s.filter((x) => x.outcome !== 'block')),
+    byOutcome: Object.fromEntries(['hit', 'horse', 'block'].map((k) => [k, gaugeSummary(s.filter((x) => x.outcome === k))])),
+  };
+}
+
+// ---- feet, spines, the legs in a blow (?melee) -------------------------------------------
+
+// the heights of the ankle and the ball of the foot over the soles in the
+// model's rest pose (the soles on the ground), from its template
+let soleRest = null;
+function restHeights(body) {
+  if (soleRest) return soleRest;
+  const scene = body.t.scene;
+  scene.updateMatrixWorld(true);
+  const y = (name) => scene.getObjectByName(name).getWorldPosition(new THREE.Vector3()).y;
+  const q = (name) => scene.getObjectByName(name).getWorldQuaternion(new THREE.Quaternion());
+  soleRest = { ankle: y('foot_l'), ball: y('ball_l'), pelvisQ: q('pelvis'), chestQ: q('spine_03') };
+  return soleRest;
+}
+const W = { m: new THREE.Matrix4(), v: new THREE.Vector3(), w: new THREE.Vector3(), q: new THREE.Quaternion(), q2: new THREE.Quaternion(), s: new THREE.Vector3(), f: new THREE.Vector3() };
+// a bone's place in the world (the realistic body's bones are in its own space)
+function boneAt(a, name, out) {
+  return out.setFromMatrixPosition(W.m.multiplyMatrices(a.body.object.matrixWorld, a.body.bones[name].matrixWorld));
+}
+// the way a bone faces (its rest pose's forward, +z, turned as it is turned
+// from its rest, in the body's own space), as a heading about its up
+function boneHeading(a, name, restQ) {
+  a.body.bones[name].matrixWorld.decompose(W.s, W.q, W.f);
+  W.q.multiply(W.q2.copy(restQ).invert());
+  W.v.set(0, 0, 1).applyQuaternion(W.q);
+  return Math.atan2(W.v.x, W.v.z);
+}
+
+// Per frame, the soldiers on foot within NEAR of the camera (posed every
+// frame): their feet (a foot is planted when, the frame before, its sole
+// was lower than PLANTED_H over the ground and it moved slower than
+// PLANTED_V; its slide: how far its ankle then moved along the ground in the
+// frame; and the feet near the ground moving faster than PLANTED_V), and in
+// an attack their spines' twist (rig: the pose rig's torso turn less the
+// hips' turn, SkinnedHuman.hipYaw, as the scouting measured it; bones: the
+// heading of the chest, spine_03, less that of the pelvis, each from its
+// rest pose). Every AI soldier on foot in a swing: the weight of his walk,
+// run and walk-back clips together.
+function bodyWatch(b) {
+  const feet = new Map();
+  const slides = [];
+  let nearGround = 0;
+  let fastNear = 0;
+  let footFrames = 0;
+  let frames = 0;
+  const twist = { windup: [], hold: [], swing: [], recover: [] };
+  const walk = { windup: [], hold: [], swing: [], recover: [] };
+  return {
+    frame(dt) {
+      frames++;
+      const cam = b.camera.position;
+      const seen = new Set();
+      for (const a of b.agents) {
+        if (!a.alive || a.horse || !a.body || a.isPlayer) continue;
+        const s = a.action.s;
+        if (ATTACKING.has(s)) {
+          const acts = a.body.actions;
+          walk[s].push((acts.walk ? acts.walk.weight : 0) + (acts.run ? acts.run.weight : 0) + (acts.walk_back ? acts.walk_back.weight : 0));
+        }
+        if (cam.distanceTo(a.pos) >= NEAR) continue;
+        const rest = restHeights(a.body);
+        const k = a.body.k;
+        for (const side of ['l', 'r']) {
+          const ankle = boneAt(a, `foot_${side}`, W.v);
+          const ball = boneAt(a, `ball_${side}`, W.w);
+          const h = Math.min(ankle.y - b.terrain.heightAt(ankle.x, ankle.z) - rest.ankle * k, ball.y - b.terrain.heightAt(ball.x, ball.z) - rest.ball * k);
+          const key = `${a.id}${side}`;
+          seen.add(key);
+          footFrames++;
+          const prev = feet.get(key);
+          let v = null;
+          if (prev) {
+            const d = Math.hypot(ankle.x - prev.x, ankle.z - prev.z);
+            v = d / dt;
+            if (prev.h < PLANTED_H && prev.v != null && prev.v < PLANTED_V) slides.push(d);
+          }
+          if (h < PLANTED_H) {
+            nearGround++;
+            if (v != null && v > PLANTED_V) fastNear++;
+          }
+          feet.set(key, { x: ankle.x, z: ankle.z, h, v });
+        }
+        if (ATTACKING.has(s)) {
+          const rig = Math.abs(wrapAngle(a.rig.torso.rotation.y - a.body.hipYaw - (a.seatTurn || 0)));
+          const bones = Math.abs(wrapAngle(boneHeading(a, 'spine_03', rest.chestQ) - boneHeading(a, 'pelvis', rest.pelvisQ)));
+          twist[s].push([rig, bones]);
+        }
+      }
+      // (a foot out of sight starts again when it comes back)
+      for (const key of feet.keys()) if (!seen.has(key)) feet.delete(key);
+    },
+    summary() {
+      const tw = (list, i) => ({ n: list.length, over09: shareOf(list, (x) => x[i] > 0.9), over1: shareOf(list, (x) => x[i] > 1), p50: stats(list.map((x) => x[i])).p50, p90: stats(list.map((x) => x[i])).p90, max: stats(list.map((x) => x[i])).max });
+      const swingRecover = [...twist.swing, ...twist.recover];
+      return {
+        frames,
+        feet: {
+          footFrames,
+          planted: slides.length,
+          slideCm: { p50: cm(stats(slides).p50), p95: cm(stats(slides).p95), p99: cm(slides.length ? [...slides].sort((x, y) => x - y)[Math.floor(0.99 * (slides.length - 1))] : null), max: cm(stats(slides).max) },
+          slideOver3cm: shareOf(slides, (d) => d > 0.03),
+          nearGround,
+          fastNearGround: fastNear,
+          fastNearShare: r3(fastNear / Math.max(1, nearGround)),
+          fastNearPerFrame: r3(fastNear / Math.max(1, frames)),
+        },
+        spine: {
+          swingRecover: { rig: tw(swingRecover, 0), bones: tw(swingRecover, 1) },
+          byState: Object.fromEntries(Object.entries(twist).map(([s, l]) => [s, { rig: tw(l, 0), bones: tw(l, 1) }])),
+        },
+        walkClips: {
+          swingOver05: shareOf(walk.swing, (w) => w > 0.5),
+          swingFrames: walk.swing.length,
+          byState: Object.fromEntries(Object.entries(walk).map(([s, l]) => [s, { n: l.length, over05: shareOf(l, (w) => w > 0.5) }])),
+        },
+      };
+    },
+  };
+}
+
+// ---- ?melee -----------------------------------------------------------------------------
+
+async function meleeMode(game, show, ctx) {
+  const { quick, hp } = ctx;
+  const seed = ctx.seed ?? SEEDS.melee;
+  const warmup = quick ? 1 : WARMUP;
+  const span = quick ? 3 : MEASURE;
+  // (with their real hit points: 2 x 30 s, the plan's 60 s)
+  const frames = ctx.frames || (quick ? 90 : hp ? 900 : 600);
+  show('Піша січа 75 на 75: військо сходиться…');
+  const b = await openBattle(game, ctx, { army: MELEE_ARMY, armySeed: BATTLE_SEED, seed, realHp: hp });
+  // (the armies 130 m apart: until most of them fight, or, with their real
+  // hit points, the first of them dies; at most 40 s)
+  for (let s = 0; s < 40 && !b.ended; s++) {
+    inStream(b, () => b.debugSimulate(1));
+    const alive = b.agents.filter((a) => a.alive);
+    if (alive.length < b.agents.length) break;
+    if (alive.filter((a) => ATTACKING.has(a.action.s) || a.action.s === 'block').length > alive.length * 0.3) break;
+  }
+  const contactAt = +b.time.toFixed(1);
+  // 1. the blows, feet and spines, in simulated frames (not drawn: they
+  // replay exactly from the seed), from the orbit and from close by; with
+  // their real hit points, until the battle ends
+  const passes = {};
+  const probes = [];
+  for (const [name, view] of [['orbit', orbitView(b)], ['close', closeSim(b)]]) {
+    if (b.ended) break;
+    const probe = blowProbe(b, true);
+    probes.push(probe);
+    const watch = bodyWatch(b);
+    const t0 = b.time;
+    try {
+      await simulate(b, frames, view, () => watch.frame(SIM_DT), show, `Піша січа: удари, стопи й хребет (${name === 'orbit' ? 'обліт' : 'ближній вид'})`);
+    } finally {
+      b.probe = null;
+    }
+    passes[name] = { seconds: +(b.time - t0).toFixed(1), blows: blowSummary(probe), ...watch.summary() };
+  }
+  // (the battle over: who is left, and no frame times)
+  const ended = b.ended ? { at: +b.time.toFixed(1), alive: [0, 1].map((s) => b.agents.filter((a) => a.alive && a.team === s).length) } : null;
+  // 2. frame times (the page's own frames, drawn)
+  const results = [];
+  if (!ended) {
+    b.setRenderHeight(900);
+    const cam = orbit(b);
+    show('Піша січа: обліт, 900p…');
+    await wait(warmup * 1000);
+    results.push(await timedRow(game, ctx, span, { preset: 'medium', height: 900, view: 'orbit' }));
+    cam.stop();
+    const unfollow = follow(b);
+    show('Піша січа: ближній вид, 900p…');
+    await wait(warmup * 1000);
+    results.push(await timedRow(game, ctx, span, { preset: 'medium', height: 900, view: 'close' }));
+    unfollow();
+  }
+  // the blows of both passes together; the feet and spines from close by
+  // (from the orbit, 30 m off, nobody is within NEAR)
+  const blows = blowSummary(probes.reduce((all, p) => {
+    for (const k of ['checks', 'miss', 'block', 'hit', 'horse']) all[k] += p[k];
+    all.samples.push(...p.samples);
+    return all;
+  }, { checks: 0, miss: 0, block: 0, hit: 0, horse: 0, samples: [] }));
+  const fought = Object.values(passes).reduce((t, p) => t + p.seconds, 0);
+  const o = passes.close;
+  const st = blows.struck;
+  const bl = blows.byOutcome.block;
+  return {
+    army: MELEE_ARMY,
+    seed,
+    realHp: hp,
+    frames,
+    contactAt,
+    simulatedSeconds: +fought.toFixed(1),
+    ended,
+    results,
+    blows,
+    passes,
+    summary: [
+      `Удари за ${num(fought)} с бою${hp ? ' (справжнє здоров\'я)' : ''}: ${blows.checks} перевірок; влучань ${pc(blows.shares.hit)}, у коня ${pc(blows.shares.horse)}, блоків ${pc(blows.shares.block)}, промахів ${pc(blows.shares.miss)}`,
+      ended ? `Бій скінчився на ${num(ended.at)} с (живих ${ended.alive[0]} і ${ended.alive[1]}): без замірів кадрів` : null,
+      `Клинок у мить перевірки від влученого (${st.n}): p10/p50/p90 ${cm(st.gap.p10)}/${cm(st.gap.p50)}/${cm(st.gap.p90)} см; не далі 15 см — ${pc(st.gapWithin15cm)}`,
+      `Заблоковані (${bl.n}): клинок від тіла захисника p50 ${cm(bl.gap.p50)} см`,
+      o ? `Стопи: ковзання p50/p95 ${o.feet.slideCm.p50}/${o.feet.slideCm.p95} см за кадр; стоп біля землі швидше 0,3 м/с — ${pc(o.feet.fastNearShare)}` : null,
+      o ? `Хребет (удар і відновлення, кістки): понад 0,9 рад ${pc(o.spine.swingRecover.bones.over09)}, понад 1 рад ${pc(o.spine.swingRecover.bones.over1)}, найбільше ${num(o.spine.swingRecover.bones.max, 2)} рад` : null,
+      o ? `Кадри удару ШІ з кліпом ходи (вага > 0,5): ${pc(o.walkClips.swingOver05)}` : null,
+    ].filter(Boolean),
+  };
+}
+const pc = (x) => (x == null ? '–' : `${Math.round(x * 100)} %`);
+
+// ---- ?falls ------------------------------------------------------------------------------
+
+// the nearest living enemy of `a` within `r` (m), or null
+function nearestEnemy(b, a, r) {
+  let best = null;
+  let bd = r;
+  for (const o of b.agents) {
+    if (!o.alive || !b.areEnemies(a, o)) continue;
+    const d = Math.hypot(o.pos.x - a.pos.x, o.pos.z - a.pos.z);
+    if (d < bd) {
+      bd = d;
+      best = o;
+    }
+  }
+  return best;
+}
+// the pelvis in the world (the realistic body's bone, the procedural one's hips)
+function pelvisAt(a, out) {
+  if (a.body) return boneAt(a, 'pelvis', out);
+  a.rig.hips.updateWorldMatrix(true, false);
+  return out.setFromMatrixPosition(a.rig.hips.matrixWorld);
+}
+// (whether his realistic body was posed since: its pose() watched while he
+// is followed; the procedural one is posed every frame)
+function watchPoses(e) {
+  const body = e.a.body;
+  if (!body) return;
+  const pose = Object.getPrototypeOf(body).pose;
+  e.posed = true;
+  body.pose = function (agent, dt) {
+    e.posed = true;
+    return pose.call(this, agent, dt);
+  };
+  e.unwatch = () => delete body.pose;
+}
+
+// Every rider who dies in the saddle and every horse killed under a living
+// rider (Agent.die and killHorse, watched), forced or not; with `track`,
+// each followed frame by frame (frame()) for FALL_WATCH (a fall) or
+// THROWN_WATCH (a rider whose horse died), his realistic body posed every
+// frame meanwhile (whatever the level of detail of poses would do: the
+// time the pelvis comes down and its first speed to a frame): his whole
+// body (limbsOf) against the whole horse (horseParts), the one running on or
+// the dead one.
+function fallWatch(b, track) {
+  const proto = Agent.prototype;
+  const die = proto.die;
+  const killHorse = proto.killHorse;
+  const rec = { forced: false, saddle: [], thrown: [], frameEnd: b.time };
+  const ctx = (a) => ({ t0: b.time, forced: rec.forced, every: b.camera.position.distanceTo(a.pos) < 17 ? 1 : b.camera.position.distanceTo(a.pos) < 45 ? 2 : 4 });
+  proto.die = function (killer, dtype) {
+    if (!this.alive || this.battle !== b) return die.call(this, killer, dtype);
+    const h = this.horse;
+    let pre = null;
+    if (h) {
+      pre = { root: this.rig.root.position.clone(), rootQ: this.rig.root.quaternion.clone(), pelvis: pelvisAt(this, new THREE.Vector3()), at: rec.frameEnd };
+    }
+    die.call(this, killer, dtype);
+    if (h) {
+      const e = { a: this, h, pre, speed: h.speed, yaw: h.yaw, ...ctx(this), frames: [] };
+      if (track) watchPoses(e);
+      rec.saddle.push(e);
+    }
+    for (const e of rec.thrown) if (e.a === this && e.diedAt == null) e.diedAt = b.time - e.t0;
+  };
+  proto.killHorse = function (attacker) {
+    if (this.battle !== b) return killHorse.call(this, attacker);
+    const h = this.horse;
+    const e = { a: this, h, speed: h.speed, yaw: h.yaw, at: this.pos.clone(), hAt: h.pos.clone(), ...ctx(this), frames: [], diedAt: null };
+    rec.thrown.push(e);
+    killHorse.call(this, attacker);
+    // (the 5 hit points of the fall can kill him at once)
+    if (!this.alive && e.diedAt == null) e.diedAt = 0;
+  };
+  rec.restore = () => {
+    proto.die = die;
+    proto.killHorse = killHorse;
+    for (const e of rec.saddle) if (e.unwatch) e.unwatch();
+  };
+  // after each (simulated) frame: the falls and the thrown riders followed
+  // (and posed the next frame: frameNo, SkinnedHuman.update)
+  const poseNext = (a) => {
+    if (a.body) a.body.frameNo = 0;
+  };
+  rec.frame = () => {
+    rec.frameEnd = b.time;
+    if (!track) return;
+    for (const e of rec.saddle) {
+      const t = b.time - e.t0;
+      if (t > FALL_WATCH) {
+        if (e.unwatch) e.unwatch();
+        e.unwatch = null;
+        continue;
+      }
+      const pelvis = pelvisAt(e.a, new THREE.Vector3());
+      const posed = !e.a.body || e.posed;
+      e.posed = false;
+      // (the horse he fell from, running on: the whole of it against the
+      // whole of him)
+      const near = e.h.alive ? closest(limbsOf(e.a), horseParts(e.h)) : null;
+      e.frames.push({ t, root: e.a.rig.root.position.clone(), rootQ: e.a.rig.root.quaternion.clone(), pelvis, ground: b.terrain.heightAt(pelvis.x, pelvis.z), posed, settled: !!e.a.settled, horseGap: near && near.gap, horseNear: near && `${near.of}/${near.to}` });
+      poseNext(e.a);
+    }
+    for (const e of rec.thrown) {
+      const t = b.time - e.t0;
+      if (t > THROWN_WATCH || !e.a.alive) continue;
+      const near = closest(limbsOf(e.a), horseParts(e.h));
+      const pelvis = pelvisAt(e.a, new THREE.Vector3());
+      e.frames.push({ t, pos: e.a.pos.clone(), pelvis, gap: near.gap, near: `${near.of}/${near.to}`, pelvisH: pelvis.y - b.terrain.heightAt(pelvis.x, pelvis.z) });
+      poseNext(e.a);
+    }
+  };
+  return rec;
+}
+
+// What the watched falls came to
+function fallSummary(rec, until) {
+  const falls = rec.saddle.map((e) => {
+    const f = e.frames;
+    const first = f[0];
+    const posed = f.filter((x) => x.posed);
+    // (posedShare: of his frames until he lies still, settled, and is posed
+    // no more: those posed)
+    const moving = f.filter((x) => x.posed || !x.settled);
+    const out = { forced: e.forced, speed: r3(e.speed), every: e.every, posedShare: moving.length ? r3(posed.length / moving.length) : null };
+    if (first && e.pre) {
+      const d = first.root.clone().sub(e.pre.root);
+      out.rootJumpCm = cm(d.length());
+      out.rootJumpDownCm = cm(-d.y);
+      out.rootJumpSideCm = cm(Math.hypot(d.x, d.z));
+      // at the moment of his death: the root in the saddle carried on by the
+      // horse to then (from the frame before) against the fall's start (the
+      // first frame less the fall's own speed, from its first two frames,
+      // since then): a jump, whatever speed the fall leaves at
+      const second = f[1];
+      if (second) {
+        const v = second.root.clone().sub(first.root).divideScalar(Math.max(1e-6, second.t - first.t));
+        const saddle = e.pre.root.clone().add(new THREE.Vector3(Math.sin(e.yaw), 0, Math.cos(e.yaw)).multiplyScalar(e.speed * (e.t0 - e.pre.at)));
+        const start = first.root.clone().addScaledVector(v, -first.t);
+        out.rootJumpAtDeathCm = cm(start.distanceTo(saddle));
+      }
+      out.rootTurnDeg = r3((first.rootQ.angleTo(e.pre.rootQ) * 180) / Math.PI);
+    }
+    if (posed.length && e.pre) out.pelvisJumpCm = cm(posed[0].pelvis.distanceTo(e.pre.pelvis));
+    // (from the first two frames, both posed)
+    if (f.length > 1 && f[0].posed && f[1].posed) out.pelvisV0 = r3(Math.hypot(f[1].pelvis.x - f[0].pelvis.x, f[1].pelvis.z - f[0].pelvis.z) / Math.max(1e-3, f[1].t - f[0].t));
+    // (where between two posed frames it came lower than PELVIS_DOWN)
+    const k = posed.findIndex((x) => x.pelvis.y - x.ground < PELVIS_DOWN);
+    if (k > 0) {
+      const [p, q] = [posed[k - 1], posed[k]];
+      const hp = p.pelvis.y - p.ground;
+      const hq = q.pelvis.y - q.ground;
+      out.pelvisDownAt = r3(p.t + ((hp - PELVIS_DOWN) / Math.max(1e-6, hp - hq)) * (q.t - p.t));
+    } else out.pelvisDownAt = k === 0 ? r3(posed[0].t) : null;
+    const hg = f.filter((x) => x.horseGap != null);
+    if (hg.length) {
+      const m = hg.reduce((x, y) => (y.horseGap < x.horseGap ? y : x));
+      out.horseGapMin = r3(m.horseGap);
+      out.horseGapMinOf = m.horseNear;
+    } else out.horseGapMin = null;
+    return out;
+  });
+  const thrown = rec.thrown.map((e) => {
+    const f = e.frames;
+    const out = { forced: e.forced, speed: r3(e.speed), every: e.every, diedAt: e.diedAt == null ? null : r3(e.diedAt), watched: r3(until - e.t0) };
+    // where he lands (the first frame his pelvis is down; on his feet at
+    // once: the first frame) against where the horse was at its death, along
+    // its way and across, in its frame then
+    if (f.length) {
+      const k = f.findIndex((x) => x.pelvisH < PELVIS_DOWN);
+      const land = f[Math.max(0, k)];
+      const dx = land.pelvis.x - e.hAt.x;
+      const dz = land.pelvis.z - e.hAt.z;
+      out.landAt = k >= 0 ? r3(land.t) : null;
+      out.alongCm = cm(dx * Math.sin(e.yaw) + dz * Math.cos(e.yaw));
+      out.acrossCm = cm(dx * Math.cos(e.yaw) - dz * Math.sin(e.yaw));
+      out.landGap = r3(land.gap);
+      out.gapFirst = r3(f[0].gap);
+      const m = f.reduce((x, y) => (y.gap < x.gap ? y : x));
+      out.gapMin = r3(m.gap);
+      out.gapMinOf = m.near;
+      out.pelvisHFirst = r3(f[0].pelvisH);
+    }
+    return out;
+  });
+  // of the riders who lost their horse alive, and were watched long enough:
+  // how many died within DEATH_WATCH
+  const judged = thrown.filter((x) => x.diedAt != null || x.watched >= DEATH_WATCH);
+  return {
+    saddleDeaths: falls.length,
+    horseDeaths: thrown.length,
+    diedWithin3s: judged.filter((x) => x.diedAt != null && x.diedAt <= DEATH_WATCH).length,
+    judged: judged.length,
+    diedWithin3sShare: judged.length ? r3(judged.filter((x) => x.diedAt != null && x.diedAt <= DEATH_WATCH).length / judged.length) : null,
+    falls: {
+      rootJumpCm: stats(falls.map((x) => x.rootJumpCm)),
+      rootJumpDownCm: stats(falls.map((x) => x.rootJumpDownCm)),
+      rootJumpSideCm: stats(falls.map((x) => x.rootJumpSideCm)),
+      rootJumpAtDeathCm: stats(falls.map((x) => x.rootJumpAtDeathCm)),
+      rootTurnDeg: stats(falls.map((x) => x.rootTurnDeg)),
+      pelvisV0: stats(falls.map((x) => x.pelvisV0)),
+      pelvisDownAt: stats(falls.map((x) => x.pelvisDownAt)),
+      horseGapMin: stats(falls.map((x) => x.horseGapMin)),
+      horseTouched: falls.filter((x) => x.horseGapMin != null && x.horseGapMin <= 0).length,
+      posedShare: stats(falls.map((x) => x.posedShare)),
+      speed: stats(falls.map((x) => x.speed)),
+    },
+    thrown: {
+      acrossCm: stats(thrown.map((x) => (x.acrossCm == null ? null : Math.abs(x.acrossCm)))),
+      alongCm: stats(thrown.map((x) => x.alongCm)),
+      landAt: stats(thrown.map((x) => x.landAt)),
+      landGap: stats(thrown.map((x) => x.landGap)),
+      landedOver30cm: thrown.filter((x) => x.landGap != null && x.landGap >= 0.3).length,
+      gapFirst: stats(thrown.map((x) => x.gapFirst)),
+      gapMin: stats(thrown.map((x) => x.gapMin)),
+      pelvisHFirst: stats(thrown.map((x) => x.pelvisHFirst)),
+      speed: stats(thrown.map((x) => x.speed)),
+    },
+    each: { falls, thrown },
+  };
+}
+
+// Kills a rider in the saddle and the horse under another, by turns, every
+// `every` s of the battle's time (each a living rider not the player, drawn
+// from `rng` among the `pick` nearest the camera; the nearest enemy within 4
+// m the killer), until `max` of each; the game's own Agent.die and
+// killHorse. Called after every step.
+function fallForcer(b, rec, rng, every, max, pick = Infinity) {
+  let next = b.time + every;
+  let turn = 0;
+  const done = { saddle: 0, horse: 0 };
+  const tick = () => {
+    if (b.time < next) return;
+    next += every;
+    const kind = turn++ % 2 ? 'horse' : 'saddle';
+    if (done[kind] >= max) return;
+    const cam = b.camera.position;
+    const riders = b.agents.filter((a) => a.alive && a.horse && a.horse.alive && !a.isPlayer).sort((x, y) => cam.distanceToSquared(x.pos) - cam.distanceToSquared(y.pos)).slice(0, pick);
+    if (!riders.length) return;
+    const a = riders[Math.floor(rng() * riders.length)];
+    const killer = nearestEnemy(b, a, 4);
+    rec.forced = true;
+    try {
+      if (kind === 'saddle') a.die(killer, 'cut');
+      else a.killHorse(killer);
+    } finally {
+      rec.forced = false;
+    }
+    done[kind]++;
+  };
+  // (after each step: the game's frame and the simulated one alike)
+  const step = b.step;
+  b.step = function (dt) {
+    step.call(this, dt);
+    if (!this.ended) tick();
+  };
+  return { done, stop: () => delete b.step };
+}
+
+async function fallsMode(game, show, ctx) {
+  const { quick } = ctx;
+  const seed = ctx.seed ?? SEEDS.falls;
+  const warmup = quick ? 1 : WARMUP;
+  const span = quick ? 3 : MEASURE;
+  const results = [];
+  // 1. frame times with riders falling (the page's own frames)
+  show('Падіння з коней: військо сходиться…');
+  let b = await openBattle(game, ctx, { army: ARMY, armySeed: BATTLE_SEED, realHp: true, seed });
+  inStream(b, () => b.debugSimulate(9));
+  b.setRenderHeight(900);
+  let rec = fallWatch(b, false);
+  const timed = {};
+  try {
+    let forcer = fallForcer(b, rec, mulberry32(seed + 1), 1, quick ? 3 : 10);
+    const cam = orbit(b);
+    show('Падіння з коней: обліт, 900p…');
+    await wait(warmup * 1000);
+    results.push(await timedRow(game, ctx, span, { preset: 'medium', height: 900, view: 'orbit' }));
+    cam.stop();
+    forcer.stop();
+    forcer = fallForcer(b, rec, mulberry32(seed + 2), 1, quick ? 3 : 10);
+    const unfollow = follow(b);
+    show('Падіння з коней: ближній вид, 900p…');
+    await wait(warmup * 1000);
+    results.push(await timedRow(game, ctx, span, { preset: 'medium', height: 900, view: 'close' }));
+    unfollow();
+    forcer.stop();
+    Object.assign(timed, fallSummary(rec, b.time));
+    delete timed.each;
+    delete timed.falls;
+    delete timed.thrown;
+  } finally {
+    rec.restore();
+  }
+  // 2. the falls followed frame by frame, simulated (not drawn), in the
+  // same battle anew
+  show('Падіння з коней: те саме військо знову…');
+  b = await openBattle(game, ctx, { army: ARMY, armySeed: BATTLE_SEED, realHp: true, seed });
+  inStream(b, () => b.debugSimulate(9));
+  const max = quick ? 4 : 15;
+  rec = fallWatch(b, true);
+  let traced;
+  let camera = null;
+  try {
+    const forcer = fallForcer(b, rec, mulberry32(seed + 3), 0.5, max, 6);
+    const view = orbitView(b);
+    // (until each kind is done, then DEATH_WATCH more; at most 40 s)
+    let after = null;
+    const back = simulateOnly(b);
+    try {
+      for (let i = 0; i < 1200 && !b.ended; i++) {
+        if (!inStream(b, () => simFrame(b, view))) break;
+        rec.frame();
+        if (after == null && forcer.done.saddle >= max && forcer.done.horse >= max) after = b.time;
+        if (after != null && b.time > after + DEATH_WATCH) break;
+        if (i % 30 === 29) {
+          show(`Падіння з коней: кожне падіння кадр за кадром (${forcer.done.saddle} з сідла, ${forcer.done.horse} коней з ${max})…`);
+          await wait(0);
+        }
+      }
+    } finally {
+      back();
+      forcer.stop();
+    }
+    traced = fallSummary(rec, b.time);
+    // the player's camera when his horse dies under him (if he rides): the
+    // point it follows, frame by frame at 60 Hz
+    camera = inStream(b, () => playerHorseDeath(b));
+  } finally {
+    rec.restore();
+  }
+  const f = traced.falls;
+  return {
+    army: ARMY,
+    seed,
+    results,
+    timed,
+    traced,
+    camera,
+    summary: [
+      `Під час замірів: ${timed.saddleDeaths} смертей у сідлі, ${timed.horseDeaths} коней під живими; помер за 3 с після втрати коня ${timed.diedWithin3s} з ${timed.judged}`,
+      `Кадр за кадром: ${traced.saddleDeaths} падінь із сідла, ${traced.horseDeaths} коней; помер за 3 с ${traced.diedWithin3s} з ${traced.judged}`,
+      `Стрибок кореня на початку падіння: p50 ${f.rootJumpCm.p50} см (униз ${f.rootJumpDownCm.p50}, убік ${f.rootJumpSideCm.p50}; у мить смерті проти сідла ${f.rootJumpAtDeathCm.p50}), поворот ${num(f.rootTurnDeg.p50)}°`,
+      `Таз: швидкість у першому кадрі p50 ${num(f.pelvisV0.p50)} м/с, на землі через ${num(f.pelvisDownAt.p50, 2)} с; тіло торкається коня, що біжить, у ${f.horseTouched} з ${traced.saddleDeaths}`,
+      `Скинутий: приземляється поперек коня p50 ${traced.thrown.acrossCm.p50} см, тіло від мертвого коня p50 ${cm(traced.thrown.landGap.p50)} см (щонайменше 30 см — ${traced.thrown.landedOver30cm} з ${traced.horseDeaths})`,
+      camera ? `Камера гравця, коли гине кінь (60 Гц): точка, за якою вона йде, за кадр — висота до ${cm(camera.maxPivotStep)} см, швидкість до ${num(camera.maxSpeedStep)} м/с; відстань ${num(camera.distFrom)} → ${num(camera.distTo)} м за ${num(camera.distChangeS, 2)} с` : 'Камера гравця: гравець не верхи',
+    ],
+  };
+}
+
+// The player's horse killed under him (if he rides; kept alive), his camera
+// as he plays (not the benchmark's), simulated frames at 60 Hz from 0.2 s
+// before for 1.5 s: the point it follows (Battle.camProbe: as updateCamera
+// puts it) over the ground under him, its speed and how much that changes
+// in a frame, the camera's distance from it and the distance it wants
+function playerHorseDeath(b) {
+  const p = b.player;
+  if (!p || !p.alive || !p.horse) return null;
+  p.hp = p.maxHp = 1e6;
+  const keep = b.debugCam;
+  b.debugCam = null;
+  const back = simulateOnly(b);
+  const dt = 1 / 60;
+  let seen = null;
+  b.camProbe = (pivot, dist) => (seen = { pivot: pivot.clone(), dist });
+  const rows = [];
+  let prev = null;
+  let v0 = null;
+  const at = () => {
+    const ground = b.terrain.heightAt(p.pos.x, p.pos.z);
+    const v = prev ? seen.pivot.clone().sub(prev).divideScalar(dt) : null;
+    const dv = v && v0 ? v.distanceTo(v0) : null;
+    prev = seen.pivot;
+    v0 = v;
+    rows.push([r3(b.time), r3(seen.pivot.y - ground), v && r3(v.length()), r3(dv), r3(b.camera.position.distanceTo(seen.pivot)), seen.dist]);
+  };
+  let killedAt = 0;
+  try {
+    for (let i = 0; i < 12 && !b.ended; i++) {
+      simFrame(b, null, dt);
+      at();
+    }
+    killedAt = rows.length;
+    p.killHorse(null);
+    for (let i = 0; i < 90 && !b.ended; i++) {
+      simFrame(b, null, dt);
+      at();
+    }
+  } finally {
+    b.camProbe = null;
+    back();
+    b.debugCam = keep;
+  }
+  let maxPivot = 0;
+  let maxDv = 0;
+  for (let i = 1; i < rows.length; i++) {
+    maxPivot = Math.max(maxPivot, Math.abs(rows[i][1] - rows[i - 1][1]));
+    if (rows[i][3] != null) maxDv = Math.max(maxDv, rows[i][3]);
+  }
+  // the camera's distance from the point: from before to the end, and how
+  // long it took from the death to come within 5 cm of where it ends
+  const dists = rows.map((r) => r[4]);
+  const distFrom = dists[Math.max(0, killedAt - 1)];
+  const distTo = dists[dists.length - 1];
+  let settled = dists.length - 1;
+  while (settled > killedAt && Math.abs(dists[settled - 1] - distTo) <= 0.05) settled--;
+  return {
+    frames: rows,
+    killedAtFrame: killedAt,
+    maxPivotStep: r3(maxPivot),
+    maxSpeedStep: r3(maxDv),
+    distFrom,
+    distTo,
+    distChangeS: r3((settled - killedAt + 1) * dt),
+    note: '[time, the followed point over the ground under him, its speed (m/s), how much its velocity changed in the frame (m/s), the camera from it, the distance updateCamera wants] (m), 60 Hz; the horse killed after killedAtFrame frames',
+  };
+}
+
+// ---- ?duel -------------------------------------------------------------------------------
+
+// The AI's distance to his foe on foot (ai.js meleeFoot: 0.7 against a rider)
+const wantOf = (a, t) => Math.max(0.9, (a.weapon.reach + 0.55 + t.radius) * (t.horse ? 0.7 : 0.78));
+// the fractions of it fought at (p10, median, p90 in a battle, and itself)
+const DUEL_DIST = [0.57, 0.91, 1, 1.24];
+const DUEL_FOOT = [
+  ['sword_arming', 'shield_heater'],
+  ['spear', null],
+  ['greatsword', null],
+  ['greataxe', null],
+  ['axe_war', 'shield_round'],
+  ['mace_iron', 'shield_heater'],
+];
+const DUEL_HORSE = [['sabre', 'shield_steppe'], ['sword_fine', 'shield_heater'], ['lance', 'shield_heater']];
+// samples over the swing (T.hitAt one of them)
+const SWING_STEPS = 40;
+
+function equip(a, weapon, shield) {
+  a.weapons = [weapon];
+  a.wi = 0;
+  a.shield = shield;
+  a.setupMeshes();
+  if (!shield) a.shieldMesh = null;
+}
+function place(b, a, x, z, yaw) {
+  a.pos.set(x, b.terrain.heightAt(x, z), z);
+  a.vel.set(0, 0, 0);
+  a.yaw = a.faceYaw = a.aimYaw = a.bodyYaw = yaw;
+  a.aimPitch = 0;
+  if (a.horse) {
+    a.horse.yaw = yaw;
+    a.horse.speed = 0;
+  }
+  a.setAction('idle');
+}
+// pose as the game does (every frame, whatever the distance) `dt` on
+function poseOn(a, dt) {
+  if (a.body) a.body.frameNo = 0;
+  a.animate(dt);
+}
+
+// One blow of `A` at `B` (who stands), A's swing sampled SWING_STEPS + 1
+// times (after a windup as the game's), his blade against B's body
+// (blowGauge), and the wrist of his weapon hand (handOf) against it: its gap
+// to B's body (on a horse his trunk and legs; his horse apart).
+// `move(t)`: where A is at the time t of the swing (a rider at a gallop),
+// else he stands.
+function duelBlow(b, A, B, dir, move = null) {
+  const w = A.weapon;
+  const speed = w.speed * A.atkSpeed;
+  const dur = T.swing / speed;
+  const aim = () => {
+    if (A.horse) A.aimYaw = Math.atan2(B.pos.x - A.pos.x, B.pos.z - A.pos.z);
+  };
+  // standing a moment (the horse into its gait)
+  if (move) move(-T.windup / speed);
+  for (let i = 0; i < 30; i++) {
+    aim();
+    poseOn(A, 1 / 30);
+    poseOn(B, 1 / 30);
+  }
+  updateWorld(B);
+  const windup = T.windup / speed;
+  A.setAction('windup', windup, { dir, release: true, id: 999, holdFor: 0 });
+  for (let t = 0; t < windup; t += 1 / 60) {
+    A.action.t = t;
+    if (move) move(t - windup);
+    aim();
+    poseOn(A, 1 / 60);
+  }
+  A.setAction('swing', dur, { dir, id: 999, hitDone: true, holdT: 0 });
+  const samples = [];
+  for (let k = 0; k <= SWING_STEPS; k++) {
+    const p = k / SWING_STEPS;
+    A.action.t = p * dur;
+    if (move) move(p * dur);
+    aim();
+    if (k === 0) poseExact(A);
+    else {
+      poseOn(A, dur / SWING_STEPS);
+      updateWorld(A);
+    }
+    const blade = bladeOf(A);
+    const g = blowGauge(blade, B, b.terrain);
+    const hand = handOf(A, new THREE.Vector3());
+    const hg = gaps(hand, hand, bodyOf(B));
+    // the tip's bearing from A against B's (across the target's line: 0)
+    const rel = wrapAngle(Math.atan2(blade.tip.x - A.pos.x, blade.tip.z - A.pos.z) - Math.atan2(B.pos.x - A.pos.x, B.pos.z - A.pos.z));
+    samples.push({ p, ...g, rel, len: blade.len, hand: B.horse ? Math.min(hg.trunk, hg.thigh, hg.shin) : hg.body, handHorse: B.horse ? hg.horse : null });
+  }
+  A.setAction('idle');
+  const at = samples[Math.round(T.hitAt * SWING_STEPS)];
+  const nearest = samples.reduce((x, s) => (s.gap < x.gap ? s : x));
+  let cross = null;
+  if (dir === 'left' || dir === 'right') {
+    for (let i = 1; i < samples.length; i++) {
+      if (Math.sign(samples[i].rel) !== Math.sign(samples[i - 1].rel) && Math.abs(samples[i].rel) < 1.5) {
+        cross = samples[i].p;
+        break;
+      }
+    }
+  }
+  const after = samples.filter((s) => s.p > T.hitAt);
+  const out = {
+    gapAtHit: r3(at.gap),
+    depthAtHit: r3(at.depth),
+    nearestGap: r3(nearest.gap),
+    nearestP: r3(nearest.p),
+    depthAfterMax: r3(Math.max(0, ...after.map((s) => s.depth))),
+    tipHAtHit: r3(at.tipH),
+    crossP: cross,
+    len: r3(at.len),
+    handGapAtHit: r3(at.hand),
+    handGapMin: r3(Math.min(...samples.map((s) => s.hand))),
+  };
+  if (B.horse) {
+    out.legsAtHit = r3(at.legs);
+    out.horseAtHit = r3(at.horse);
+    out.horseDepthMax = r3(Math.max(...samples.map((s) => s.horseDepth)));
+    out.handHorseGapMin = r3(Math.min(...samples.map((s) => s.handHorse)));
+  }
+  return out;
+}
+
+async function duelMode(game, show, ctx) {
+  show('Поєдинки: ставимо бійців…');
+  const b = await openBattle(game, ctx, { army: { allies: [['velmar_sergeant', 1], ['velmar_knight', 1]], enemies: [['nord_veteran', 1], ['kag_horse_archer', 1]] }, armySeed: BATTLE_SEED });
+  b.paused = true;
+  const back = simulateOnly(b);
+  let cases;
+  try {
+    const cast = {
+      foot: b.agents.find((a) => a.team === 0 && !a.isPlayer && !a.horse),
+      rider: b.agents.find((a) => a.team === 0 && !a.isPlayer && a.horse),
+      foe: b.agents.find((a) => a.team === 1 && !a.horse),
+      foeRider: b.agents.find((a) => a.team === 1 && a.horse),
+    };
+    // the others far away; the camera near (the poses at their full level
+    // of detail, though each is posed whatever it is: poseOn)
+    for (const a of b.agents) if (!Object.values(cast).includes(a)) place(b, a, 60, 60, 0);
+    b.debugCam = { x: 4, y: b.terrain.heightAt(0, 0) + 2, z: 1, tx: 0, ty: b.terrain.heightAt(0, 0) + 1, tz: 1 };
+    b.updateCamera(0);
+    b.camera.updateMatrixWorld();
+    cases = await runDuels(b, cast, async (text) => {
+      show(`Поєдинки: ${text}…`);
+      await wait(0);
+    });
+  } finally {
+    back();
+  }
+  return duelSummary(cases);
+}
+
+// who strikes whom in a duel (runDuels' `who`), as the page writes it
+const DUEL_WHO = { foot: 'піший проти пішого', 'foot>rider': 'піший проти вершника', horse: 'вершник стоїть', 'horse@10': 'вершник на 10 м/с' };
+
+// What the duels came to: the gaps at T.hitAt by who strikes and the
+// distance (and of the wrist: the least over the swing), and each case
+export function duelSummary(cases) {
+  const by = {};
+  for (const c of cases) (by[`${c.who} ×${c.f}`] ||= []).push(c);
+  const line = (list) => {
+    const g = list.map((c) => c.gapAtHit);
+    const c0 = list[0];
+    const hand = list.map((c) => c.handGapMin);
+    return `${DUEL_WHO[c0.who] || c0.who} ×${num(c0.f, 2)}: клинок від тіла в мить перевірки ${cm(Math.min(...g))}…${cm(Math.max(...g))} см; кисть щонайближче ${cm(Math.min(...hand))} см (${list.length})`;
+  };
+  return {
+    cases,
+    byWhoAndDistance: Object.fromEntries(Object.entries(by).map(([k, v]) => [k, { ...stats(v.map((c) => c.gapAtHit)), handGapMin: r3(Math.min(...v.map((c) => c.handGapMin))) }])),
+    summary: Object.values(by).map(line),
+  };
+}
+
+// Every duel (who: 'foot' a man on foot at a man on foot, 'foot>rider' at a
+// rider, the rider's horse across the line between them, A by its shoulder;
+// 'horse' a rider standing at a man 1.4 m to his right and 0.8 m ahead, as
+// ai.js cavalryCharge passes him; 'horse@10' the same at 10 m/s, there at
+// T.hitAt of the swing), of `cast` ({ foot, rider, foe, foeRider }: the one
+// on foot and the rider strike, the foe and the foe's rider are struck at)
+// at (0, 0) of the battle `b`, the others out of the way; `progress(text)`
+// between weapons
+export async function runDuels(b, { foot, rider, foe, foeRider }, progress = async () => {}) {
+  const cases = [];
+  const away = (a) => place(b, a, -40, -40 - (a.horse ? 6 : 0), 0);
+  const run = (who, A, B, weapon, shield, dir, f, setup, move) => {
+    equip(A, weapon, shield);
+    const d = setup();
+    const r = duelBlow(b, A, B, dir, move);
+    cases.push({ who, w: weapon, shield: !!shield, dir, f, dist: r3(d), ...r });
+  };
+  // on foot, at DUEL_DIST of the AI's distance
+  for (const vsRider of [false, true]) {
+    const B = vsRider ? foeRider : foe;
+    away(rider);
+    away(vsRider ? foe : foeRider);
+    for (const [weapon, shield] of DUEL_FOOT) {
+      await progress(`${vsRider ? 'піший проти вершника' : 'піший проти пішого'}, ${weapon}`);
+      for (const dir of ITEM_DIRS(foot, weapon)) {
+        for (const f of DUEL_DIST) {
+          run(vsRider ? 'foot>rider' : 'foot', foot, B, weapon, shield, dir, f, () => {
+            place(b, foot, 0, 0, 0);
+            const d = f * wantOf(foot, B);
+            place(b, B, 0, d, vsRider ? -Math.PI / 2 : Math.PI);
+            return d;
+          });
+        }
+      }
+    }
+  }
+  // a rider, standing and at 10 m/s
+  away(foot);
+  away(foeRider);
+  for (const gallop of [false, true]) {
+    for (const [weapon, shield] of DUEL_HORSE) {
+      await progress(`вершник ${gallop ? 'на 10 м/с' : 'стоїть'}, ${weapon}`);
+      for (const dir of ITEM_DIRS(rider, weapon)) {
+        let hitAt = 0;
+        run(gallop ? 'horse@10' : 'horse', rider, foe, weapon, shield, dir, 1, () => {
+          place(b, rider, 0, 0, 0);
+          place(b, foe, -1.4, 0.8, Math.atan2(1.4, -0.8));
+          hitAt = (T.hitAt * T.swing) / (rider.weapon.speed * rider.atkSpeed);
+          if (gallop) rider.horse.speed = 10;
+          return Math.hypot(1.4, 0.8);
+        }, gallop ? (t) => {
+          rider.pos.z = -10 * (hitAt - t);
+          rider.pos.y = b.terrain.heightAt(rider.pos.x, rider.pos.z);
+        } : null);
+      }
+    }
+  }
+  return cases;
+}
+const ITEM_DIRS = (a, weapon) => {
+  const keep = a.weapons;
+  const wi = a.wi;
+  a.weapons = [weapon];
+  a.wi = 0;
+  const dirs = a.weapon.dirs || ['right'];
+  a.weapons = keep;
+  a.wi = wi;
+  return dirs;
+};
+
+// ---- ?balance ----------------------------------------------------------------------------
+
+const BALANCE_LIMIT = 300;
+
+async function balanceMode(game, show, ctx) {
+  const n = ctx.balance;
+  const base = ctx.seed ?? SEEDS.balance;
+  const battles = [];
+  for (let i = 0; i < n; i++) {
+    const seed = base + i;
+    show(`Баланс: бій ${i + 1} з ${n} (засів ${seed})…`);
+    const b = await openBattle(game, ctx, { preset: 'low', army: BALANCE_ARMY, armySeed: seed, realHp: true, seed: Math.imul(seed, 2654435761) >>> 0 });
+    const back = simulateOnly(b);
+    b.paused = true;
+    const probe = blowProbe(b, false);
+    // the player out of it: 65 on 65 soldiers
+    if (b.player && b.player.alive) b.player.die(null, 'blunt');
+    const proto = Agent.prototype;
+    const die = proto.die;
+    let decidedAt = null;
+    let firstKill = null;
+    let kills = 0;
+    proto.die = function (killer, dtype) {
+      const was = this.alive && this.battle === b;
+      die.call(this, killer, dtype);
+      if (!was) return;
+      kills++;
+      if (firstKill == null) firstKill = b.time;
+      if (decidedAt == null && !b.agents.some((a) => a.alive && a.team === this.team)) decidedAt = b.time;
+    };
+    try {
+      while (decidedAt == null && !b.ended && b.time < BALANCE_LIMIT) {
+        inStream(b, () => b.debugSimulate(1));
+        if (Math.round(b.time) % 10 === 0) {
+          show(`Баланс: бій ${i + 1} з ${n} (засів ${seed}), ${Math.round(b.time)} с…`);
+          await wait(0);
+        }
+      }
+    } finally {
+      proto.die = die;
+      b.probe = null;
+      back();
+    }
+    const alive = [0, 1].map((s) => b.agents.filter((a) => a.alive && a.team === s).length);
+    const duration = decidedAt ?? Math.min(b.time, BALANCE_LIMIT);
+    const sum = blowSummary(probe);
+    battles.push({
+      seed,
+      duration: r3(duration),
+      decided: decidedAt != null,
+      kills,
+      killsPerMin: r3(kills / (duration / 60)),
+      // (from the first death: the fight without the armies' approach)
+      firstKill: r3(firstKill),
+      killsPerMinFight: firstKill == null ? null : r3(kills / Math.max(1e-3, (duration - firstKill) / 60)),
+      winner: decidedAt == null ? null : alive[0] > 0 ? 0 : 1,
+      alive,
+      checks: sum.checks,
+      ...sum.shares,
+    });
+  }
+  if (game.battle) game.battle.finish('retreat');
+  const of = (k) => spread(battles.map((x) => x[k]));
+  const summary = { killsPerMin: of('killsPerMin'), killsPerMinFight: of('killsPerMinFight'), duration: of('duration'), firstKill: of('firstKill'), hit: of('hit'), horse: of('horse'), block: of('block'), miss: of('miss'), wins: [0, 1].map((s) => battles.filter((x) => x.winner === s).length) };
+  return {
+    army: BALANCE_ARMY,
+    limit: BALANCE_LIMIT,
+    battles,
+    spread: summary,
+    summary: [
+      `Убитих за хвилину: ${num(summary.killsPerMin.mean)} ± ${num(summary.killsPerMin.sd)} (від першої смерті ${num(summary.killsPerMinFight.mean)} ± ${num(summary.killsPerMinFight.sd)}); бій триває ${num(summary.duration.mean)} ± ${num(summary.duration.sd)} с, перша смерть на ${num(summary.firstKill.mean)} с`,
+      `Влучання ${pc(summary.hit.mean)} ± ${pc(summary.hit.sd)}, блоки ${pc(summary.block.mean)} ± ${pc(summary.block.sd)}, промахи ${pc(summary.miss.mean)} ± ${pc(summary.miss.sd)}`,
+      `Перемоги: наші ${summary.wins[0]}, вороги ${summary.wins[1]} з ${battles.length}`,
+    ],
+  };
+}
+
+// ---- the page ----------------------------------------------------------------------------
+
+const TITLES = { melee: 'піша січа', falls: 'падіння з коней', duel: 'поєдинки', balance: 'баланс' };
+// minutes it takes on a laptop, with room to spare (in the container: melee
+// and falls 50 s, of it 28 s of frame times on the wall clock; 10 battles of
+// balance 14 s; the duels 4 s); balance: for 10 battles
+const MINUTES = { melee: 1.5, falls: 1.5, duel: 0.5, balance: 1 };
+const RUN = { melee: meleeMode, falls: fallsMode, duel: duelMode, balance: balanceMode };
+
+export async function runMode(game, mode, params) {
+  const quick = params.has('quick');
+  const balance = Math.max(1, Number(params.get('balance')) || 10);
+  const seed = params.has('seed') ? Number(params.get('seed')) : null;
+  // ?melee&hp: with their real hit points (they die); &frames=N: N simulated
+  // frames (30 a second) in each of its passes
+  const hp = params.has('hp');
+  const frames = Number(params.get('frames')) || null;
+  const out = panel();
+  const head = `<b>Бенчмарк битви: ${TITLES[mode]}</b><br>`;
+  const show = (text) => (out.innerHTML = head + text);
+  const minutes = mode === 'balance' ? (balance * MINUTES.balance) / 10 : quick ? MINUTES[mode] * 0.5 : MINUTES[mode];
+  show(`Не чіпайте мишу й клавіатуру ${minutes < 1 ? 'до хвилини' : `≈${num(Math.ceil(minutes * 2) / 2)} хв`}. Підключіть зарядку.`);
+  while (document.hidden) await wait(250);
+  await game.charactersLoading;
+  await wait(500);
+  const ctx = { quick, balance, seed, hp, frames, random: Math.random, device: null, refresh: refreshOf(await frameStamps(90)) };
+  const calib = [calibrate()];
+  const started = performance.now();
+  let result;
+  try {
+    result = await RUN[mode](game, show, ctx);
+  } catch (e) {
+    // (on the page and in the report: nothing to wait for)
+    const error = String((e && e.stack) || e);
+    console.error(e);
+    const report = { mode, date: new Date().toISOString(), build: BUILD, quick, device: ctx.device, error };
+    resultPanel(out, `${head}<b>Помилка:</b> заміри не вдалися. Скопіюйте JSON нижче й надішліть його.<pre style="white-space:pre-wrap;font:12px monospace;margin:6px 0">${error.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])}</pre>`, report);
+    return report;
+  } finally {
+    Math.random = ctx.random;
+  }
+  calib.push(calibrate());
+  if (game.battle) game.battle.setRenderHeight(null);
+  const report = { mode, date: new Date().toISOString(), build: BUILD, quick, device: ctx.device, calibMs: calib, seconds: Math.round((performance.now() - started) / 1000), ...result };
+  const rows = (report.results || [])
+    .map((r) => `<tr><td>${r.view === 'close' ? 'ближче' : 'обліт'}</td><td><b>${r.fps}</b></td><td>${r.p50}</td><td>${r.cpuP50}</td><td>${r.animMs ?? '–'}</td><td>${r.stepMs ?? '–'}</td><td>${Math.round(r.attackShare * 100)}</td><td>${r.calls}</td></tr>`)
+    .join('');
+  resultPanel(out, `${head}<b>Готово.</b> Скопіюйте JSON нижче й надішліть його.<br>
+    <small>Версія ${BUILD}; ${ctx.device ? ctx.device.gpu : ''}; тест процесора: ${calib.map((x) => num(x)).join(' / ')} мс; ${report.seconds} с</small>
+    ${rows ? `<table style="border-collapse:collapse;margin:8px 0;width:100%" cellpadding="3">
+      <tr style="text-align:left;border-bottom:1px solid #8a7"><th>Вид (середня, 900p)</th><th>FPS</th><th>кадр p50, мс</th><th>CPU, мс</th><th>пози, мс</th><th>крок, мс</th><th>в атаці, %</th><th>виклики</th></tr>${rows}</table>` : ''}
+    <ul style="margin:6px 0;padding-left:18px">${(report.summary || []).map((s) => `<li>${s}</li>`).join('')}</ul>`, report);
+  return report;
+}
