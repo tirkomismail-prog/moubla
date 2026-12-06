@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { ITEMS } from '../data/items.js';
 import { TROOPS } from '../data/troops.js';
-import { buildHuman, buildHorse, weaponGeo, shieldGeo, nockedGeo, stringGeo, bowNock, armQuat, pickSkin, pickHair, ARROW_NOCK, ARROW_REST, BOW_CANT, BOW_LOWER, STRING_NOCK } from './models.js';
+import { buildHuman, buildHorse, weaponGeo, shieldGeo, nockedGeo, stringGeo, bowNock, armQuat, armQuatOf, pickSkin, pickHair, ARROW_NOCK, ARROW_REST, BOW_CANT, BOW_LOWER, STRING_NOCK } from './models.js';
 import { SkinnedHorse, horseReady } from './horse.js';
 import { T, allowedDir } from './combat.js';
 import { strikeState, strikePoint, solveStrike, shortOf, weaponSpec, poseTier, TOP_LEAST, SHIFT_TIME } from './strike.js';
@@ -404,7 +404,6 @@ const LOW_MARGIN = 0.02;
 // its length) for both hands on the weapon in a blow, as the realistic
 // body bends its elbow (Agent.hitPose)
 const LOW_SHORT = 0.75;
-const SR = { q: new THREE.Quaternion(), scale: 1 };
 
 const Z = new THREE.Vector3(0, 0, 1);
 // (the low graphics' second hand's place on the weapon: secondRig)
@@ -456,10 +455,112 @@ function span(h, a, b) {
 // a guard keeps most of his.
 function turnTo(o, x, y, z) {
   const e = o.rotation;
-  if (e.x !== x || e.y !== y || e.z !== z) e.set(x, y, z);
+  if (e._x !== x || e._y !== y || e._z !== z) turnNow(o, e, x, y, z);
 }
+// (as rotation.set does it: whatever it was, but not again for the very
+// same angles, signs of 0 and all; and about its x alone, the rest as they
+// are, as rotation.x =)
+function turnSet(o, x, y, z) {
+  const e = o.rotation;
+  if (!same(e._x, x) || !same(e._y, y) || !same(e._z, z)) turnNow(o, e, x, y, z);
+}
+const same = (a, b) => a === b && (a !== 0 || 1 / a === 1 / b);
+const turnX = (o, x) => turnSet(o, x, o.rotation._y, o.rotation._z);
+// (The rotation `e` of `o` set, and its quaternion worked out as three.js's
+// Quaternion.setFromEuler works it out for the orders the rigs use, XYZ and
+// YXZ, step by step, the same to the last bit, into three.js's own fields
+// `_x`.. as it writes them: not through rotation.set, its callback, the
+// switch on the order and the getters, for every part of every soldier
+// turned every frame; on the lowest preset that round was some 15 % of the
+// time spent posing. An angle of 0 has the cosine 1 and its own sine.)
+function turnNow(o, e, x, y, z) {
+  const order = e._order;
+  if (order !== 'XYZ' && order !== 'YXZ') {
+    e.set(x, y, z);
+    return;
+  }
+  e._x = x;
+  e._y = y;
+  e._z = z;
+  const hx = x / 2;
+  const hy = y / 2;
+  const hz = z / 2;
+  const c1 = hx === 0 ? 1 : Math.cos(hx);
+  const c2 = hy === 0 ? 1 : Math.cos(hy);
+  const c3 = hz === 0 ? 1 : Math.cos(hz);
+  const s1 = hx === 0 ? hx : Math.sin(hx);
+  const s2 = hy === 0 ? hy : Math.sin(hy);
+  const s3 = hz === 0 ? hz : Math.sin(hz);
+  const q = o.quaternion;
+  if (order === 'XYZ') {
+    q._x = s1 * c2 * c3 + c1 * s2 * s3;
+    q._y = c1 * s2 * c3 - s1 * c2 * s3;
+    q._z = c1 * c2 * s3 + s1 * s2 * c3;
+    q._w = c1 * c2 * c3 - s1 * s2 * s3;
+  } else {
+    q._x = s1 * c2 * c3 + c1 * s2 * s3;
+    q._y = c1 * s2 * c3 - s1 * c2 * s3;
+    q._z = c1 * c2 * s3 - s1 * s2 * c3;
+    q._w = c1 * c2 * c3 + s1 * s2 * s3;
+  }
+}
+// (And the other way: the quaternion copied, its rotation worked out as
+// three.js's Euler.setFromQuaternion works it out, Matrix4.compose's terms
+// of a scale of 1 and then setFromRotationMatrix, step by step, the same to
+// the last bit, not through copy's callback.)
 function quatTo(o, q) {
-  if (!o.quaternion.equals(q)) o.quaternion.copy(q);
+  const p = o.quaternion;
+  const x = q._x;
+  const y = q._y;
+  const z = q._z;
+  const w = q._w;
+  if (p._x === x && p._y === y && p._z === z && p._w === w) return;
+  const e = o.rotation;
+  const order = e._order;
+  if (order !== 'XYZ' && order !== 'YXZ') {
+    p.copy(q);
+    return;
+  }
+  p._x = x;
+  p._y = y;
+  p._z = z;
+  p._w = w;
+  const x2 = x + x;
+  const y2 = y + y;
+  const z2 = z + z;
+  const xx = x * x2;
+  const xy = x * y2;
+  const xz = x * z2;
+  const yy = y * y2;
+  const yz = y * z2;
+  const zz = z * z2;
+  const wx = w * x2;
+  const wy = w * y2;
+  const wz = w * z2;
+  const m11 = 1 - (yy + zz);
+  const m22 = 1 - (xx + zz);
+  const m33 = 1 - (xx + yy);
+  const m13 = xz + wy;
+  const m23 = yz - wx;
+  if (order === 'XYZ') {
+    e._y = Math.asin(Math.max(-1, Math.min(1, m13)));
+    if (Math.abs(m13) < 0.9999999) {
+      e._x = Math.atan2(-m23, m33);
+      e._z = Math.atan2(-(xy - wz), m11);
+    } else {
+      e._x = Math.atan2(yz + wx, m22);
+      e._z = 0;
+    }
+  } else {
+    e._x = Math.asin(-Math.max(-1, Math.min(1, m23)));
+    if (Math.abs(m23) < 0.9999999) {
+      e._y = Math.atan2(m13, m33);
+      e._z = Math.atan2(xy + wz, m22);
+    } else {
+      e._y = Math.atan2(-(xz - wy), m11);
+      e._z = 0;
+    }
+  }
 }
 
 const SHIELD_POSE = {
@@ -623,6 +724,9 @@ export class Agent {
     }
     if (!eq.weapons.length) eq.weapons = ['club'];
     this.weapons = eq.weapons;
+    // (the weapon in hand looked up: its id, the item; weapon)
+    this._weaponId = null;
+    this._weaponItem = null;
     this.shield = eq.shield || null;
     this.armorItem = eq.armor ? ITEMS[eq.armor] : null;
     this.helmItem = eq.helmet ? ITEMS[eq.helmet] : null;
@@ -750,7 +854,7 @@ export class Agent {
     this.stringAt = new THREE.Vector3();
     this.bodyYaw = this.yaw;
     this.seatTurn = 0;
-    this._pose = this._poses = this._draw = this._idle = this._secondArm = null;
+    this._pose = this._poses = this._draw = this._idle = this._secondArm = this._secondRig = null;
     this.strikeParts();
     this.setupMeshes();
     this.walkPhase = Math.random() * 6;
@@ -792,8 +896,15 @@ export class Agent {
 
   // ---- equipment helpers --------------------------------------------------------------
 
+  // The item in hand (ITEMS), kept for the id it was looked up by: asked for
+  // many times a frame, and ITEMS is a table of many.
   get weapon() {
-    return ITEMS[this.weapons[this.wi]];
+    const id = this.weapons[this.wi];
+    if (id !== this._weaponId) {
+      this._weaponId = id;
+      this._weaponItem = ITEMS[id];
+    }
+    return this._weaponItem;
   }
 
   isRanged() {
@@ -1491,25 +1602,36 @@ export class Agent {
     const tab = this.poses();
     const set = w.cls === 'spear' ? tab.pole : w.twoHanded ? tab.two : tab.one;
     let idle = set.idle;
-    // (at rest and on the move: restShare)
-    const rest = (still, moving) => {
-      idle = this._idle || (this._idle = armPose());
-      blendPose(idle, moving, still, this.restShare());
-    };
+    // (at rest and on the move: restShare, between `still` and `moving`)
+    let still = null;
+    let moving = null;
     if (w.lance) {
       if (this.couched) idle = tab.couch;
       else if (this.horse) idle = tab.rideLance;
       else if (this.isPlayer) idle = tab.pole.trail;
-      else rest(tab.idleLance, tab.carryLance);
+      else {
+        still = tab.idleLance;
+        moving = tab.carryLance;
+      }
     } else if (set === tab.one && (this.horse || w.cls === 'throw')) idle = tab.upright;
     // (a pole stood on the ground at rest, carried upright on the move or
     // on a horse; the player's at the trail)
     else if (set === tab.pole) {
       if (this.isPlayer) idle = set.trail;
-      else rest(set.idle, set.carry);
+      else {
+        still = set.idle;
+        moving = set.carry;
+      }
     }
     // (point down at rest, on the shoulder on the move or on a horse)
-    else if (w.twoHanded) rest(set.idle, set.carry);
+    else if (w.twoHanded) {
+      still = set.idle;
+      moving = set.carry;
+    }
+    if (still) {
+      idle = this._idle || (this._idle = armPose());
+      blendPose(idle, moving, still, this.restShare());
+    }
     if (w.cls === 'bow') {
       blendPose(out, tab.bowRest, tab.bowRest, 0);
       this._shownOnce = false;
@@ -2028,7 +2150,10 @@ export class Agent {
       const wrist = e.normalize().multiplyScalar(-g).add(out.hand);
       const over = wrist.distanceTo(S) - most;
       if (over <= 0.005) break;
-      reach.want = Math.max(reach.min, reach.want - over - 0.01);
+      // (drawn in as far as it goes already: as it was)
+      const next = Math.max(reach.min, reach.want - over - 0.01);
+      if (next === reach.want) break;
+      reach.want = next;
       solveStrike(S, c, spec, reach, low, out, end, two);
     }
     reach.want = want;
@@ -2040,21 +2165,61 @@ export class Agent {
   // quaternion and the wrist's angle in the torso's space (`toTorso`: the
   // world's into it), the hand's distance of the arm's length `len`, how far
   // the weapon slid back in the hand.
+  // (In plain numbers, step by step as the vectors' own methods go:
+  // subVectors, length, divideScalar, applyQuaternion, dot, addScaledVector,
+  // normalize; the same to the last bit, and a few of them in every blow
+  // worked out.)
   armTerms(out, S, sol, toTorso, len) {
-    const d = HP.d.subVectors(sol.hand, S);
-    const rho = d.length() || 1;
-    d.divideScalar(rho).applyQuaternion(toTorso);
-    const b = HP.b.copy(sol.blade).applyQuaternion(toTorso);
-    const along = b.dot(d);
-    b.addScaledVector(d, -along);
-    out.wrist = Math.atan2(along, b.length());
+    const qx = toTorso.x;
+    const qy = toTorso.y;
+    const qz = toTorso.z;
+    const qw = toTorso.w;
+    // the arm's way, the hand from the shoulder, in the torso's space (d)
+    let x = sol.hand.x - S.x;
+    let y = sol.hand.y - S.y;
+    let z = sol.hand.z - S.z;
+    const rho = Math.sqrt(x * x + y * y + z * z) || 1;
+    const inv = 1 / rho;
+    x *= inv;
+    y *= inv;
+    z *= inv;
+    let tx = 2 * (qy * z - qz * y);
+    let ty = 2 * (qz * x - qx * z);
+    let tz = 2 * (qx * y - qy * x);
+    const dx = x + qw * tx + qy * tz - qz * ty;
+    const dy = y + qw * ty + qz * tx - qx * tz;
+    const dz = z + qw * tz + qx * ty - qy * tx;
+    // the blade's (b), less its share along the arm: the wrist's bend
+    x = sol.blade.x;
+    y = sol.blade.y;
+    z = sol.blade.z;
+    tx = 2 * (qy * z - qz * y);
+    ty = 2 * (qz * x - qx * z);
+    tz = 2 * (qx * y - qy * x);
+    let bx = x + qw * tx + qy * tz - qz * ty;
+    let by = y + qw * ty + qz * tx - qx * tz;
+    let bz = z + qw * tz + qx * ty - qy * tx;
+    const along = bx * dx + by * dy + bz * dz;
+    bx += dx * -along;
+    by += dy * -along;
+    bz += dz * -along;
+    out.wrist = Math.atan2(along, Math.sqrt(bx * bx + by * by + bz * bz));
     // (the way the wrist bends, square to the arm: the blade's; the blade
     // nearly along the arm, up (or ahead) more and more, TWIST_HOLD: else
     // the arm turns about itself at random as the blade passes its line)
-    const up = HP.w.set(0, 1, 0).addScaledVector(d, -d.y);
-    if (up.lengthSq() < 1e-4) up.set(0, 0, 1).addScaledVector(d, -d.z);
-    b.addScaledVector(up.normalize(), TWIST_HOLD);
-    armQuat([d.x, d.y, d.z], [b.x, b.y, b.z], out.q);
+    let ux = 0 + dx * -dy;
+    let uy = 1 + dy * -dy;
+    let uz = 0 + dz * -dy;
+    if (ux * ux + uy * uy + uz * uz < 1e-4) {
+      ux = 0 + dx * -dz;
+      uy = 0 + dy * -dz;
+      uz = 1 + dz * -dz;
+    }
+    const ui = 1 / (Math.sqrt(ux * ux + uy * uy + uz * uz) || 1);
+    bx += ux * ui * TWIST_HOLD;
+    by += uy * ui * TWIST_HOLD;
+    bz += uz * ui * TWIST_HOLD;
+    armQuatOf(dx, dy, dz, bx, by, bz, out.q);
     out.ext = Math.min(1, rho / len);
     out.slide = sol.slide || 0;
   }
@@ -2340,23 +2505,23 @@ export class Agent {
         hr.update(h, dt, this.battle);
         const pelvis = (this.body ? this.body.t.pelvisY : HIPS) * k;
         root.position.set(this.pos.x, this.pos.y + hr.seatY + hr.seatDY + SEAT_PELVIS - pelvis, this.pos.z);
-        root.rotation.set(hr.pitch, h.yaw, hr.roll);
+        turnSet(root, hr.pitch, h.yaw, hr.roll);
       } else {
         const sp = Math.abs(h.speed);
         h.phase += sp * dt * 1.25;
         const amp = Math.min(0.75, sp * 0.085);
         const ph = h.phase;
-        hr.legs[0].rotation.x = Math.sin(ph) * amp;
-        hr.legs[1].rotation.x = Math.sin(ph + 0.5) * amp;
-        hr.legs[2].rotation.x = Math.sin(ph + Math.PI) * amp;
-        hr.legs[3].rotation.x = Math.sin(ph + Math.PI + 0.5) * amp;
+        turnX(hr.legs[0], Math.sin(ph) * amp);
+        turnX(hr.legs[1], Math.sin(ph + 0.5) * amp);
+        turnX(hr.legs[2], Math.sin(ph + Math.PI) * amp);
+        turnX(hr.legs[3], Math.sin(ph + Math.PI + 0.5) * amp);
         bob = Math.abs(Math.sin(ph)) * 0.08 * Math.min(1, sp / 6);
         hr.body.position.y = bob;
-        hr.body.rotation.x = Math.sin(ph * 2) * 0.025 * Math.min(1, sp / 6);
+        turnX(hr.body, Math.sin(ph * 2) * 0.025 * Math.min(1, sp / 6));
         hr.root.position.copy(this.pos);
-        hr.root.rotation.y = h.yaw;
+        turnSet(hr.root, hr.root.rotation._x, h.yaw, hr.root.rotation._z);
         root.position.set(this.pos.x, this.pos.y + 0.8 + HIPS * (1 - k) + bob, this.pos.z);
-        root.rotation.set(0, h.yaw, 0);
+        turnSet(root, 0, h.yaw, 0);
       }
       r.hips.position.y = HIPS;
       turnTo(r.legL, -1.15, 0, 0.42);
@@ -2461,22 +2626,22 @@ export class Agent {
       const m = r.shieldMount;
       const k = Math.min(1, dt * 14);
       m.position.lerp(sp.pos, k);
-      m.rotation.y += (sp.rotY - m.rotation.y) * k;
-      m.rotation.x += (sp.rotX - m.rotation.x) * k;
+      const e = m.rotation;
+      turnSet(m, e._x + (sp.rotX - e._x) * k, e._y + (sp.rotY - e._y) * k, e._z);
     }
     if (bow) {
       this.archerRig(draw);
     } else if (sh) {
       // point the left arm at the shield grip
       tmpV.copy(r.shieldMount.position).sub(r.armL.position);
-      armQuat([tmpV.x, tmpV.y, tmpV.z], [0, 0, 1], tmpQ);
+      armQuatOf(tmpV.x, tmpV.y, tmpV.z, 0, 0, 1, tmpQ);
       quatTo(r.armL, tmpQ);
     } else if (w.lance && this.horse) {
       quatTo(r.armL, LEFT.lance);
     } else if (this.body || !secondRanges(w)) {
       // (the realistic body places its second hand itself)
       quatTo(r.armL, LEFT.free);
-    } else this.secondArm(dt, pose.free <= 0.5 && this.secondRig());
+    } else this.secondArm(dt, pose.free <= 0.5 ? this.secondRig() : null);
   }
 
   // How far the archer has raised his bow (raise), drawn its string (pull:
@@ -2548,7 +2713,7 @@ export class Agent {
     const up = F.b.set(0, 1, 0).addScaledVector(T, -T.y).normalize();
     const right = F.c.crossVectors(T, up);
     up.multiplyScalar(Math.cos(BOW_CANT)).addScaledVector(right, Math.sin(BOW_CANT));
-    armQuat([T.x, T.y, T.z], [up.x, up.y, up.z], F.q);
+    armQuatOf(T.x, T.y, T.z, up.x, up.y, up.z, F.q);
     quatTo(r.armL, F.q2.copy(LEFT.bowRest).slerp(F.q, d.raise));
     if (this.body) return;
     // (lowered, the bow points down ahead)
@@ -2559,7 +2724,7 @@ export class Agent {
     // the string by the bow first)
     const jaw = F.c.copy(JAW_LOW).applyQuaternion(r.neck.quaternion).add(r.neck.position).sub(r.armR.position);
     const len = jaw.length();
-    armQuat([jaw.x, jaw.y, jaw.z], [0, 0, 1], F.q);
+    armQuatOf(jaw.x, jaw.y, jaw.z, 0, 0, 1, F.q);
     quatTo(r.armR, F.q2.copy(r.armR.quaternion).slerp(F.q, d.raise));
     r.armR.scale.y = 1 + (len / r.armLen - 1) * d.raise;
     // the string to the hand, in the bow's space: taken as the hand comes,
@@ -2600,42 +2765,62 @@ export class Agent {
   // The low graphics' second hand on a two-handed weapon (grips.js SECOND):
   // the straight left arm at a point of its axis about its length away
   // (LOW_REACH: the arm made that much shorter or longer), or as near it as
-  // it reaches (into SR).
+  // it reaches: the arm's turn and length ({ q, scale }, his own, kept),
+  // worked out anew only when the right arm, the wrist or the weapon moved
+  // since (most frames of a man at rest, or on the move with his weapon at
+  // the carry, it is where it was; the rig's shoulders do not move).
   secondRig() {
     const r = this.rig;
+    const aq = r.armR.quaternion;
+    const hy = r.handR.position.y;
+    const sy = r.armR.scale.y;
+    const wx = r.wristR.rotation.x;
+    const w = this.weapon;
+    const sr = this._secondRig || (this._secondRig = { q: new THREE.Quaternion(), scale: 1, w: null, x: NaN, y: 0, z: 0, qw: 0, hy: 0, sy: 0, wx: 0 });
+    if (sr.w === w && sr.x === aq.x && sr.y === aq.y && sr.z === aq.z && sr.qw === aq.w && sr.hy === hy && sr.sy === sy && sr.wx === wx) return sr;
+    sr.w = w;
+    sr.x = aq.x;
+    sr.y = aq.y;
+    sr.z = aq.z;
+    sr.qw = aq.w;
+    sr.hy = hy;
+    sr.sy = sy;
+    sr.wx = wx;
     // the weapon's axis in the torso's space: from the wrist along the held item
-    const p = F.a.set(0, r.handR.position.y * r.armR.scale.y, 0).applyQuaternion(r.armR.quaternion).add(r.armR.position);
-    const dir = F.b.set(0, -Math.sin(r.wristR.rotation.x), Math.cos(r.wristR.rotation.x)).applyQuaternion(r.armR.quaternion);
+    const p = F.a.set(0, hy * sy, 0).applyQuaternion(aq).add(r.armR.position);
+    const dir = F.b.set(0, -Math.sin(wx), Math.cos(wx)).applyQuaternion(aq);
     // (his, in the rig's space: his height times larger)
     const k = this.stature.height;
+    const ranges = secondRanges(w);
     let s = NaN;
-    for (const range of secondRanges(this.weapon)) {
-      const [want, from, to] = secondFor(range, k, SECOND_AT);
-      s = rigidGrip(r.armL.position, p, dir, from / k, to / k, want / k, r.armLen * LOW_REACH[0], r.armLen * LOW_REACH[1]);
-      if (!Number.isNaN(s)) break;
+    for (let i = 0; i < ranges.length && Number.isNaN(s); i++) {
+      const at = secondFor(ranges[i], k, SECOND_AT);
+      s = rigidGrip(r.armL.position, p, dir, at[1] / k, at[2] / k, at[0] / k, r.armLen * LOW_REACH[0], r.armLen * LOW_REACH[1]);
     }
     // (out of reach: towards the place of the handle nearest the shoulder,
     // the arm as long or as short as it goes, to take it as soon as a blow
     // brings it back within reach)
     if (Number.isNaN(s)) {
-      const [, from, to] = secondFor(secondRanges(this.weapon)[0], k, SECOND_AT);
-      s = clamp(F.c.subVectors(r.armL.position, p).dot(dir), from / k, to / k);
+      const at = secondFor(ranges[0], k, SECOND_AT);
+      s = clamp(F.c.subVectors(r.armL.position, p).dot(dir), at[1] / k, at[2] / k);
     }
     p.addScaledVector(dir, s).sub(r.armL.position);
-    armQuat([p.x, p.y, p.z], [dir.x, dir.y, dir.z], SR.q);
-    SR.scale = clamp(p.length() / r.armLen, LOW_REACH[0], LOW_REACH[1]);
-    return true;
+    armQuatOf(p.x, p.y, p.z, dir.x, dir.y, dir.z, sr.q);
+    sr.scale = clamp(p.length() / r.armLen, LOW_REACH[0], LOW_REACH[1]);
+    return sr;
   }
 
-  // The low graphics' left arm on a two-handed weapon (secondRig: `on`, at
-  // SR), or hanging free if it does not reach the handle. On the handle it
-  // goes with it, however fast the blow moves it; where the grip leaps to
-  // another place on the handle (more than twice as far as the right arm
-  // turned, and SECOND_LEAP more), and onto the handle and off it, it moves
-  // at SECOND_TURN rad/s on top of the handle's own motion (a blow can take
-  // the handle out of reach for a frame or two, and the arm would flip).
-  secondArm(dt, on) {
+  // The low graphics' left arm on a two-handed weapon (`sr`: secondRig's
+  // place on it; null: off it), or hanging free if it does not reach the
+  // handle. On the handle it goes with it, however fast the blow moves it;
+  // where the grip leaps to another place on the handle (more than twice as
+  // far as the right arm turned, and SECOND_LEAP more), and onto the handle
+  // and off it, it moves at SECOND_TURN rad/s on top of the handle's own
+  // motion (a blow can take the handle out of reach for a frame or two, and
+  // the arm would flip).
+  secondArm(dt, sr) {
     const r = this.rig;
+    const on = sr !== null;
     const s = this._secondArm || (this._secondArm = { q: r.armL.quaternion.clone(), scale: r.armL.scale.y, held: false, hangs: false, on: false, to: r.armL.quaternion.clone(), armR: r.armR.quaternion.clone() });
     // (hanging free already: as it is)
     if (!on && s.hangs) {
@@ -2643,8 +2828,8 @@ export class Agent {
       s.on = false;
       return;
     }
-    const to = on ? SR.q : LEFT.free;
-    const scale = on ? SR.scale : 1;
+    const to = on ? sr.q : LEFT.free;
+    const scale = on ? sr.scale : 1;
     // (on it, and the handle moved no farther than it follows at once, the
     // way below: with it, at once, as that would; a cosine of half the
     // angle, not the angle)

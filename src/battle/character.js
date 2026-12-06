@@ -1115,6 +1115,15 @@ export class SkinnedHuman {
       this.grip[s] = g;
     }
     this.handPose = { l: 'relaxed', r: 'relaxed' };
+    this.fingersAs = { l: null, r: null };
+    // (and their own matrices worked out as fingers() turns them, not with
+    // every pose of his skeleton: nothing else moves them)
+    for (const name in this.bones) {
+      if (!FINGER.test(name)) continue;
+      const bone = this.bones[name];
+      bone.updateMatrix();
+      bone.matrixAutoUpdate = false;
+    }
     // the arms' bones from the spine out (arms() works out their world
     // matrices), and each arm's upper, lower and hand
     this.armChain = ['l', 'r'].flatMap((s) => [`clavicle_${s}`, `upperarm_${s}`, `lowerarm_${s}`, `hand_${s}`].map((n) => this.bones[n]));
@@ -1380,9 +1389,11 @@ export class SkinnedHuman {
   // The places of his pelvis, his spine's three bones and his shoulders
   // (upperarm_r, upperarm_l) as the clips pose them, before pose() turns
   // them (in his own space), and the turn of his hips then: shoulderAt.
+  // (`n`: how many times they were taken, for what shoulderAt keeps of them.)
   holdTrunk(agent) {
     const b = this.bones;
-    const h = this.held || (this.held = { pel: new THREE.Vector3(), p1: new THREE.Vector3(), p2: new THREE.Vector3(), p3: new THREE.Vector3(), s0: new THREE.Vector3(), s0l: new THREE.Vector3(), hy: 0 });
+    const h = this.held || (this.held = { pel: new THREE.Vector3(), p1: new THREE.Vector3(), p2: new THREE.Vector3(), p3: new THREE.Vector3(), s0: new THREE.Vector3(), s0l: new THREE.Vector3(), hy: 0, n: 0, turned: null });
+    h.n++;
     for (const name of ['spine_01', 'spine_02', 'spine_03', 'clavicle_r', 'upperarm_r', 'clavicle_l', 'upperarm_l']) refresh(b[name]);
     h.pel.setFromMatrixPosition(b.pelvis.matrixWorld);
     h.p1.setFromMatrixPosition(b.spine_01.matrixWorld);
@@ -1404,16 +1415,14 @@ export class SkinnedHuman {
   // meanwhile).
   shoulderAt(agent, T, out, left = false) {
     const h = this.held;
-    const hy = h.hy;
-    const yq = SH.y.setFromAxisAngle(Y, hy);
-    const step = SH.step.identity().slerp(SH.t.copy(T).premultiply(SH.yi.setFromAxisAngle(Y, -hy)), 1 / 3);
-    const p1 = SH.a.copy(h.p1).sub(h.pel).applyQuaternion(yq).add(h.pel);
-    const d12 = SH.b.copy(h.p2).sub(h.p1).applyQuaternion(yq);
-    const d23 = SH.c.copy(h.p3).sub(h.p2).applyQuaternion(yq);
-    const d3s = SH.d.copy(left ? h.s0l : h.s0).sub(h.p3).applyQuaternion(yq);
+    // (the trunk turned to where his hips were, worked out once for what
+    // holdTrunk took: heldTurned)
+    const k = h.turned && h.turned.n === h.n ? h.turned : heldTurned(h);
+    const step = SH.step.identity().slerp(SH.t.copy(T).premultiply(k.yi), 1 / 3);
+    const d3s = SH.d.copy(left ? k.d3sl : k.d3s);
     // p1 + I (d12 + I (d23 + I d3s)), I the step
-    d3s.applyQuaternion(step).add(d23).applyQuaternion(step).add(d12).applyQuaternion(step);
-    return out.copy(p1).add(d3s);
+    d3s.applyQuaternion(step).add(k.d23).applyQuaternion(step).add(k.d12).applyQuaternion(step);
+    return out.copy(k.p1).add(d3s);
   }
 
   locomotion(agent, dt) {
@@ -1802,11 +1811,23 @@ export class SkinnedHuman {
     this.placeWrist(s, wrist, handWorld, rootQ, pole);
   }
 
+  // His fingers as his hands' poses have them (handPose); nothing else turns
+  // them (the clips leave them out), so a hand's are set only when its pose
+  // changes (fingersAs: the pose they are in), and their own matrices with
+  // them (the skeleton's pose leaves them as they are: matrixAutoUpdate).
   fingers() {
     const b = this.bones;
-    for (const s of ['l', 'r']) {
+    const as = this.fingersAs;
+    for (let k = 0; k < 2; k++) {
+      const s = k ? 'r' : 'l';
       const pose = this.t.hands[s][this.handPose[s]];
-      for (const name in pose) b[name].quaternion.copy(pose[name]);
+      if (as[s] === pose) continue;
+      as[s] = pose;
+      for (const name in pose) {
+        const bone = b[name];
+        bone.quaternion.copy(pose[name]);
+        bone.updateMatrix();
+      }
     }
   }
 
@@ -1985,14 +2006,29 @@ const scratch = (vs, qs, extra = {}) => {
 };
 const U = scratch(['v1', 'v2', 'v3', 'v4', 'p'], ['rootQ', 'a', 'b', 'c', 'd', 'inc', 'q'], { toLocal: new THREE.Matrix4(), one: new THREE.Vector3(1, 1, 1), e: new THREE.Euler() });
 const A = scratch(['wristP', 'pos', 'dir', 'hang', 'sway', 'd0', 'd1', 'butt', 'grip', 'held'], ['wristQ', 'q', 'q2', 'qp', 'qp2'], { m: new THREE.Matrix4(), m2: new THREE.Matrix4() });
-const SH = scratch(['a', 'b', 'c', 'd'], ['y', 'yi', 't', 'step']);
+const SH = scratch(['d'], ['y', 't', 'step']);
+// His trunk as holdTrunk took it (`h`), turned about the upright to where
+// his hips were then (hy): the first spine bone's place (p1), the ways on
+// to the next two and to each shoulder (d12, d23, d3s, d3sl), and the turn
+// back from the hips' (yi), kept on it for its `n` (shoulderAt).
+function heldTurned(h) {
+  const k = h.turned || (h.turned = { n: 0, yi: new THREE.Quaternion(), p1: new THREE.Vector3(), d12: new THREE.Vector3(), d23: new THREE.Vector3(), d3s: new THREE.Vector3(), d3sl: new THREE.Vector3() });
+  const yq = SH.y.setFromAxisAngle(Y, h.hy);
+  k.yi.setFromAxisAngle(Y, -h.hy);
+  k.p1.copy(h.p1).sub(h.pel).applyQuaternion(yq).add(h.pel);
+  k.d12.copy(h.p2).sub(h.p1).applyQuaternion(yq);
+  k.d23.copy(h.p3).sub(h.p2).applyQuaternion(yq);
+  k.d3s.copy(h.s0).sub(h.p3).applyQuaternion(yq);
+  k.d3sl.copy(h.s0l).sub(h.p3).applyQuaternion(yq);
+  k.n = h.n;
+  return k;
+}
 const SA = { want: Array.from({ length: 3 }, () => new THREE.Quaternion()), p: new THREE.Quaternion() };
 const S2 = scratch(['p', 'dir', 'sh', 'w'], ['q', 'q2', 'q3'], { h: scratch(['grip', 'wrist', 'len', 'knuck', 'palm'], []), range: [0, 0, 0] });
 const AR = scratch(['T', 'up', 'right', 'x', 'y', 'jaw', 'g', 'ro', 'v', 's', 'rest', 'grip', 'p', 'at', 'w', 'wh', 'pole', 'pole2', 'meet'],
   ['q', 'aimQ', 'bowQ', 'hq', 'hr', 'q2', 'qh'], { m: new THREE.Matrix4(), bm: new THREE.Matrix4() });
 const H = scratch(['len', 'knuck', 'palm', 'wrist', 'shoulder', 'pole'], ['q', 'inv', 'lower'], { m: new THREE.Matrix4() });
 const WR = scratch([], ['inv']);
-const WQ = scratch(['p', 's'], []);
 const RW = scratch([], ['p', 'inv']);
 const SQ = scratch([], ['p']);
 const AI = scratch(['from', 'pos', 'to'], ['q', 'r']);
@@ -2016,9 +2052,55 @@ function worldRot(frameQ, local, out) {
   return out.copy(frameQ).multiply(local).multiply(WR.inv.copy(frameQ).invert());
 }
 
-function worldQuat(o, out) {
-  o.matrixWorld.decompose(WQ.p, out, WQ.s);
-  return out;
+// The world rotation of `o` (into `out`): its world matrix's, as three.js's
+// Matrix4.decompose works it out (the scale's columns taken out, a negative
+// determinant's from the first, then Quaternion.setFromRotationMatrix),
+// step by step, the same to the last bit; without the place and the scale
+// written out and the matrix copied, a dozen times for every man posed.
+export function worldQuat(o, out) {
+  const te = o.matrixWorld.elements;
+  const n11 = te[0];
+  const n12 = te[4];
+  const n13 = te[8];
+  const n21 = te[1];
+  const n22 = te[5];
+  const n23 = te[9];
+  const n31 = te[2];
+  const n32 = te[6];
+  const n33 = te[10];
+  const det = n11 * (n22 * n33 - n23 * n32) - n12 * (n21 * n33 - n23 * n31) + n13 * (n21 * n32 - n22 * n31);
+  if (det === 0) return out.identity();
+  let sx = Math.sqrt(n11 * n11 + n21 * n21 + n31 * n31);
+  const sy = Math.sqrt(n12 * n12 + n22 * n22 + n32 * n32);
+  const sz = Math.sqrt(n13 * n13 + n23 * n23 + n33 * n33);
+  if (det < 0) sx = -sx;
+  const ix = 1 / sx;
+  const iy = 1 / sy;
+  const iz = 1 / sz;
+  const m11 = n11 * ix;
+  const m21 = n21 * ix;
+  const m31 = n31 * ix;
+  const m12 = n12 * iy;
+  const m22 = n22 * iy;
+  const m32 = n32 * iy;
+  const m13 = n13 * iz;
+  const m23 = n23 * iz;
+  const m33 = n33 * iz;
+  const trace = m11 + m22 + m33;
+  if (trace > 0) {
+    const k = 0.5 / Math.sqrt(trace + 1.0);
+    return out.set((m32 - m23) * k, (m13 - m31) * k, (m21 - m12) * k, 0.25 / k);
+  }
+  if (m11 > m22 && m11 > m33) {
+    const k = 2.0 * Math.sqrt(1.0 + m11 - m22 - m33);
+    return out.set(0.25 * k, (m12 + m21) / k, (m13 + m31) / k, (m32 - m23) / k);
+  }
+  if (m22 > m33) {
+    const k = 2.0 * Math.sqrt(1.0 + m22 - m11 - m33);
+    return out.set((m12 + m21) / k, 0.25 * k, (m23 + m32) / k, (m13 - m31) / k);
+  }
+  const k = 2.0 * Math.sqrt(1.0 + m33 - m11 - m22);
+  return out.set((m13 + m31) / k, (m23 + m32) / k, 0.25 * k, (m21 - m12) / k);
 }
 
 // Recompute a bone's world matrix from its (up to date) parent's, without

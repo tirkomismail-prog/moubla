@@ -268,7 +268,9 @@ function anatomy(t, part) {
       AN.kneeR.copy(LOW_KNEE).applyMatrix4(r.legR.matrixWorld);
     }
   }
-  for (const v of PARTS[part]) {
+  const moved = PARTS[part];
+  for (let i = 0; i < moved.length; i++) {
+    const v = moved[i];
     v.x += dx;
     v.y += dy;
     v.z += dz;
@@ -407,7 +409,7 @@ export function contactPoint(a, c, out) {
   const d = Math.hypot(dx, dz) || 1;
   const ux = dx / d;
   const uz = dz / d;
-  // (a cut: a radian round, cutAt's phi; a point: right there)
+  // (a cut: a radian round, landAt's; a point: right there)
   const cp = c.kind === 'cut' ? Math.cos(1) : 1;
   const sp = c.kind === 'cut' ? Math.sin(1) : 0;
   return out.set(c.c.x + c.r * (cp * ux + sp * uz * c.side), c.c.y, c.c.z + c.r * (cp * uz - sp * ux * c.side));
@@ -493,11 +495,14 @@ export function solveStrike(S, c, spec, reach, low, out, end = false, two = null
 
 // A cut or an overhead blow (solveStrike); false if the striking part
 // reaches the contact no way round it with both hands (`two`) on the weapon.
+// (Its ways round the contact, a dozen and more for every blow worked out,
+// in plain numbers: landAt.)
 function cutStrike(S, c, spec, reach, out, two) {
   out.slide = 0;
   const top = c.kind === 'top';
-  const at = top ? topAt : cutAt;
-  const [lo, hi, pref] = top ? TOP_WAYS : CUT_WAYS;
+  const ways = top ? TOP_SCAN : CUT_SCAN;
+  const lo = ways.th[0];
+  const pref = ways.pref;
   const s0 = spec.len * spec.at;
   const sMin = spec.len * spec.from;
   const sMax = spec.len * spec.to;
@@ -505,26 +510,31 @@ function cutStrike(S, c, spec, reach, out, two) {
   const crown = top ? c.c.y + c.r : c.c.y + 0.45;
   const P = V[0];
   const b = V[1];
-  const H = V[5];
-  aroundOf(S, c);
+  landFrom(S, c, reach, two, top);
+  const L = LAND;
+  const parry = c.parry;
+  const body = top && !parry ? c.body : null;
   // the ways round the contact: where along the blade it lands with the
-  // grip `reach.want` from S (S_[i], NaN: out of reach), how bad that is
-  // (slideCost, and the hand in his body: much)
+  // grip `reach.want` from S (SL[i], NaN: out of reach), how bad that is
+  // (past where it may slide to, much; away from its striking part, a
+  // little; the hand in his body, much)
   let best = -1;
   let bestCost = Infinity;
   for (let i = 0; i <= SCAN; i++) {
-    const th = lo + ((hi - lo) * i) / SCAN;
-    at(c, th, P, b);
-    const sl = along(S, P, b, reach, two);
-    TH[i] = th;
+    const sl = landAt(ways.co[i], ways.si[i]);
     SL[i] = sl;
     OK[i] = 0;
     if (!Number.isFinite(sl)) continue;
-    H.copy(P).addScaledVector(b, -sl);
-    // (the hand in his body; an overhead blow's blade past his head in it)
-    const bad = c.parry ? 0 : inside(H, c, crown) + (top && c.body ? Math.max(0, intoBody(P, b, spec.len - sl, c.body) - TOP_CLEAR) : 0);
+    // (the hand in his body, the grip `sl` back along the blade from the
+    // point; an overhead blow's blade past his head in it)
+    let bad = 0;
+    if (!parry) {
+      bad = inside(L.px + L.bx * -sl, L.py + L.by * -sl, L.pz + L.bz * -sl, crown);
+      if (body) bad += Math.max(0, intoBody(spec.len - sl, body) - TOP_CLEAR);
+    }
     OK[i] = bad > 0 ? 0 : 1;
-    const cost = slideCost(sl, s0, sMin, sMax) + 10 * bad;
+    const cl = sl < sMin ? sMin : sl > sMax ? sMax : sl;
+    const cost = 10 * Math.abs(sl - cl) + Math.abs(cl - s0) + 10 * bad;
     if (cost < bestCost) {
       bestCost = cost;
       best = i;
@@ -536,17 +546,17 @@ function cutStrike(S, c, spec, reach, out, two) {
   // the head (TOP_LEAST): with its striking part, else as near the end of
   // its blade as it slides to; rising only where nothing else reaches
   let land = s0;
-  let th = wayTo(S, c, reach, two, at, s0, top ? TOP_LEAST : lo, pref);
+  let th = wayTo(ways.th, s0, top ? TOP_LEAST : lo, pref);
   if (top && !Number.isFinite(th)) {
     land = sMax - TOP_SHORT;
-    th = wayTo(S, c, reach, two, at, land, TOP_LEAST, pref);
+    th = wayTo(ways.th, land, TOP_LEAST, pref);
     if (!Number.isFinite(th)) {
       land = s0;
-      th = wayTo(S, c, reach, two, at, s0, lo, pref);
+      th = wayTo(ways.th, s0, lo, pref);
     }
   }
   if (Number.isFinite(th)) {
-    at(c, th, P, b);
+    wayAt(th, P, b);
     out.blade.copy(b);
     out.hand.copy(P).addScaledVector(b, -land);
     out.s = land;
@@ -559,8 +569,8 @@ function cutStrike(S, c, spec, reach, out, two) {
   if (best >= 0) {
     // (close or far: the blade slid as far as it goes, the arm bent or
     // stretched as far as it goes)
-    out.way = TH[best];
-    at(c, TH[best], P, b);
+    out.way = ways.th[best];
+    wayAt(ways.th[best], P, b);
     const sl = Math.min(sMax, Math.max(sMin, SL[best]));
     out.blade.copy(b);
     out.hand.copy(P).addScaledVector(b, -sl);
@@ -574,15 +584,17 @@ function cutStrike(S, c, spec, reach, out, two) {
   let bestD = Infinity;
   let near = lo;
   for (let i = 0; i <= SCAN; i++) {
-    at(c, TH[i], P, b);
-    const w = V[2].subVectors(P, S);
-    const d = w.lengthSq() - w.dot(b) ** 2;
+    landAt(ways.co[i], ways.si[i]);
+    const wx = L.px - L.sx;
+    const wy = L.py - L.sy;
+    const wz = L.pz - L.sz;
+    const d = wx * wx + wy * wy + wz * wz - (wx * L.bx + wy * L.by + wz * L.bz) ** 2;
     if (d < bestD) {
       bestD = d;
-      near = TH[i];
+      near = ways.th[i];
     }
   }
-  at(c, near, P, b);
+  wayAt(near, P, b);
   out.blade.copy(b);
   out.hand.copy(P).addScaledVector(b, -sMax);
   out.s = sMax;
@@ -591,24 +603,22 @@ function cutStrike(S, c, spec, reach, out, two) {
   return true;
 }
 
-// The way round the contact `c` (cutStrike's scan, `at` its kind: cutAt,
-// topAt) from `least` on where the blade lands `s` along it with the grip
-// `reach.want` from S (and both hands on it, `two`), the hand out of him:
-// of those between two ways of the scan, the one nearest `pref`; NaN if
-// there is none.
-function wayTo(S, c, reach, two, at, s, least, pref) {
-  const P = V[0];
-  const b = V[1];
-  let th = NaN;
+// The way round the contact (cutStrike's scan: `th` its ways, SL and OK
+// where each lands and whether the hand is out of him; landFrom the blow)
+// from `least` on where the blade lands `s` along it with the grip
+// `reach.want` from S (and both hands on it), the hand out of him: of those
+// between two ways of the scan, the one nearest `pref`, halved down to it
+// eight times; NaN if there is none.
+function wayTo(th, s, least, pref) {
+  let way = NaN;
   for (let i = 0; i < SCAN; i++) {
-    if (TH[i + 1] < least || !OK[i] || !OK[i + 1] || (SL[i] - s) * (SL[i + 1] - s) > 0) continue;
-    let a0 = TH[i];
-    let a1 = TH[i + 1];
+    if (th[i + 1] < least || !OK[i] || !OK[i + 1] || (SL[i] - s) * (SL[i + 1] - s) > 0) continue;
+    let a0 = th[i];
+    let a1 = th[i + 1];
     let s1 = SL[i];
     for (let k = 0; k < 8; k++) {
       const m = (a0 + a1) / 2;
-      at(c, m, P, b);
-      const sm = along(S, P, b, reach, two);
+      const sm = landAt(Math.cos(m), Math.sin(m));
       if (!Number.isFinite(sm)) break;
       if ((s1 - s) * (sm - s) <= 0) a1 = m;
       else {
@@ -617,23 +627,25 @@ function wayTo(S, c, reach, two, at, s, least, pref) {
       }
     }
     const m = (a0 + a1) / 2;
-    if (m >= least && (!Number.isFinite(th) || Math.abs(m - pref) < Math.abs(th - pref))) th = m;
+    if (m >= least && (!Number.isFinite(way) || Math.abs(m - pref) < Math.abs(way - pref))) way = m;
   }
-  return th;
+  return way;
 }
 
 // How much deeper into a man's body (an upright capsule of BODY.r below
-// `top`, the top of its axis) than at P the blade from P along `b` goes in
-// its next `len` m (m, 0 if not): an overhead blow's past his head
-// (cutStrike; his head is in the top of that capsule).
-function intoBody(P, b, len, top) {
+// `top`, the top of its axis) than at the point the blade from it (landAt's,
+// LAND.px.., along LAND.bx..) goes in its next `len` m (m, 0 if not): an
+// overhead blow's past his head (cutStrike; his head is in the top of that
+// capsule).
+function intoBody(len, top) {
+  const L = LAND;
   let at = 0;
   let near = Infinity;
   for (let i = 0; i <= 3; i++) {
     const t = (len * i) / 3;
-    const x = P.x + b.x * t - top.x;
-    const y = P.y + b.y * t - top.y;
-    const z = P.z + b.z * t - top.z;
+    const x = L.px + L.bx * t - top.x;
+    const y = L.py + L.by * t - top.y;
+    const z = L.pz + L.bz * t - top.z;
     const d = y > 0 ? Math.sqrt(x * x + y * y + z * z) : Math.hypot(x, z);
     if (i === 0) at = d;
     else if (d < near) near = d;
@@ -668,8 +680,16 @@ const SLIDE_CLEAR = 0.03;
 const HAND_AHEAD = 0.15;
 const HAND_LEAST = -0.08;
 // a two-handed weapon's grip tried this many ways round the line to the
-// point for one the second hand reaches too (pointStrike)
+// point for one the second hand reaches too (pointStrike): a little each
+// way more and more, their cosines and sines (worked out once)
 const TURNS = 12;
+const TURN_CO = new Float64Array(TURNS + 1);
+const TURN_SI = new Float64Array(TURNS + 1);
+for (let i = 1; i <= TURNS; i++) {
+  const phi = (Math.PI * ((i + 1) >> 1)) / (TURNS / 2 + 1) * (i & 1 ? 1 : -1);
+  TURN_CO[i] = Math.cos(phi);
+  TURN_SI[i] = Math.sin(phi);
+}
 // How far the striking part of a blow (solveStrike's `sol`) is from the
 // surface of the contact `c` (m; 0 if on it or in).
 export function shortOf(c, sol) {
@@ -678,65 +698,175 @@ export function shortOf(c, sol) {
   return Math.max(0, P.distanceTo(c.c) - c.r);
 }
 
-// the ways round a contact solveStrike tries; theirs
+// the ways round a contact solveStrike tries (the scan's: their angles, as
+// they are tried, and cosines and sines, a cut's and an overhead blow's,
+// worked out once); theirs: where each lands, whether the hand is out of him
 const SCAN = 12;
-const TH = new Float64Array(SCAN + 1);
+function scanOf([lo, hi, pref]) {
+  const th = new Float64Array(SCAN + 1);
+  const co = new Float64Array(SCAN + 1);
+  const si = new Float64Array(SCAN + 1);
+  for (let i = 0; i <= SCAN; i++) {
+    th[i] = lo + ((hi - lo) * i) / SCAN;
+    co[i] = Math.cos(th[i]);
+    si[i] = Math.sin(th[i]);
+  }
+  return { th, co, si, pref };
+}
+const CUT_SCAN = scanOf(CUT_WAYS);
+const TOP_SCAN = scanOf(TOP_WAYS);
 const SL = new Float64Array(SCAN + 1);
 const OK = new Uint8Array(SCAN + 1);
 // a hand this far from the middle of the body struck at (m: his body 0.2,
-// the wrist behind the grip, 3 cm clear) below the top of his head
+// the wrist behind the grip, 3 cm clear) below the top of his head (its
+// square, and a hair more: beyond that the hand is surely clear of him, no
+// Math.hypot worked out)
 const HAND_CLEAR = 0.28;
+const HAND_CLEAR2 = (HAND_CLEAR * (1 + 1e-9)) ** 2;
 
-// How far the hand at H is inside the body about the contact `c` (m, 0 if
-// not): within HAND_CLEAR of the upright line through it, below `crown`.
-function inside(H, c, crown) {
-  if (H.y > crown) return 0;
-  return Math.max(0, HAND_CLEAR - Math.hypot(H.x - c.c.x, H.z - c.c.z));
+// How far the hand at (hx, hy, hz) is inside the body about the contact
+// (landFrom's: m, 0 if not): within HAND_CLEAR of the upright line through
+// it, below `crown`.
+function inside(hx, hy, hz, crown) {
+  if (hy > crown) return 0;
+  const dx = hx - LAND.cx;
+  const dz = hz - LAND.cz;
+  if (dx * dx + dz * dz > HAND_CLEAR2) return 0;
+  return Math.max(0, HAND_CLEAR - Math.hypot(dx, dz));
 }
 
-// How bad landing `s` along the blade is: past where it may slide to (much),
-// away from its striking part `s0` (a little).
-function slideCost(s, s0, sMin, sMax) {
-  const c = Math.min(sMax, Math.max(sMin, s));
-  return 10 * Math.abs(s - c) + Math.abs(c - s0);
+// The blow cutStrike works out, for landAt (landFrom): the shoulder S, the
+// contact's middle and radius, the frame of the ways round it (the level way
+// from its middle towards S, u, and a cut's, his right seen from him on the
+// side the blade comes from, r; the descent's cosine and sine), how far the
+// grip reaches (reach.want, reach.min, squared); with both hands on the
+// weapon (`two`), the second hand's shoulder, how far it reaches (squared)
+// and where it takes the handle. And landAt's way round the contact: its
+// point and the blade's way there. (Fields of one object, not variables of
+// the module: those are kept in the bundle's closure, where a number with a
+// fraction written to one is a new number made, every evaluation of the
+// scan; a field's is written in place.)
+const LAND = {
+  sx: 0.5, sy: 0.5, sz: 0.5,
+  cx: 0.5, cy: 0.5, cz: 0.5, cr: 0.5,
+  ux: 0.5, uz: 0.5, rx: 0.5, rz: 0.5, cd: 0.5, sd: 0.5,
+  want2: 0.5, min2: 0.5,
+  top: false, both: false,
+  tx: 0.5, ty: 0.5, tz: 0.5, tMax2: 0.5, tFrom: 0.5, tTo: 0.5,
+  px: 0.5, py: 0.5, pz: 0.5, bx: 0.5, by: 0.5, bz: 0.5,
+};
+function landFrom(S, c, reach, two, top) {
+  const L = LAND;
+  L.sx = S.x;
+  L.sy = S.y;
+  L.sz = S.z;
+  L.cx = c.c.x;
+  L.cy = c.c.y;
+  L.cz = c.c.z;
+  L.cr = c.r;
+  let ux = S.x - c.c.x;
+  let uz = S.z - c.c.z;
+  const d = Math.hypot(ux, uz) || 1;
+  ux /= d;
+  uz /= d;
+  L.ux = ux;
+  L.uz = uz;
+  L.rx = uz * c.side;
+  L.rz = -ux * c.side;
+  L.cd = Math.cos(c.descent);
+  L.sd = Math.sin(c.descent);
+  L.want2 = reach.want * reach.want;
+  L.min2 = reach.min * reach.min;
+  L.top = top;
+  L.both = !!two;
+  if (!two) return;
+  L.tx = two.s.x;
+  L.ty = two.s.y;
+  L.tz = two.s.z;
+  L.tMax2 = two.max * two.max;
+  L.tFrom = two.from;
+  L.tTo = two.to;
 }
 
-// How far from the grip along the blade `b` the point P is when the grip is
-// `reach.want` from S (the nearer of the two; NaN if the line is farther
-// than that). With both hands on the weapon (`two`), the nearest where the
-// second hand's grip is within two.max of its shoulder too: the grip drawn
-// back along the blade, the arm bent (but no nearer S than reach.min: the
-// procedural body's straight arm not at all); NaN if it cannot be.
-function along(S, P, b, reach, two) {
-  const w = V[3].subVectors(P, S);
-  const wb = w.dot(b);
-  const w2 = w.lengthSq();
-  const disc = wb * wb - w2 + reach.want * reach.want;
+// The way round the contact whose cosine and sine are `co`, `si` (landFrom):
+// its point and the blade's way there (into LAND's px.., bx..): a cut's onto
+// the cylinder landing that far round it from the side towards S (u),
+// on the side c.side, the blade along the surface (square to its normal),
+// away from him, coming down c.descent; an overhead blow's blade coming down
+// that far in the upright plane through S and the ball's middle (from S to
+// it, -u), the point on the ball where the blade's line touches it. And how
+// far from the grip along the blade the point is when the grip is reach.want
+// from S (the nearer of the two; NaN if the line is farther than that).
+// With both hands on the weapon, the nearest where the second hand's grip is
+// within two.max of its shoulder too: the grip drawn back along the blade,
+// the arm bent (but no nearer S than reach.min: the procedural body's
+// straight arm not at all); NaN if it cannot be.
+function landAt(co, si) {
+  const L = LAND;
+  let px, py, pz, bx, by, bz;
+  if (L.top) {
+    const fx = -L.ux;
+    const fz = -L.uz;
+    bx = co * fx;
+    by = -si;
+    bz = co * fz;
+    px = L.cx + L.cr * si * fx;
+    py = L.cy + L.cr * co;
+    pz = L.cz + L.cr * si * fz;
+  } else {
+    const ux = L.ux;
+    const uz = L.uz;
+    const rx = L.rx;
+    const rz = L.rz;
+    px = L.cx + L.cr * (co * ux + si * rx);
+    py = L.cy;
+    pz = L.cz + L.cr * (co * uz + si * rz);
+    bx = L.cd * (-si * ux + co * rx);
+    by = -L.sd;
+    bz = L.cd * (-si * uz + co * rz);
+  }
+  L.px = px;
+  L.py = py;
+  L.pz = pz;
+  L.bx = bx;
+  L.by = by;
+  L.bz = bz;
+  const wx = px - L.sx;
+  const wy = py - L.sy;
+  const wz = pz - L.sz;
+  const wb = wx * bx + wy * by + wz * bz;
+  const w2 = wx * wx + wy * wy + wz * wz;
+  const disc = wb * wb - w2 + L.want2;
   if (disc < 0) return NaN;
   const s = wb - Math.sqrt(disc);
-  if (!two) return s;
+  if (!L.both) return s;
   // (the second grip q along the blade from the first, two.from to two.to:
   // P - (s - q) b within two.max of its shoulder)
-  const l = V[4].subVectors(P, two.s);
-  const lb = l.dot(b);
-  const dl = lb * lb - l.lengthSq() + two.max * two.max;
+  const lx = px - L.tx;
+  const ly = py - L.ty;
+  const lz = pz - L.tz;
+  const lb = lx * bx + ly * by + lz * bz;
+  const dl = lb * lb - (lx * lx + ly * ly + lz * lz) + L.tMax2;
   if (dl < 0) return NaN;
-  const inner = wb * wb - w2 + reach.min * reach.min;
-  const most = Math.min(inner > 0 ? wb - Math.sqrt(inner) : wb + Math.sqrt(disc), two.to + lb + Math.sqrt(dl));
-  const least = Math.max(s, two.from + lb - Math.sqrt(dl));
+  const inner = wb * wb - w2 + L.min2;
+  const most = Math.min(inner > 0 ? wb - Math.sqrt(inner) : wb + Math.sqrt(disc), L.tTo + lb + Math.sqrt(dl));
+  const least = Math.max(s, L.tFrom + lb - Math.sqrt(dl));
   return least <= most + 1e-9 ? least : NaN;
 }
 
 // Whether the second hand (`two`) reaches the handle of a weapon held at H
 // along `b`: a place of it (two.from to two.to along it from H) two.min to
 // two.max from its shoulder.
+// (A place q along it is l2 + 2 q lb + q^2 squared from the shoulder.)
 function seconds(H, b, two) {
   const l = V[7].subVectors(H, two.s);
   const lb = l.dot(b);
   const l2 = l.lengthSq();
-  const at = (q) => l2 + 2 * q * lb + q * q;
-  const q = Math.min(two.to, Math.max(two.from, -lb));
-  return at(q) <= two.max * two.max && Math.max(at(two.from), at(two.to)) >= two.min * two.min;
+  const from = two.from;
+  const to = two.to;
+  const q = Math.min(to, Math.max(from, -lb));
+  if (!(l2 + 2 * q * lb + q * q <= two.max * two.max)) return false;
+  return Math.max(l2 + 2 * from * lb + from * from, l2 + 2 * to * lb + to * to) >= two.min * two.min;
 }
 
 // The grip moved to within `reach` of S (along the line from S: no farther
@@ -750,46 +880,13 @@ function clampReach(S, reach, out) {
   return out;
 }
 
-// The frame of the ways round the contact `c` from S (cutAt, topAt): the
-// level way from its middle towards S (u) and, a cut's, his right seen from
-// him on the side the blade comes from (r); the descent's cosine and sine.
-const AROUND = { ux: 0, uz: 0, rx: 0, rz: 0, cd: 1, sd: 0 };
-function aroundOf(S, c) {
-  let ux = S.x - c.c.x;
-  let uz = S.z - c.c.z;
-  const d = Math.hypot(ux, uz) || 1;
-  ux /= d;
-  uz /= d;
-  AROUND.ux = ux;
-  AROUND.uz = uz;
-  AROUND.rx = uz * c.side;
-  AROUND.rz = -ux * c.side;
-  AROUND.cd = Math.cos(c.descent);
-  AROUND.sd = Math.sin(c.descent);
-}
-
-// A cut onto a cylinder (contactOf 'cut') landing `phi` round it from the
-// side towards S (aroundOf), on the side c.side: its point P and blade b
-// (along the surface, away from him, coming down c.descent).
-function cutAt(c, phi, P, b) {
-  const { ux, uz, rx, rz, cd } = AROUND;
-  const cp = Math.cos(phi);
-  const sp = Math.sin(phi);
-  P.set(c.c.x + c.r * (cp * ux + sp * rx), c.c.y, c.c.z + c.r * (cp * uz + sp * rz));
-  // along the surface (square to its normal), away from him
-  b.set(cd * (-sp * ux + cp * rx), -AROUND.sd, cd * (-sp * uz + cp * rz));
-}
-
-// An overhead blow onto a ball (contactOf 'top'), the blade coming down
-// `alpha` rad in the upright plane through S and the ball's middle (aroundOf:
-// from S to it, -u): P on the ball where the blade's line touches it.
-function topAt(c, alpha, P, b) {
-  const fx = -AROUND.ux;
-  const fz = -AROUND.uz;
-  const ca = Math.cos(alpha);
-  const sa = Math.sin(alpha);
-  b.set(ca * fx, -sa, ca * fz);
-  P.set(c.c.x + c.r * sa * fx, c.c.y + c.r * ca, c.c.z + c.r * sa * fz);
+// The way `th` round the contact (cutStrike's, after landFrom): its point
+// into P, the blade's way there into b (landAt).
+function wayAt(th, P, b) {
+  const L = LAND;
+  landAt(Math.cos(th), Math.sin(th));
+  P.set(L.px, L.py, L.pz);
+  b.set(L.bx, L.by, L.bz);
 }
 
 // The end of the weapon on a point (contactOf 'point': on the side of the
@@ -871,8 +968,7 @@ function pointStrike(S, c, spec, reach, low, out, two) {
   const H = V[9];
   const bl = V[10];
   for (let i = 1; i <= TURNS; i++) {
-    const phi = (Math.PI * ((i + 1) >> 1)) / (TURNS / 2 + 1) * (i & 1 ? 1 : -1);
-    H.copy(S).addScaledVector(u, a).addScaledVector(e, r * Math.cos(phi)).addScaledVector(f, r * Math.sin(phi));
+    H.copy(S).addScaledVector(u, a).addScaledVector(e, r * TURN_CO[i]).addScaledVector(f, r * TURN_SI[i]);
     bl.subVectors(P, H).normalize();
     if (seconds(H, bl, two)) {
       out.hand.copy(H);

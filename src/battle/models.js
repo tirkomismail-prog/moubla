@@ -1067,8 +1067,14 @@ const _m = new THREE.Matrix4();
 // Quaternion for an arm group so that the arm (local -Y) points along `dir`
 // and the held item (local +Z) points as close to `hint` as possible.
 export function armQuat(dir, hint, out = new THREE.Quaternion()) {
-  _y.set(-dir[0], -dir[1], -dir[2]).normalize();
-  _z.set(hint[0], hint[1], hint[2]);
+  return armQuatOf(dir[0], dir[1], dir[2], hint[0], hint[1], hint[2], out);
+}
+
+// The same from plain numbers (`dx`.. the arm's way, `hx`.. the hint's):
+// for the poses worked out every frame, no arrays made for them.
+export function armQuatOf(dx, dy, dz, hx, hy, hz, out) {
+  _y.set(-dx, -dy, -dz).normalize();
+  _z.set(hx, hy, hz);
   _z.addScaledVector(_y, -_z.dot(_y));
   if (_z.lengthSq() < 1e-4) _z.set(0, 0, 1).addScaledVector(_y, -_y.z);
   _z.normalize();

@@ -2,17 +2,25 @@
 // the lowest graphics' procedural body: where the blade is as the blow
 // lands, the same target as the rule's, a new target and a turn of the aim
 // in the middle of a swing, and the arm eased into a bounce, a stun and a
-// blow after a blow.
+// blow after a blow. And what was made cheaper after it (stage 4.6, step
+// 2b) the same to the last bit: a cut worked out in plain numbers, the
+// rig's parts turned without three.js's round of callbacks, the low
+// graphics' second hand kept while nothing moves.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as THREE from 'three';
 import { wrapAngle } from '../src/core/util.js';
 import { mulberry32 } from '../src/core/rng.js';
 import { Agent } from '../src/battle/agent.js';
 import { T, MAN_RADIUS, findMeleeTarget, pickMeleeTarget, blockAhead, isBlocked, requiredBlock } from '../src/battle/combat.js';
 import { meleeWant } from '../src/battle/ai.js';
-import { trackStrike, strikeHit, contactOf, shortOf, SHIFT_TIME } from '../src/battle/strike.js';
-import { SkinnedHuman } from '../src/battle/character.js';
+import { trackStrike, strikeHit, contactOf, shortOf, solveStrike, SHIFT_TIME } from '../src/battle/strike.js';
+import { SkinnedHuman, worldQuat } from '../src/battle/character.js';
+import { stature } from '../src/battle/stature.js';
 import { bladeOf, blowGauge, updateWorld } from '../src/battle/gauge.js';
 import { runDuels } from '../src/benchmodes.js';
 import { ITEMS } from '../src/data/items.js';
@@ -566,4 +574,510 @@ test('the realistic body\'s arm in a blow, on stand-ins for its bones (character
     }
   }
   assert.ok(landed >= cases * 0.6, `${landed} of ${cases} land`);
+});
+
+// ---- step 2b: cheaper, the same to the last bit ----------------------------------------
+
+// A cut or an overhead blow as strike.js worked it out at 4d732c5 (stage
+// 4.6, step 2), with vectors, word for word: what solveStrike, in plain
+// numbers now (landAt), must still give.
+const REF = (() => {
+  const V = Array.from({ length: 13 }, () => new THREE.Vector3());
+  const SCAN = 12;
+  const TH = new Float64Array(SCAN + 1);
+  const SL = new Float64Array(SCAN + 1);
+  const OK = new Uint8Array(SCAN + 1);
+  const CUT_WAYS = [0.25, 2.0, 1.25];
+  const TOP_WAYS = [-0.25, 0.9, 0.45];
+  const TOP_LEAST = 0.15;
+  const AROUND = { ux: 0, uz: 0, rx: 0, rz: 0, cd: 1, sd: 0 };
+  const BODY_R = 0.2;
+  function aroundOf(S, c) {
+    let ux = S.x - c.c.x;
+    let uz = S.z - c.c.z;
+    const d = Math.hypot(ux, uz) || 1;
+    ux /= d;
+    uz /= d;
+    Object.assign(AROUND, { ux, uz, rx: uz * c.side, rz: -ux * c.side, cd: Math.cos(c.descent), sd: Math.sin(c.descent) });
+  }
+  function cutAt(c, phi, P, b) {
+    const { ux, uz, rx, rz, cd } = AROUND;
+    const cp = Math.cos(phi);
+    const sp = Math.sin(phi);
+    P.set(c.c.x + c.r * (cp * ux + sp * rx), c.c.y, c.c.z + c.r * (cp * uz + sp * rz));
+    b.set(cd * (-sp * ux + cp * rx), -AROUND.sd, cd * (-sp * uz + cp * rz));
+  }
+  function topAt(c, alpha, P, b) {
+    const fx = -AROUND.ux;
+    const fz = -AROUND.uz;
+    const ca = Math.cos(alpha);
+    const sa = Math.sin(alpha);
+    b.set(ca * fx, -sa, ca * fz);
+    P.set(c.c.x + c.r * sa * fx, c.c.y + c.r * ca, c.c.z + c.r * sa * fz);
+  }
+  function along(S, P, b, reach, two) {
+    const w = V[3].subVectors(P, S);
+    const wb = w.dot(b);
+    const w2 = w.lengthSq();
+    const disc = wb * wb - w2 + reach.want * reach.want;
+    if (disc < 0) return NaN;
+    const s = wb - Math.sqrt(disc);
+    if (!two) return s;
+    const l = V[4].subVectors(P, two.s);
+    const lb = l.dot(b);
+    const dl = lb * lb - l.lengthSq() + two.max * two.max;
+    if (dl < 0) return NaN;
+    const inner = wb * wb - w2 + reach.min * reach.min;
+    const most = Math.min(inner > 0 ? wb - Math.sqrt(inner) : wb + Math.sqrt(disc), two.to + lb + Math.sqrt(dl));
+    const least = Math.max(s, two.from + lb - Math.sqrt(dl));
+    return least <= most + 1e-9 ? least : NaN;
+  }
+  const inside = (H, c, crown) => (H.y > crown ? 0 : Math.max(0, 0.28 - Math.hypot(H.x - c.c.x, H.z - c.c.z)));
+  function slideCost(s, s0, sMin, sMax) {
+    const c = Math.min(sMax, Math.max(sMin, s));
+    return 10 * Math.abs(s - c) + Math.abs(c - s0);
+  }
+  function intoBody(P, b, len, top) {
+    let at = 0;
+    let near = Infinity;
+    for (let i = 0; i <= 3; i++) {
+      const t = (len * i) / 3;
+      const x = P.x + b.x * t - top.x;
+      const y = P.y + b.y * t - top.y;
+      const z = P.z + b.z * t - top.z;
+      const d = y > 0 ? Math.sqrt(x * x + y * y + z * z) : Math.hypot(x, z);
+      if (i === 0) at = d;
+      else if (d < near) near = d;
+    }
+    return Math.max(0, Math.min(at, BODY_R) - near);
+  }
+  function seconds(H, b, two) {
+    const l = V[7].subVectors(H, two.s);
+    const lb = l.dot(b);
+    const l2 = l.lengthSq();
+    const at = (q) => l2 + 2 * q * lb + q * q;
+    const q = Math.min(two.to, Math.max(two.from, -lb));
+    return at(q) <= two.max * two.max && Math.max(at(two.from), at(two.to)) >= two.min * two.min;
+  }
+  function clampReach(S, reach, out) {
+    const d = V[4].subVectors(out.hand, S);
+    const l = d.length();
+    const to = Math.min(reach.want, Math.max(reach.min, l));
+    if (Math.abs(to - l) > 1e-6) out.hand.copy(S).addScaledVector(d, to / (l || 1));
+  }
+  function wayTo(S, c, reach, two, at, s, least, pref) {
+    const P = V[0];
+    const b = V[1];
+    let th = NaN;
+    for (let i = 0; i < SCAN; i++) {
+      if (TH[i + 1] < least || !OK[i] || !OK[i + 1] || (SL[i] - s) * (SL[i + 1] - s) > 0) continue;
+      let a0 = TH[i];
+      let a1 = TH[i + 1];
+      let s1 = SL[i];
+      for (let k = 0; k < 8; k++) {
+        const m = (a0 + a1) / 2;
+        at(c, m, P, b);
+        const sm = along(S, P, b, reach, two);
+        if (!Number.isFinite(sm)) break;
+        if ((s1 - s) * (sm - s) <= 0) a1 = m;
+        else {
+          a0 = m;
+          s1 = sm;
+        }
+      }
+      const m = (a0 + a1) / 2;
+      if (m >= least && (!Number.isFinite(th) || Math.abs(m - pref) < Math.abs(th - pref))) th = m;
+    }
+    return th;
+  }
+  function cutStrike(S, c, spec, reach, out, two) {
+    out.slide = 0;
+    const top = c.kind === 'top';
+    const at = top ? topAt : cutAt;
+    const [lo, hi, pref] = top ? TOP_WAYS : CUT_WAYS;
+    const s0 = spec.len * spec.at;
+    const sMin = spec.len * spec.from;
+    const sMax = spec.len * spec.to;
+    const crown = top ? c.c.y + c.r : c.c.y + 0.45;
+    const P = V[0];
+    const b = V[1];
+    const H = V[5];
+    aroundOf(S, c);
+    let best = -1;
+    let bestCost = Infinity;
+    for (let i = 0; i <= SCAN; i++) {
+      const th = lo + ((hi - lo) * i) / SCAN;
+      at(c, th, P, b);
+      const sl = along(S, P, b, reach, two);
+      TH[i] = th;
+      SL[i] = sl;
+      OK[i] = 0;
+      if (!Number.isFinite(sl)) continue;
+      H.copy(P).addScaledVector(b, -sl);
+      const bad = c.parry ? 0 : inside(H, c, crown) + (top && c.body ? Math.max(0, intoBody(P, b, spec.len - sl, c.body) - 0.03) : 0);
+      OK[i] = bad > 0 ? 0 : 1;
+      const cost = slideCost(sl, s0, sMin, sMax) + 10 * bad;
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = i;
+      }
+    }
+    let land = s0;
+    let th = wayTo(S, c, reach, two, at, s0, top ? TOP_LEAST : lo, pref);
+    if (top && !Number.isFinite(th)) {
+      land = sMax - 0.02;
+      th = wayTo(S, c, reach, two, at, land, TOP_LEAST, pref);
+      if (!Number.isFinite(th)) {
+        land = s0;
+        th = wayTo(S, c, reach, two, at, s0, lo, pref);
+      }
+    }
+    if (Number.isFinite(th)) {
+      at(c, th, P, b);
+      out.blade.copy(b);
+      out.hand.copy(P).addScaledVector(b, -land);
+      out.s = land;
+      out.way = th;
+      out.near = false;
+      return true;
+    }
+    out.near = best >= 0 && SL[best] < s0;
+    if (best >= 0) {
+      out.way = TH[best];
+      at(c, TH[best], P, b);
+      const sl = Math.min(sMax, Math.max(sMin, SL[best]));
+      out.blade.copy(b);
+      out.hand.copy(P).addScaledVector(b, -sl);
+      out.s = sl;
+      clampReach(S, reach, out);
+      return true;
+    }
+    if (two) return false;
+    let bestD = Infinity;
+    let near = lo;
+    for (let i = 0; i <= SCAN; i++) {
+      at(c, TH[i], P, b);
+      const w = V[2].subVectors(P, S);
+      const d = w.lengthSq() - w.dot(b) ** 2;
+      if (d < bestD) {
+        bestD = d;
+        near = TH[i];
+      }
+    }
+    at(c, near, P, b);
+    out.blade.copy(b);
+    out.hand.copy(P).addScaledVector(b, -sMax);
+    out.s = sMax;
+    out.way = near;
+    clampReach(S, reach, out);
+    return true;
+  }
+  return (S, c, spec, reach, out, two) => {
+    if (two && cutStrike(S, c, spec, reach, out, two) && seconds(out.hand, out.blade, two)) return out;
+    cutStrike(S, c, spec, reach, out, null);
+    return out;
+  };
+})();
+
+test('a cut or an overhead blow worked out in plain numbers (strike.js landAt) lands as the vectors\' steps did, bit for bit: 20 000 seeded blows, one and both hands, out of reach, at a block', () => {
+  const rand = mulberry32(46501);
+  const U = (lo, hi) => lo + (hi - lo) * rand();
+  const sol = () => ({ hand: new THREE.Vector3(), blade: new THREE.Vector3(), s: 0, slide: 0, way: 0, near: false });
+  const same = (x, y) => ['x', 'y', 'z'].every((k) => Object.is(x.hand[k], y.hand[k]) && Object.is(x.blade[k], y.blade[k])) && Object.is(x.s, y.s) && Object.is(x.slide, y.slide) && Object.is(x.way, y.way) && x.near === y.near;
+  const seen = { cut: 0, top: 0, two: 0, crossing: 0, near: 0, far: 0 };
+  for (let n = 0; n < 20000; n++) {
+    const kind = rand() < 0.5 ? 'cut' : 'top';
+    const S = new THREE.Vector3(U(-0.3, 0.3), U(1.1, 1.6), U(-0.3, 0.3));
+    const d = U(0.2, 3);
+    const yaw = U(-Math.PI, Math.PI);
+    const at = new THREE.Vector3(S.x + Math.sin(yaw) * d, U(0.6, 1.9), S.z + Math.cos(yaw) * d);
+    const c = { kind, c: at, r: kind === 'top' ? 0.16 : U(0.03, 0.22), side: rand() < 0.5 ? -1 : 1, descent: 0.3, thrust: false, dir: kind === 'top' ? 'overhead' : 'right', rider: false, parry: rand() < 0.15, body: rand() < 0.7 ? new THREE.Vector3(at.x + U(-0.2, 0.2), U(1.5, 1.8), at.z + U(-0.2, 0.2)) : null };
+    const len = U(0.4, 2.6);
+    const spec = { len, at: U(0.6, 0.9), from: U(0.35, 0.6), to: 0.97, slide: 0 };
+    const L = U(0.45, 0.75);
+    const reach = rand() < 0.5 ? { min: L * 0.5, max: L, want: L * 0.99, fwd: null } : { min: rand() < 0.5 ? L * 0.75 : L, max: L, want: L, fwd: null };
+    const two = rand() < 0.4 ? { s: new THREE.Vector3(S.x + U(0.2, 0.4), S.y, S.z + U(-0.1, 0.1)), min: rand() < 0.5 ? 0 : L * 0.6, max: U(0.5, 0.9), from: U(-0.2, -0.1), to: U(-0.1, 0.9) } : null;
+    const got = sol();
+    solveStrike(S, c, spec, reach, false, got, false, two);
+    const want = REF(S, c, spec, reach, sol(), two);
+    assert.ok(same(got, want), `blow ${n} (${kind}${two ? ', both hands' : ''}): ${JSON.stringify(got)} for ${JSON.stringify(want)}`);
+    seen[kind]++;
+    if (two) seen.two++;
+    if (got.near) seen.near++;
+    else if (got.s === spec.len * spec.at) seen.crossing++;
+    else seen.far++;
+  }
+  // (every way the scan ends tried: a crossing, too near, the nearest way)
+  for (const k in seen) assert.ok(seen[k] > 200, `${k}: ${seen[k]}`);
+});
+
+// agent.js again, its rig's parts turned as 4d732c5 turned them: through
+// three.js's own rotation.set, its setters and quaternion.copy, whose
+// callbacks work out the quaternion of the rotation and the rotation of the
+// quaternion (the reference for turnTo, turnSet, turnX and quatTo), and
+// those that were plain assignments then (the horse's, the rider's root,
+// the shield's mount) written as they were. A copy of the module in a
+// folder of its own, its imports the real modules.
+const PLAIN_SITES = [
+  ['turnSet(root, hr.pitch, h.yaw, hr.roll);', 'root.rotation.set(hr.pitch, h.yaw, hr.roll);'],
+  ['turnX(hr.legs[0], Math.sin(ph) * amp);', 'hr.legs[0].rotation.x = Math.sin(ph) * amp;'],
+  ['turnX(hr.legs[1], Math.sin(ph + 0.5) * amp);', 'hr.legs[1].rotation.x = Math.sin(ph + 0.5) * amp;'],
+  ['turnX(hr.legs[2], Math.sin(ph + Math.PI) * amp);', 'hr.legs[2].rotation.x = Math.sin(ph + Math.PI) * amp;'],
+  ['turnX(hr.legs[3], Math.sin(ph + Math.PI + 0.5) * amp);', 'hr.legs[3].rotation.x = Math.sin(ph + Math.PI + 0.5) * amp;'],
+  ['turnX(hr.body, Math.sin(ph * 2) * 0.025 * Math.min(1, sp / 6));', 'hr.body.rotation.x = Math.sin(ph * 2) * 0.025 * Math.min(1, sp / 6);'],
+  ['turnSet(hr.root, hr.root.rotation._x, h.yaw, hr.root.rotation._z);', 'hr.root.rotation.y = h.yaw;'],
+  ['turnSet(root, 0, h.yaw, 0);', 'root.rotation.set(0, h.yaw, 0);'],
+  ['const e = m.rotation;\n      turnSet(m, e._x + (sp.rotX - e._x) * k, e._y + (sp.rotY - e._y) * k, e._z);', 'm.rotation.y += (sp.rotY - m.rotation.y) * k;\n      m.rotation.x += (sp.rotX - m.rotation.x) * k;'],
+];
+async function plainTurns() {
+  const file = fileURLToPath(new URL('../src/battle/agent.js', import.meta.url));
+  let src = readFileSync(file, 'utf8');
+  const base = pathToFileURL(file);
+  src = src.replace(/from '([^']+)'/g, (m, p) => `from '${p.startsWith('.') ? new URL(p, base).href : import.meta.resolve(p)}'`);
+  const swap = (name, body) => {
+    const re = new RegExp(`\\nfunction ${name}\\(([^)]*)\\) \\{\\n[\\s\\S]*?\\n\\}\\n`);
+    assert.ok(re.test(src), `agent.js ${name}`);
+    src = src.replace(re, `\nfunction ${name}($1) {\n${body}\n}\n`);
+  };
+  swap('turnTo', '  const e = o.rotation;\n  if (e.x !== x || e.y !== y || e.z !== z) e.set(x, y, z);');
+  swap('turnSet', '  o.rotation.set(x, y, z);');
+  swap('quatTo', '  if (!o.quaternion.equals(q)) o.quaternion.copy(q);');
+  // (a site changed: what it does checked anew against three.js's, and
+  // written here as three.js's setters would do it)
+  for (const [now, then] of PLAIN_SITES) {
+    assert.equal(src.split(now).length, 2, `agent.js: ${now}`);
+    src = src.replace(now, then);
+  }
+  const out = join(mkdtempSync(join(tmpdir(), 'plain-turns-')), 'agent.js');
+  writeFileSync(out, src);
+  return (await import(pathToFileURL(out).href)).Agent;
+}
+
+test('the rig\'s parts turned without three.js\'s callbacks (Agent turnTo, turnSet, turnX, quatTo) as three.js\'s rotation.set and quaternion.copy turn them, bit for bit: twins, one set of each, on foot, a rider on the procedural horse, a shield, a pole and a greatsword, walking, striking, blocking', async () => {
+  const keep = Math.random;
+  const Plain = await plainTurns();
+  try {
+    // (two battles alike, each with its own stream of random numbers from
+    // the same seed: one of the game's soldiers, one of the plain ones)
+    const twin = (A) => {
+      const stream = mulberry32(46502);
+      let drawn = 0;
+      const rand = () => {
+        drawn++;
+        return stream();
+      };
+      Math.random = rand;
+      const battle = stubBattle();
+      // (his build by his place in the list, not by his id: each module
+      // numbers its own soldiers)
+      const mk = (team, weapon, shield, horse, x, z) => {
+        const a = new A(battle, { team, x, z, stature: stature(46600 + battle.agents.length), loadout: { weapons: [weapon], shield, armor: 'padded', helmet: null, horse } });
+        battle.scene.add(a.rig.root);
+        battle.agents.push(a);
+        return a;
+      };
+      const men = [mk(0, 'sword_arming', 'shield_heater', null, 0, 0), mk(0, 'spear', null, null, 3, 0), mk(0, 'greatsword', null, null, 6, 0), mk(0, 'sabre', 'shield_steppe', 'courser', 9, 0), mk(0, 'axe_war', 'shield_round', 'courser', 12, 0)];
+      const foe = mk(1, 'axe_war', null, null, 0, 1.4);
+      men.forEach((a, i) => place(a, i * 3, 0, 0));
+      place(foe, 0, 1.4, Math.PI);
+      return { battle, men, rand, drawn };
+    };
+    // (made until making them draws as many numbers as the last time: what
+    // the modules keep of the soldiers made first, their things' shapes,
+    // is drawn from the same stream as their looks)
+    for (let k = 0, was = -1; k < 12; k++) {
+      const n = twin(Agent).drawn + twin(Plain).drawn;
+      if (n === was) break;
+      was = n;
+    }
+    const game = twin(Agent);
+    const plain = twin(Plain);
+    assert.equal(game.drawn, plain.drawn);
+    assert.notEqual(game.men[0].constructor, plain.men[0].constructor);
+    const parts = (a) => {
+      const r = a.rig;
+      const out = [r.root, r.hips, r.legL, r.legR, r.torso, r.neck, r.armR, r.armL, r.handR, r.wristR, r.shieldMount, a.weaponMesh];
+      if (a.horse && a.horse.rig.legs) out.push(a.horse.rig.root, a.horse.rig.body, ...a.horse.rig.legs);
+      return out.filter(Boolean);
+    };
+    const step = ({ battle, men, rand }, f) => {
+      Math.random = rand;
+      const dt = 1 / 30;
+      battle.time += dt;
+      for (const [i, a] of men.entries()) {
+        // (walking, a swing, a block; the riders at a canter, slowing)
+        if (f % 60 === 0) a.setAction('swing', T.swing, { dir: ['right', 'thrust', 'overhead', 'left', 'right'][i], id: ++battle.attackSeq, hitDone: false, holdT: 0 });
+        if (f % 60 === 30) a.setAction('block', 0, { blockDir: 'up' });
+        a.vel.set(0, 0, f % 120 < 60 ? 1.5 : 0);
+        if (a.horse) a.horse.speed = f % 120 < 90 ? 4 : 0.5;
+        a.aimYaw = a.yaw + 0.4 * Math.sin(f / 10);
+        a.action.t += dt;
+        trackStrike(battle, a, dt);
+        a.animate(dt);
+      }
+    };
+    const bits = (o) => [o.rotation._x, o.rotation._y, o.rotation._z, o.quaternion.x, o.quaternion.y, o.quaternion.z, o.quaternion.w];
+    let checked = 0;
+    let moved = 0;
+    const last = new Map();
+    for (let f = 0; f < 240; f++) {
+      step(game, f);
+      step(plain, f);
+      for (const [i, a] of game.men.entries()) {
+        const mine = parts(a);
+        const theirs = parts(plain.men[i]);
+        assert.equal(mine.length, theirs.length);
+        for (let k = 0; k < mine.length; k++) {
+          const x = bits(mine[k]);
+          const y = bits(theirs[k]);
+          assert.ok(x.every((v, j) => Object.is(v, y[j])), `${a.weapon.id} frame ${f}, part ${k} (${mine[k].name || mine[k].type}): ${x} for ${y}`);
+          const key = `${i}:${k}`;
+          if (last.has(key) && last.get(key).some((v, j) => !Object.is(v, x[j]))) moved++;
+          last.set(key, x);
+          checked++;
+        }
+      }
+    }
+    // (and the parts did turn: the horses' legs, the shield mount, the arms)
+    assert.ok(checked > 15000 && moved > 5000, `${checked} checked, ${moved} turned`);
+  } finally {
+    Math.random = keep;
+  }
+});
+
+test('the low graphics\' second hand kept while nothing moves (Agent.secondRig): what it kept is what it works out anew, bit for bit, at rest, on the move and in blows', () => {
+  const keep = Math.random;
+  Math.random = mulberry32(46503);
+  try {
+    const battle = stubBattle();
+    const men = [man(battle, 0, 'greatsword', null, null, 0, 0), man(battle, 0, 'spear', null, null, 3, 0), man(battle, 0, 'greataxe', null, null, 6, 0)];
+    const foe = man(battle, 1, 'axe_war', null, null, 0, 1.4);
+    men.forEach((a, i) => place(a, i * 3, 0, 0));
+    place(foe, 0, 1.4, Math.PI);
+    let kept = 0;
+    let anew = 0;
+    // (whether a frame asked for it: not with the arm free of the handle)
+    let asked = false;
+    let key = null;
+    for (const a of men) {
+      a.secondRig = function () {
+        const sr = this._secondRig;
+        const was = sr && [sr.x, sr.y, sr.z, sr.qw, sr.hy, sr.sy, sr.wx].join();
+        const got = Agent.prototype.secondRig.call(this);
+        asked = true;
+        key = was === [got.x, got.y, got.z, got.qw, got.hy, got.sy, got.wx].join();
+        return got;
+      };
+    }
+    for (let f = 0; f < 300; f++) {
+      const dt = 1 / 30;
+      battle.time += dt;
+      for (const [i, a] of men.entries()) {
+        // (a windup, its swing, its recovery, at rest; standing, then walking)
+        const at = f % 75;
+        const dir = ['right', 'thrust', 'overhead'][i];
+        if (at === 20) a.setAction('windup', T.windup, { dir, release: true, id: ++battle.attackSeq, holdFor: 0 });
+        else if (at === 32) a.setAction('swing', T.swing, { dir, id: battle.attackSeq, hitDone: false, holdT: 0 });
+        else if (at === 48) a.setAction('recover', T.recover, { dir });
+        else if (at === 62) a.setAction('idle');
+        a.vel.set(0, 0, f % 150 < 75 ? 0 : 1.2);
+        a.action.t += dt;
+        trackStrike(battle, a, dt);
+        asked = false;
+        a.animate(dt);
+        if (!asked) continue;
+        if (key) kept++;
+        else anew++;
+        const sr = a._secondRig;
+        const q = sr.q.clone();
+        const scale = sr.scale;
+        a._secondRig = null;
+        const fresh = Agent.prototype.secondRig.call(a);
+        assert.ok(Object.is(fresh.q.x, q.x) && Object.is(fresh.q.y, q.y) && Object.is(fresh.q.z, q.z) && Object.is(fresh.q.w, q.w) && Object.is(fresh.scale, scale), `${a.weapon.id} frame ${f}: ${fresh.q.toArray()} ${fresh.scale} for ${q.toArray()} ${scale}`);
+      }
+    }
+    // (both: kept at rest, worked out anew as the arm moves)
+    assert.ok(kept > 100 && anew > 100, `kept ${kept}, anew ${anew}`);
+  } finally {
+    Math.random = keep;
+  }
+});
+
+test('the low graphics\' second hand worked out anew (Agent.secondRig) as soon as anything it is worked out of changes, each alone: the weapon, each part of the right arm\'s quaternion, the hand\'s place along the arm, the arm\'s length, the wrist\'s angle', () => {
+  const keep = Math.random;
+  Math.random = mulberry32(46504);
+  try {
+    const battle = stubBattle();
+    const a = man(battle, 0, 'greatsword', null, null, 0, 0);
+    const foe = man(battle, 1, 'axe_war', null, null, 0, 1.4);
+    place(a, 0, 0, 0);
+    place(foe, 0, 1.4, Math.PI);
+    // (in a guard, both hands on the handle)
+    a.setAction('windup', T.windup, { dir: 'right', release: true, id: ++battle.attackSeq, holdFor: 0 });
+    for (let f = 0; f < 8; f++) {
+      battle.time += 1 / 30;
+      a.action.t += 1 / 30;
+      trackStrike(battle, a, 1 / 30);
+      a.animate(1 / 30);
+    }
+    const r = a.rig;
+    const terms = () => {
+      const sr = a.secondRig();
+      return [sr.q.x, sr.q.y, sr.q.z, sr.q.w, sr.scale];
+    };
+    const same = (x, y) => x.every((v, i) => Object.is(v, y[i]));
+    const q = r.armR.quaternion;
+    const changes = [
+      ['the weapon', () => (a.weapons = ['greataxe'])],
+      ['the arm\'s quaternion, x', () => (q.x += 0.03)],
+      ['the arm\'s quaternion, y', () => (q.y += 0.03)],
+      ['the arm\'s quaternion, z', () => (q.z += 0.03)],
+      ['the arm\'s quaternion, w', () => (q.w -= 0.03)],
+      ['the hand along the arm', () => (r.handR.position.y -= 0.02)],
+      ['the arm\'s length', () => (r.armR.scale.y *= 0.95)],
+      ['the wrist\'s angle', () => (r.wristR.rotation.x += 0.08)],
+    ];
+    for (const [what, change] of changes) {
+      const before = terms();
+      // (kept while nothing changes)
+      assert.ok(same(terms(), before), `${what}: not kept`);
+      change();
+      const kept = terms();
+      a._secondRig = null;
+      const fresh = terms();
+      assert.ok(same(kept, fresh), `${what}: ${kept} for ${fresh}`);
+      assert.ok(!same(kept, before), `${what}: the same as before`);
+    }
+  } finally {
+    Math.random = keep;
+  }
+});
+
+test('a bone\'s world rotation worked out in plain numbers (character.js worldQuat) as three.js\'s Matrix4.decompose works it out, bit for bit: turned, scaled, mirrored, flat, every branch of the rotation\'s matrix', () => {
+  const rand = mulberry32(46505);
+  const m = new THREE.Matrix4();
+  const t = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const p = new THREE.Vector3();
+  const sc = new THREE.Vector3();
+  const want = new THREE.Quaternion();
+  const got = new THREE.Quaternion();
+  const o = { matrixWorld: m };
+  let mirrored = 0;
+  for (let i = 0; i < 50000; i++) {
+    q.set(rand() * 2 - 1, rand() * 2 - 1, rand() * 2 - 1, rand() * 2 - 1).normalize();
+    // (half turns about each axis: the branches of a trace not above 0)
+    if (i % 5 === 0) q.set(i % 3 === 0 ? 1 : 0.01, i % 3 === 1 ? 1 : 0, i % 3 === 2 ? 1 : 0, rand() * 0.02).normalize();
+    const k = i % 4 === 0 ? 1 : 0.3 + rand() * 2;
+    sc.set(i % 7 === 0 ? -k : k, k * (0.8 + rand() * 0.4), i % 11 === 0 ? -k : k);
+    if (i % 101 === 0) sc.set(1, 0, 1);
+    m.compose(p.set(rand(), rand(), rand()), q, sc);
+    // (a parent's turn and stretch on top, as in a skeleton)
+    if (i % 3 === 0) m.premultiply(t.makeRotationY(rand() * 6)).premultiply(t.makeScale(1, 1 + rand() * 0.2, 1));
+    if (m.determinant() < 0) mirrored++;
+    m.decompose(p, want, sc);
+    worldQuat(o, got);
+    assert.ok(['x', 'y', 'z', 'w'].every((c) => Object.is(got[c], want[c])), `matrix ${i}: ${got.toArray()} for ${want.toArray()}`);
+  }
+  assert.ok(mirrored > 5000, `${mirrored}`);
 });
