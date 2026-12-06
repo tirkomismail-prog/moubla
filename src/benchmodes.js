@@ -1,8 +1,8 @@
 // The measurements of stage 4.6 (docs/soldiers-plan.md, "Як перевіримо"),
 // the same before and after each of its steps:
 // - bench.html?melee: a foot melee of 75 on 75 where nobody dies: frame
-//   times (as the benchmark's rows), then the blows, feet and spines in
-//   simulated frames;
+//   times (as the benchmark's rows), then the blows (and the frames of the
+//   hits as drawn), feet and spines in simulated frames;
 // - bench.html?falls: the benchmark's army with its real hit points, riders
 //   killed in the saddle and horses killed under living riders at a steady
 //   rate: frame times, then the falls in simulated frames;
@@ -29,9 +29,11 @@
 import * as THREE from 'three';
 import { mulberry32 } from './core/rng.js';
 import { wrapAngle } from './core/util.js';
-import { T, isBlocked } from './battle/combat.js';
+import { T, isBlocked, pickMeleeTarget, requiredBlock } from './battle/combat.js';
+import { meleeWant } from './battle/ai.js';
+import { trackStrike, strikeHit } from './battle/strike.js';
 import { Agent } from './battle/agent.js';
-import { bladeOf, blowGauge, bodyOf, closest, gaps, handOf, horseParts, limbsOf, updateWorld } from './battle/gauge.js';
+import { armsGauge, bladeOf, blowGauge, bodyOf, closest, gaps, handOf, horseParts, limbsOf, updateWorld } from './battle/gauge.js';
 import {
   ARMY, ATTACKING, BATTLE_SEED, BUILD, MEASURE, ORBIT_SPEED, WARMUP,
   calibrate, closeView, deviceInfo, follow, frameStamps, measure, openBattle as openField, orbit, pacing, panel, refreshOf, resultPanel, viewAt, wait,
@@ -234,9 +236,23 @@ function atMoment(a, t, look) {
 // check that found someone (its outcome: 'hit', 'horse' or 'block'), the
 // attacker posed at T.hitAt of his swing (atMoment): his blade against what
 // the rule hit (blowGauge: the man's body, or his horse's barrel), or,
-// blocked, against the defender's body.
+// blocked, against the defender's body. And then (frame(), after the frame
+// the check was made in: as it is drawn, the attacker not posed again) the
+// same of his blade as that frame posed him; whether the frame showed the
+// pose of the hit (Agent.animate: his rig posed as at the hit, Agent._hit,
+// and his realistic body posed in the frame, whatever the level of detail
+// of poses would have done); how far his blade's grip and point are from
+// where they are with him posed so at the frame's end (within DRAWN_SAME:
+// the same but for the one he hit, posed after him in the frame) and from
+// where the check's forced pose put them (as far from him: he and the one
+// he hit moved on over the rest of the frame); by how far he is from the
+// camera (POSE_BANDS: posed every frame, every second, every fourth).
+const DRAWN_SAME = 0.01;
+const POSE_BANDS = [17, 45];
 function blowProbe(b, gauge) {
-  const rec = { checks: 0, miss: 0, block: 0, hit: 0, horse: 0, samples: [] };
+  const rec = { checks: 0, miss: 0, block: 0, hit: 0, horse: 0, samples: [], pending: [], drawn: [] };
+  // (his blade's grip and point as far from where he stands)
+  const rel = (att, blade) => [blade.grip.clone().sub(att.pos), blade.tip.clone().sub(att.pos)];
   b.probe = (att, hit, dir) => {
     rec.checks++;
     if (!hit) {
@@ -247,7 +263,15 @@ function blowProbe(b, gauge) {
     const outcome = hit.horse ? 'horse' : isBlocked(att, t, dir) ? 'block' : 'hit';
     rec[outcome]++;
     if (!gauge || !att.weaponMesh) return;
-    const g = atMoment(att, T.hitAt * att.action.dur, () => blowGauge(bladeOf(att), t, b.terrain));
+    let forced = null;
+    const g = atMoment(att, T.hitAt * att.action.dur, () => {
+      const blade = bladeOf(att);
+      forced = rel(att, blade);
+      return blowGauge(blade, t, b.terrain);
+    });
+    // (whether his realistic body is posed before the frame is drawn: how
+    // many times it was, SkinnedHuman.poses)
+    rec.pending.push({ att, t, outcome, forced, poses: att.body ? att.body.poses : 0 });
     const w = att.weapon;
     // (a horse hit: against the horse)
     const gap = outcome === 'horse' ? g.horse : g.gap;
@@ -266,7 +290,61 @@ function blowProbe(b, gauge) {
       tipH: g.tipH,
     });
   };
+  rec.frame = () => {
+    const cam = b.camera.position;
+    for (const p of rec.pending) {
+      const { att, t } = p;
+      if (!att.weaponMesh) continue;
+      const blade = bladeOf(att);
+      const g = blowGauge(blade, t, b.terrain);
+      const [grip, tip] = rel(att, blade);
+      const d = cam.distanceTo(att.pos);
+      // (the rig posed as at the hit: Agent.rightPose's frame of the hit;
+      // and so, his realistic body posed in the frame)
+      const posed = !att.body || att.body.poses > p.poses;
+      const shown = att._shown.q.angleTo(att._hit.q) < 1e-4 && Math.abs(att._shown.wrist - att._hit.wrist) < 1e-4 && posed;
+      // (the pose of the hit now: as drawn if the frame showed it, but for
+      // the one he hit, posed after him)
+      att.hitFrame = true;
+      poseExact(att);
+      att.hitFrame = false;
+      const [hg, ht] = rel(att, bladeOf(att));
+      rec.drawn.push({
+        outcome: p.outcome,
+        gap: p.outcome === 'horse' ? g.horse : g.gap,
+        shown,
+        same: Math.max(grip.distanceTo(hg), tip.distanceTo(ht)),
+        moved: Math.max(grip.distanceTo(p.forced[0]), tip.distanceTo(p.forced[1])),
+        band: d < POSE_BANDS[0] ? 'near' : d < POSE_BANDS[1] ? 'mid' : 'far',
+      });
+    }
+    rec.pending.length = 0;
+  };
   return rec;
+}
+
+// The blows as the frame of each check drew them (blowProbe's drawn): how
+// many, the blade within 15 cm of what the rule hit, the frame showing the
+// pose of the hit, its blade within DRAWN_SAME of where the pose of the hit
+// at the frame's end puts it, the gap, how far from those and from the
+// check's forced pose; of the hits (and horse hits) and the blocks apart;
+// the hits by the camera's distance.
+function drawnSummary(list) {
+  const of = (l) => ({
+    n: l.length,
+    within15cm: shareOf(l, (x) => x.gap <= 0.15),
+    showsHitPose: shareOf(l, (x) => x.shown),
+    sameWithin1cm: shareOf(l, (x) => x.same <= DRAWN_SAME),
+    gap: stats(l.map((x) => x.gap)),
+    sameCm: stats(l.map((x) => x.same * 100)),
+    movedSinceCheckCm: stats(l.map((x) => x.moved * 100)),
+  });
+  const struck = list.filter((x) => x.outcome !== 'block');
+  return {
+    struck: of(struck),
+    block: of(list.filter((x) => x.outcome === 'block')),
+    byBand: Object.fromEntries(['near', 'mid', 'far'].map((k) => [k, of(struck.filter((x) => x.band === k))])),
+  };
 }
 // The gauged checks `s`: the blade's gap and depth, the distance, and the
 // same by the kind of blow
@@ -449,11 +527,14 @@ async function meleeMode(game, show, ctx) {
     const watch = bodyWatch(b);
     const t0 = b.time;
     try {
-      await simulate(b, frames, view, () => watch.frame(SIM_DT), show, `Піша січа: удари, стопи й хребет (${name === 'orbit' ? 'обліт' : 'ближній вид'})`);
+      await simulate(b, frames, view, () => {
+        watch.frame(SIM_DT);
+        probe.frame();
+      }, show, `Піша січа: удари, стопи й хребет (${name === 'orbit' ? 'обліт' : 'ближній вид'})`);
     } finally {
       b.probe = null;
     }
-    passes[name] = { seconds: +(b.time - t0).toFixed(1), blows: blowSummary(probe), ...watch.summary() };
+    passes[name] = { seconds: +(b.time - t0).toFixed(1), blows: blowSummary(probe), drawn: drawnSummary(probe.drawn), ...watch.summary() };
   }
   // (the battle over: who is left, and no frame times)
   const ended = b.ended ? { at: +b.time.toFixed(1), alive: [0, 1].map((s) => b.agents.filter((a) => a.alive && a.team === s).length) } : null;
@@ -479,6 +560,7 @@ async function meleeMode(game, show, ctx) {
     all.samples.push(...p.samples);
     return all;
   }, { checks: 0, miss: 0, block: 0, hit: 0, horse: 0, samples: [] }));
+  const drawn = drawnSummary(probes.flatMap((p) => p.drawn));
   const fought = Object.values(passes).reduce((t, p) => t + p.seconds, 0);
   const o = passes.close;
   const st = blows.struck;
@@ -493,12 +575,14 @@ async function meleeMode(game, show, ctx) {
     ended,
     results,
     blows,
+    drawn,
     passes,
     summary: [
       `Удари за ${num(fought)} с бою${hp ? ' (справжнє здоров\'я)' : ''}: ${blows.checks} перевірок; влучань ${pc(blows.shares.hit)}, у коня ${pc(blows.shares.horse)}, блоків ${pc(blows.shares.block)}, промахів ${pc(blows.shares.miss)}`,
       ended ? `Бій скінчився на ${num(ended.at)} с (живих ${ended.alive[0]} і ${ended.alive[1]}): без замірів кадрів` : null,
       `Клинок у мить перевірки від влученого (${st.n}): p10/p50/p90 ${cm(st.gap.p10)}/${cm(st.gap.p50)}/${cm(st.gap.p90)} см; не далі 15 см — ${pc(st.gapWithin15cm)}`,
       `Заблоковані (${bl.n}): клинок від тіла захисника p50 ${cm(bl.gap.p50)} см`,
+      `Кадр влучання, як намальований (${drawn.struck.n}): клинок не далі 15 см — ${pc(drawn.struck.within15cm)}, поза влучання — ${pc(drawn.struck.showsHitPose)} (ближче 17 м ${pc(drawn.byBand.near.showsHitPose)}, 17–45 м ${pc(drawn.byBand.mid.showsHitPose)}, далі ${pc(drawn.byBand.far.showsHitPose)})`,
       o ? `Стопи: ковзання p50/p95 ${o.feet.slideCm.p50}/${o.feet.slideCm.p95} см за кадр; стоп біля землі швидше 0,3 м/с — ${pc(o.feet.fastNearShare)}` : null,
       o ? `Хребет (удар і відновлення, кістки): понад 0,9 рад ${pc(o.spine.swingRecover.bones.over09)}, понад 1 рад ${pc(o.spine.swingRecover.bones.over1)}, найбільше ${num(o.spine.swingRecover.bones.max, 2)} рад` : null,
       o ? `Кадри удару ШІ з кліпом ходи (вага > 0,5): ${pc(o.walkClips.swingOver05)}` : null,
@@ -928,7 +1012,7 @@ function playerHorseDeath(b) {
 // ---- ?duel -------------------------------------------------------------------------------
 
 // The AI's distance to his foe on foot (ai.js meleeFoot: 0.7 against a rider)
-const wantOf = (a, t) => Math.max(0.9, (a.weapon.reach + 0.55 + t.radius) * (t.horse ? 0.7 : 0.78));
+const wantOf = (a, t) => meleeWant(a.weapon, t.radius, !!t.horse);
 // the fractions of it fought at (p10, median, p90 in a battle, and itself)
 const DUEL_DIST = [0.57, 0.91, 1, 1.24];
 const DUEL_FOOT = [
@@ -942,6 +1026,13 @@ const DUEL_FOOT = [
 const DUEL_HORSE = [['sabre', 'shield_steppe'], ['sword_fine', 'shield_heater'], ['lance', 'shield_heater']];
 // samples over the swing (T.hitAt one of them)
 const SWING_STEPS = 40;
+// the second hand counts as on the handle within this of its axis (m), in
+// the frames its pose means it there (not `free`) for SECOND_SETTLE s at
+// least (character.js SECOND_EASE: it takes the handle from rest)
+const SECOND_ON = 0.03;
+const SECOND_SETTLE = 0.25;
+// the duels' attacks are numbered from here (Agent.action.id)
+let duelSeq = 1e6;
 
 function equip(a, weapon, shield) {
   a.weapons = [weapon];
@@ -972,7 +1063,10 @@ function poseOn(a, dt) {
 // (blowGauge), and the wrist of his weapon hand (handOf) against it: its gap
 // to B's body (on a horse his trunk and legs; his horse apart).
 // `move(t)`: where A is at the time t of the swing (a rider at a gallop),
-// else he stands.
+// else he stands. As the game's steps would (Battle.step, resolveMelee),
+// whom the blow will hit is followed (strike.js trackStrike) and at T.hitAt
+// the rule's outcome is given to the pose (strikeHit: whom the blow meets,
+// pickMeleeTarget, the rider rather than his horse, no block).
 function duelBlow(b, A, B, dir, move = null) {
   const w = A.weapon;
   const speed = w.speed * A.atkSpeed;
@@ -980,6 +1074,7 @@ function duelBlow(b, A, B, dir, move = null) {
   const aim = () => {
     if (A.horse) A.aimYaw = Math.atan2(B.pos.x - A.pos.x, B.pos.z - A.pos.z);
   };
+  if (b.rebuildGrid) b.rebuildGrid();
   // standing a moment (the horse into its gait)
   if (move) move(-T.windup / speed);
   for (let i = 0; i < 30; i++) {
@@ -989,20 +1084,47 @@ function duelBlow(b, A, B, dir, move = null) {
   }
   updateWorld(B);
   const windup = T.windup / speed;
-  A.setAction('windup', windup, { dir, release: true, id: 999, holdFor: 0 });
+  // (each blow an attack of its own, as Agent.beginAttack numbers them)
+  const id = ++duelSeq;
+  // the second hand on the handle, frame by frame (armsGauge, SECOND_ON),
+  // from the windup to the end of the recovery
+  const second = { frames: 0, off: 0, worst: 0, settled: 0 };
+  const hold = (dt) => {
+    const g = armsGauge(A);
+    if (g.second === null) {
+      second.settled = 0;
+      return g;
+    }
+    second.settled += dt;
+    if (second.settled < SECOND_SETTLE) return g;
+    second.frames++;
+    if (g.second > SECOND_ON) second.off++;
+    second.worst = Math.max(second.worst, g.second);
+    return g;
+  };
+  A.setAction('windup', windup, { dir, release: true, id, holdFor: 0 });
   for (let t = 0; t < windup; t += 1 / 60) {
     A.action.t = t;
     if (move) move(t - windup);
     aim();
+    trackStrike(b, A, 1 / 60);
     poseOn(A, 1 / 60);
+    updateWorld(A);
+    hold(1 / 60);
   }
-  A.setAction('swing', dur, { dir, id: 999, hitDone: true, holdT: 0 });
+  A.setAction('swing', dur, { dir, id, hitDone: false, holdT: 0 });
   const samples = [];
   for (let k = 0; k <= SWING_STEPS; k++) {
     const p = k / SWING_STEPS;
     A.action.t = p * dur;
     if (move) move(p * dur);
     aim();
+    if (!A.action.hitDone) trackStrike(b, A, dur / SWING_STEPS);
+    if (!A.action.hitDone && p >= T.hitAt - 1e-9) {
+      A.action.hitDone = true;
+      const t = pickMeleeTarget(b, A, w, dir);
+      strikeHit(b, A, t ? { target: t, horse: false } : null, false);
+    }
     if (k === 0) poseExact(A);
     else {
       poseOn(A, dur / SWING_STEPS);
@@ -1012,9 +1134,21 @@ function duelBlow(b, A, B, dir, move = null) {
     const g = blowGauge(blade, B, b.terrain);
     const hand = handOf(A, new THREE.Vector3());
     const hg = gaps(hand, hand, bodyOf(B));
+    const arms = hold(k ? dur / SWING_STEPS : 0);
     // the tip's bearing from A against B's (across the target's line: 0)
     const rel = wrapAngle(Math.atan2(blade.tip.x - A.pos.x, blade.tip.z - A.pos.z) - Math.atan2(B.pos.x - A.pos.x, B.pos.z - A.pos.z));
-    samples.push({ p, ...g, rel, len: blade.len, hand: B.horse ? Math.min(hg.trunk, hg.thigh, hg.shin) : hg.body, handHorse: B.horse ? hg.horse : null });
+    samples.push({ p, ...g, rel, len: blade.len, hand: B.horse ? Math.min(hg.trunk, hg.thigh, hg.shin) : hg.body, handHorse: B.horse ? hg.horse : null, ahead: arms.ahead, self: arms.self, descent: arms.descent, second: arms.second });
+  }
+  // (and the recovery, for the second hand)
+  const recover = T.recover / speed;
+  A.setAction('recover', recover, { dir });
+  for (let t = 1 / 60; t < recover; t += 1 / 60) {
+    A.action.t = t;
+    if (move) move(dur + t);
+    aim();
+    poseOn(A, 1 / 60);
+    updateWorld(A);
+    hold(1 / 60);
   }
   A.setAction('idle');
   const at = samples[Math.round(T.hitAt * SWING_STEPS)];
@@ -1040,6 +1174,13 @@ function duelBlow(b, A, B, dir, move = null) {
     len: r3(at.len),
     handGapAtHit: r3(at.hand),
     handGapMin: r3(Math.min(...samples.map((s) => s.hand))),
+    // (armsGauge: the hand ahead of the shoulder, the weapon in his own
+    // body, the blade's descent, as it lands; the second hand on the handle,
+    // and its gap to the axis as it lands)
+    aheadAtHit: r3(at.ahead),
+    selfMax: r3(Math.max(...samples.map((s) => s.self))),
+    descentAtHit: r3(at.descent),
+    second: second.frames ? { frames: second.frames, off: second.off, worst: r3(second.worst), atHit: r3(at.second) } : null,
   };
   if (B.horse) {
     out.legsAtHit = r3(at.legs);
@@ -1084,7 +1225,9 @@ const DUEL_WHO = { foot: 'піший проти пішого', 'foot>rider': 'п
 
 // What the duels came to: the gaps at T.hitAt by who strikes and the
 // distance (and of the wrist: the least over the swing), and each case
-export function duelSummary(cases) {
+export function duelSummary(all) {
+  const turns = all.filter((c) => c.who === 'turn');
+  const cases = all.filter((c) => c.who !== 'turn');
   const by = {};
   for (const c of cases) (by[`${c.who} ×${c.f}`] ||= []).push(c);
   const line = (list) => {
@@ -1093,11 +1236,112 @@ export function duelSummary(cases) {
     const hand = list.map((c) => c.handGapMin);
     return `${DUEL_WHO[c0.who] || c0.who} ×${num(c0.f, 2)}: клинок від тіла в мить перевірки ${cm(Math.min(...g))}…${cm(Math.max(...g))} см; кисть щонайближче ${cm(Math.min(...hand))} см (${list.length})`;
   };
-  return {
-    cases,
-    byWhoAndDistance: Object.fromEntries(Object.entries(by).map(([k, v]) => [k, { ...stats(v.map((c) => c.gapAtHit)), handGapMin: r3(Math.min(...v.map((c) => c.handGapMin))) }])),
-    summary: Object.values(by).map(line),
+  // (the arms: armsGauge; the cuts from the side on the target's line,
+  // crossP: the plan's 0.45 +- 0.03 of the swing)
+  const held = cases.filter((c) => c.second);
+  const frames = held.reduce((n, c) => n + c.second.frames, 0);
+  const off = held.reduce((n, c) => n + c.second.off, 0);
+  const tops = cases.filter((c) => c.dir === 'overhead' && c.who !== 'horse' && c.who !== 'horse@10');
+  const sides = cases.filter((c) => c.dir === 'left' || c.dir === 'right');
+  const arms = {
+    secondOnShare: frames ? r3(1 - off / frames) : null,
+    secondFrames: frames,
+    secondWorst: r3(Math.max(0, ...held.map((c) => c.second.worst))),
+    aheadAtHitMin: r3(Math.min(...cases.map((c) => c.aheadAtHit))),
+    behindAtHit: cases.filter((c) => c.aheadAtHit < 0).length,
+    selfMax: r3(Math.max(...cases.map((c) => c.selfMax))),
+    overheadDescent: { ...stats(tops.map((c) => c.descentAtHit)), min: r3(Math.min(...tops.map((c) => c.descentAtHit))) },
+    overheadRising: tops.filter((c) => c.descentAtHit < 0).length,
+    crossWithin: sides.filter((c) => c.crossP != null && Math.abs(c.crossP - 0.45) <= 0.03).length,
+    crossNever: sides.filter((c) => c.crossP == null).length,
+    sides: sides.length,
   };
+  const turned = turns.filter((c) => c.turnMax != null);
+  arms.transitions = { n: turned.length, over: turned.filter((c) => c.turnMax > TURN_MOST).length, max: r3(Math.max(0, ...turned.map((c) => c.turnMax))) };
+  const deg = (x) => (x == null ? '–' : Math.round((x * 180) / Math.PI));
+  return {
+    cases: all,
+    byWhoAndDistance: Object.fromEntries(Object.entries(by).map(([k, v]) => [k, { ...stats(v.map((c) => c.gapAtHit)), handGapMin: r3(Math.min(...v.map((c) => c.handGapMin))) }])),
+    arms,
+    summary: [
+      ...Object.values(by).map(line),
+      `Друга рука на руків'ї (дворучна зброя й спис, від замаху до кінця відновлення): ${pc(arms.secondOnShare)} кадрів (${frames}), найдалі ${cm(arms.secondWorst)} см від осі`,
+      `Кисть перед плечем у мить перевірки: щонайменше ${cm(arms.aheadAtHitMin)} см (позаду плеча — ${arms.behindAtHit} з ${cases.length}); зброя у власному тілі щонайбільше ${cm(arms.selfMax)} см`,
+      `Удари зверху (${tops.length}): клинок униз у мить перевірки ${deg(arms.overheadDescent.min)}…${deg(arms.overheadDescent.max)}°, p50 ${deg(arms.overheadDescent.p50)}°; догори — ${arms.overheadRising}`,
+      `Удари збоку (${sides.length}): клинок на лінії цілі на 0,45 ± 0,03 удару — ${arms.crossWithin}, не перетинає її — ${arms.crossNever}`,
+      `Переходи (відскок, оглушення, удар за ударом; ${turned.length}): кістка за кадр 60 Гц щонайбільше ${num(arms.transitions.max, 2)} рад; понад ${num(TURN_MOST, 2)} — ${arms.transitions.over}`,
+    ],
+  };
+}
+
+// The bones a transition turns (the realistic body's arms, spine and head;
+// the procedural one's parts), their world turns
+const TURN_BONES = ['clavicle_r', 'upperarm_r', 'lowerarm_r', 'hand_r', 'clavicle_l', 'upperarm_l', 'lowerarm_l', 'hand_l', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'head'];
+function boneTurns(a) {
+  if (!a.body) return [a.rig.armR, a.rig.wristR, a.rig.armL, a.rig.torso, a.rig.neck].map((o) => o.getWorldQuaternion(new THREE.Quaternion()));
+  return TURN_BONES.map((n) => a.body.bones[n].getWorldQuaternion(new THREE.Quaternion()));
+}
+// frames of a transition watched (from the frame after it begins), and the
+// most a bone may turn in one of them (rad, 60 Hz: docs/soldiers-plan.md)
+const TURN_FRAMES = 25;
+const TURN_MOST = 0.25;
+
+// A transition of `A` on foot (the plan's "плавність"), 60 Hz, at `B` who
+// stands at the AI's distance: 'bounce' (B holds the block the blow meets:
+// the bounce off it), 'stun' (stunned 0.06 s into his swing), 'again' (a
+// blow begun in the recovery of one, Agent.beginAttack): the most any bone
+// turns in a frame of TURN_FRAMES from the one after it begins (the frame
+// of a hit apart).
+function duelTransition(b, A, B, dir, kind) {
+  const w = A.weapon;
+  const speed = w.speed * A.atkSpeed;
+  if (b.rebuildGrid) b.rebuildGrid();
+  if (kind === 'bounce') {
+    B.setAction('block', 0, { blockDir: requiredBlock(dir) });
+    B.action.t = 1;
+  }
+  for (let i = 0; i < 30; i++) {
+    poseOn(A, 1 / 30);
+    poseOn(B, 1 / 30);
+  }
+  updateWorld(A);
+  updateWorld(B);
+  const id = ++duelSeq;
+  A.setAction('windup', T.windup / speed, { dir, release: true, id, holdFor: 0 });
+  let prev = boneTurns(A);
+  let from = -1;
+  let worst = 0;
+  let again = false;
+  for (let k = 0; k < 90 && (from < 0 || k <= from + TURN_FRAMES); k++) {
+    const a = A.action;
+    a.t += 1 / 60;
+    if (a.s === 'windup' && a.t >= a.dur) A.setAction('swing', T.swing / speed, { dir, id, hitDone: false, holdT: 0 });
+    else if (a.s === 'swing' && a.t >= a.dur) A.setAction('recover', T.recover / speed, { dir });
+    else if (a.s !== 'swing' && a.s !== 'windup' && a.t >= a.dur) A.setAction('idle');
+    const c = A.action;
+    if ((c.s === 'windup' || c.s === 'swing') && !c.hitDone) trackStrike(b, A, 1 / 60);
+    if (c.s === 'swing' && !c.hitDone && c.t >= T.hitAt * c.dur) {
+      c.hitDone = true;
+      const blocked = kind === 'bounce' && isBlocked(A, B, dir);
+      strikeHit(b, A, { target: B, horse: false }, blocked);
+      if (blocked) A.setAction('bounce', T.bounce);
+    }
+    if (kind === 'stun' && from < 0 && A.action.s === 'swing' && A.action.t >= 0.06) A.stun(T.stun);
+    if (kind === 'again' && !again && A.action.s === 'recover' && A.action.t > A.action.dur * 0.55) {
+      again = true;
+      A.beginAttack(dir);
+    }
+    if (from < 0 && (A.action.s === 'bounce' || A.action.s === 'stun' || (again && A.action.s === 'windup'))) from = k;
+    const hit = A.hitFrame;
+    poseOn(A, 1 / 60);
+    updateWorld(A);
+    const now = boneTurns(A);
+    if (from >= 0 && k > from && !hit) for (let i = 0; i < now.length; i++) worst = Math.max(worst, prev[i].angleTo(now[i]));
+    prev = now;
+  }
+  A.setAction('idle');
+  B.setAction('idle');
+  return from >= 0 ? r3(worst) : null;
 }
 
 // Every duel (who: 'foot' a man on foot at a man on foot, 'foot>rider' at a
@@ -1133,6 +1377,21 @@ export async function runDuels(b, { foot, rider, foe, foeRider }, progress = asy
             return d;
           });
         }
+      }
+    }
+  }
+  // the transitions on foot (duelTransition: kind 'bounce', 'stun' or
+  // 'again', its worst turn of a bone in a frame as `turnMax`)
+  away(foeRider);
+  for (const [weapon, shield] of DUEL_FOOT) {
+    await progress(`переходи, ${weapon}`);
+    for (const dir of ITEM_DIRS(foot, weapon)) {
+      for (const kind of ['bounce', 'stun', 'again']) {
+        equip(foot, weapon, shield);
+        place(b, foot, 0, 0, 0);
+        const d = wantOf(foot, foe);
+        place(b, foe, 0, d, Math.PI);
+        cases.push({ who: 'turn', w: weapon, shield: !!shield, dir, f: 1, kind, dist: r3(d), turnMax: duelTransition(b, foot, foe, dir, kind) });
       }
     }
   }

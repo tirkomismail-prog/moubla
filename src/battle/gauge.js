@@ -1,7 +1,8 @@
 // Gauges of a blow (stage 4.6, its measurements: bench.js ?melee and
 // ?duel, tools/measure/lowrig.mjs): where the blade of a held weapon is and
 // how far it is from the body of the one it is meant for. Nothing in the
-// game uses them.
+// game uses them (but BODY: strike.js keeps an overhead blow's blade past
+// the head out of it).
 //
 // - the blade: the weapon's axis (its model runs along +z from the grip:
 //   models.js weaponGeo) from BLADE[0] to BLADE[1] of its length (the
@@ -22,6 +23,7 @@
 // - gap: the distance from the blade to a capsule's surface (<= 0: they
 //   touch); depth: how far the blade is inside it (0 if not).
 import * as THREE from 'three';
+import { LEG_ANKLE, LEG_KNEE } from './models.js';
 
 export const BLADE = [0.35, 1];
 export const BODY = { r: 0.2, from: 0.25, to: 1.65 };
@@ -50,8 +52,8 @@ const LIMBS = [
   ['thigh_l', 'calf_l', 0.08], ['calf_l', 'foot_l', 0.06], ['foot_l', 'ball_l', 0.04], ['thigh_r', 'calf_r', 0.08], ['calf_r', 'foot_r', 0.06], ['foot_r', 'ball_r', 0.04],
 ];
 // the procedural body's knee and ankle in its leg's frame (models.js legGeo)
-const LOW_KNEE = [0, -0.46, 0.01];
-const LOW_ANKLE = [0, -0.8, -0.01];
+const LOW_KNEE = LEG_KNEE;
+const LOW_ANKLE = LEG_ANKLE;
 
 const V = Array.from({ length: 8 }, () => new THREE.Vector3());
 const M = new THREE.Matrix4();
@@ -307,4 +309,45 @@ export function blowGauge(blade, t, terrain) {
   out.depth = Math.max(0, -out.gap);
   out.tipH = terrain ? blade.tip.y - terrain.heightAt(blade.tip.x, blade.tip.z) : null;
   return out;
+}
+
+// The arms in a blow (stage 4.6: the plan's second hand on the handle, and
+// what the reviews of its step 2 asked to watch): { ahead, second, self,
+// descent }
+// - ahead: how far his weapon hand (handOf) is ahead of his right shoulder
+//   (the realistic body's upperarm_r, the procedural one's armR) along his
+//   torso's forward (the pose rig's torso), m: behind it below 0;
+// - second: the gap from his second hand (the realistic body's left hand
+//   round its grip, the procedural one's handL) to his weapon's axis (m),
+//   or null where he does not hold it in both hands (one-handed, a shield
+//   on his arm, a lance on a horse, or the pose rests it: `free`);
+// - self: how far his weapon (from its end in his hand, slid back or not,
+//   to its point) goes into his own trunk, head and upper arms (SELF_PARTS;
+//   the procedural body's arms to SELF_ARM of their length), m, 0 if not;
+// - descent: how far down from level the blade points (rad).
+const SELF_PARTS = new Set(['pelvis', 'spine_03', 'neck_01', 'head', 'upperarm_l', 'upperarm_r', 'trunk']);
+const SELF_ARM = 0.5;
+export function armsGauge(a, blade = bladeOf(a)) {
+  const r = a.rig;
+  const hand = handOf(a, new THREE.Vector3());
+  const shoulder = a.body ? boneWorld(a, a.body.bones.upperarm_r, ZERO, new THREE.Vector3()) : new THREE.Vector3().setFromMatrixPosition(r.armR.matrixWorld);
+  const fwd = new THREE.Vector3().setFromMatrixColumn(r.torso.matrixWorld, 2).normalize();
+  const ahead = hand.sub(shoulder).dot(fwd);
+  const w = a.weapon;
+  const two = (w.twoHanded || w.cls === 'spear') && !a.activeShield() && !(w.lance && a.horse) && !(a._pose && a._pose.free > 0.5);
+  let second = null;
+  if (two) {
+    const p = a.body ? boneWorld(a, a.body.bones.hand_l, a.body.t.hands.l.grip.toArray(), new THREE.Vector3()) : new THREE.Vector3().setFromMatrixPosition(r.handL.matrixWorld);
+    const axis = new THREE.Line3(blade.grip, blade.tip);
+    second = axis.closestPointToPoint(p, false, new THREE.Vector3()).distanceTo(p);
+  }
+  let self = 0;
+  for (const c of limbsOf(a)) {
+    if (!SELF_PARTS.has(c.name) && c.name !== 'arm') continue;
+    // (the procedural body's arms but where they hold it)
+    if (c.name === 'arm') c.b.lerp(c.a, 1 - SELF_ARM);
+    self = Math.max(self, c.r - segSeg(blade.grip, blade.tip, c.a, c.b, SS).d);
+  }
+  const d = new THREE.Vector3().subVectors(blade.tip, blade.grip).normalize();
+  return { ahead, second, self, descent: -Math.asin(Math.max(-1, Math.min(1, d.y))) };
 }

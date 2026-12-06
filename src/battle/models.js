@@ -444,13 +444,18 @@ export function helmetGeo(look, team) {
   });
 }
 
+// The low graphics' leg (its group's frame: the hip at its origin): its
+// knee and ankle, where the shin begins and ends (gauge.js, strike.js take
+// them for the leg's bones)
+export const LEG_KNEE = [0, -0.46, 0.01];
+export const LEG_ANKLE = [0, -0.8, -0.01];
 function legGeo(pants, boots) {
   return cached(`leg:${pants}:${boots}`, () => {
     const b = new GeoBuilder();
     b.sphere(0.092, pants, [0, -0.02, 0], 8, 5, [1, 1, 1.05]); // hip
     b.limb([0, -0.02, 0], [0, -0.45, 0.01], 0.09, 0.066, 8, pants, [1, 1.1]); // thigh
     b.sphere(0.066, pants, [0, -0.46, 0.012], 6, 4); // knee
-    b.limb([0, -0.46, 0.01], [0, -0.8, -0.01], 0.064, 0.05, 8, pants); // shin
+    b.limb(LEG_KNEE, LEG_ANKLE, 0.064, 0.05, 8, pants); // shin
     b.limb([0, -0.56, -0.005], [0, -0.87, -0.005], 0.07, 0.066, 8, boots); // boot shaft
     b.cyl(0.075, 0.075, 0.03, 8, boots, [0, -0.56, -0.005]); // boot cuff
     b.sphere(0.07, boots, [0, -0.875, 0.06], 8, 5, [0.95, 0.65, 1.9]); // foot

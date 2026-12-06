@@ -13,6 +13,14 @@ export const T = {
   switch: 0.55,
 };
 
+// a man's radius on foot (Agent.radius; on a horse, his horse's); how much
+// farther a blow from a horse reaches (pickMeleeTarget); as far past its
+// reach as anyone can be hit (the largest radius, a horse's 0.85, and a
+// little more for one pushed on since the grid was built)
+export const MAN_RADIUS = 0.36;
+export const HORSE_REACH = 0.5;
+const PICK_PAD = 1;
+
 // Direction the defender must block for a given attack direction.
 // An attack from the attacker's right arrives at the defender's left.
 export function requiredBlock(dir) {
@@ -56,25 +64,59 @@ export function computeDamage(raw, dtype, armor, rand = Math.random) {
 export function isBlocked(att, def, dir) {
   const a = def.action;
   if (a.s !== 'block' || a.t < T.blockRaise) return false;
+  return covers(att, def, dir, a.blockDir);
+}
+
+// Whether a block of `def` held `blockDir` (his shield, if he has one up)
+// covers the attack from `att` in direction `dir`.
+function covers(att, def, dir, blockDir) {
   const toAtt = Math.atan2(att.pos.x - def.pos.x, att.pos.z - def.pos.z);
   const rel = Math.abs(wrapAngle(toAtt - def.aimYaw));
   const sh = def.activeShield();
   if (sh) return rel < (ITEMS[sh].arc || 1.4);
   if (rel > 1.1) return false;
-  return a.blockDir === requiredBlock(dir);
+  return blockDir === requiredBlock(dir);
 }
 
-// Find the victim of a melee swing at the moment of impact.
-// Returns { target, horse:boolean } or null.
-export function findMeleeTarget(battle, att, weapon, dir) {
-  const reach = weapon.reach + 0.55 + (att.horse ? 0.5 : 0);
-  const cands = battle.nearby(att.pos.x, att.pos.z, reach + 1.6);
+// Will `def` block the attack from `att` in direction `dir` `ahead` s from
+// now, the battle's time `now` (isBlocked then, as things stand: his block
+// raised by then, T.blockRaise after he began it; or one an AI has planned,
+// ai.js defend's blockAt..blockUntil, and can begin)? For the pose only
+// (strike.js): no random numbers drawn.
+export function blockAhead(att, def, dir, ahead, now) {
+  const a = def.action;
+  const ai = !def.isPlayer && def.ai;
+  const at = now + ahead;
+  if (a.s === 'block') {
+    if (a.t + ahead < T.blockRaise) return false;
+    if (ai && ai.blockUntil && at >= ai.blockUntil) return false;
+    return covers(att, def, dir, a.blockDir);
+  }
+  if (!ai || !ai.blockAt || at < ai.blockAt + T.blockRaise || at >= ai.blockUntil) return false;
+  if (a.s !== 'idle' && a.s !== 'recover') return false;
+  return covers(att, def, dir, ai.blockDir);
+}
+
+// Whom a melee swing in direction `dir` would meet now (the first thing the
+// blade of a cut meets, the nearest in the arc of an overhead blow or a
+// thrust), or null: findMeleeTarget's choice without its roll, no random
+// numbers drawn (the pose aims the blade at him before the hit:
+// strike.js trackStrike).
+export function pickMeleeTarget(battle, att, weapon, dir, near = null) {
+  const reach = weapon.reach + 0.55 + (att.horse ? HORSE_REACH : 0);
+  // (`near`: an array of the pose's to put whom it asks about into, only as
+  // far as one can be hit from, PICK_PAD: the same choice)
+  const cands = near ? battle.nearby(att.pos.x, att.pos.z, reach + PICK_PAD, near) : battle.nearby(att.pos.x, att.pos.z, reach + 1.6);
   let best = null;
   let bestKey = Infinity;
   for (const t of cands) {
     if (t === att || !t.alive || !battle.areEnemies(att, t)) continue;
     const dx = t.pos.x - att.pos.x;
     const dz = t.pos.z - att.pos.z;
+    // (one clearly out of reach passed over before the exact distance: the
+    // same choice, sooner, as the pose asks every step)
+    const far = reach + t.radius + 0.01;
+    if (dx * dx + dz * dz > far * far) continue;
     const d = Math.hypot(dx, dz) - t.radius;
     if (d > reach) continue;
     if (Math.abs(t.pos.y - att.pos.y) > 2.6) continue;
@@ -93,6 +135,15 @@ export function findMeleeTarget(battle, att, weapon, dir) {
       best = t;
     }
   }
+  return best;
+}
+
+// Find the victim of a melee swing at the moment of impact: whom it meets
+// (pickMeleeTarget), and on foot against a rider the roll whether it is his
+// horse (55 %; an overhead blow or a polearm always the rider).
+// Returns { target, horse:boolean } or null.
+export function findMeleeTarget(battle, att, weapon, dir) {
+  const best = pickMeleeTarget(battle, att, weapon, dir);
   if (!best) return null;
   let horse = false;
   if (best.horse && !att.horse) {

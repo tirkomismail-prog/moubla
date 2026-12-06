@@ -19,6 +19,7 @@ import { sideCloth, sideSign } from '../data/dyes.js';
 import { AutoResolution } from './autores.js';
 import { flushBones, SHADOW_LAYER } from './partmat.js';
 import { T, findMeleeTarget, isBlocked, attackDamage, computeDamage, speedBonus, requiredBlock } from './combat.js';
+import { trackStrike, strikeHit } from './strike.js';
 import { autoResolve } from '../world/autoresolve.js';
 import { h } from '../ui/dom.js';
 
@@ -204,8 +205,11 @@ export class Battle {
     }
   }
 
-  nearby(x, z, r) {
-    const out = [];
+  // Who is in the cells of the grid within `r` of (x, z) (into `out` if
+  // given, emptied first).
+  nearby(x, z, r, out = null) {
+    if (out) out.length = 0;
+    else out = [];
     const x0 = Math.floor((x - r) / 4);
     const x1 = Math.floor((x + r) / 4);
     const z0 = Math.floor((z - r) / 4);
@@ -680,14 +684,19 @@ export class Battle {
     const w = att.weapon;
     const dir = att.action.dir;
     const hit = findMeleeTarget(this, att, w, dir);
+    const blocked = !!hit && !hit.horse && isBlocked(att, hit.target, dir);
+    // (the frame shows his blade where it lands or meets the block: the pose
+    // only, strike.js)
+    strikeHit(this, att, hit, blocked);
+    const at = att.strike.hitPoint;
     if (this.probe) this.probe(att, hit, dir);
     if (!hit) return;
     const t = hit.target;
-    if (!hit.horse && isBlocked(att, t, dir)) {
+    if (blocked) {
       att.setAction('bounce', T.bounce);
       const shieldBlock = !!t.activeShield();
       this.sound(shieldBlock ? 'wood' : 'clang', t);
-      this.impactFx(shieldBlock ? 'wood' : 'spark', t, att);
+      this.impactFx(shieldBlock ? 'wood' : 'spark', t, att, false, at);
       // heavy blows push the defender back a little
       if (!t.horse) {
         const dx = t.pos.x - att.pos.x;
@@ -705,20 +714,22 @@ export class Battle {
     // holding the swing a moment longer adds some power
     const hold = 1 + Math.min(0.18, (att.action.holdT || 0) * 0.3);
     const raw = base * att.power * sb * hold * (0.9 + Math.random() * 0.2);
-    this.applyHit(att, t, raw, dtype, hit.horse, dir === 'overhead' || (dir === 'thrust' && Math.random() < 0.25), dir);
+    this.applyHit(att, t, raw, dtype, hit.horse, dir === 'overhead' || (dir === 'thrust' && Math.random() < 0.25), dir, at);
   }
 
-  // Spawn particles on `t` facing the attacker.
-  impactFx(kind, t, from, horse = false) {
+  // Spawn particles on `t` facing the attacker: at `at` (where the blow
+  // landed), else at a height on him (his horse's, his own, his on a horse).
+  impactFx(kind, t, from, horse = false, at = null) {
     const dx = from ? from.pos.x - t.pos.x : 0;
     const dz = from ? from.pos.z - t.pos.z : 0;
     const d = Math.hypot(dx, dz) || 1;
-    const y = t.pos.y + (horse ? 1.35 : t.horse ? 2.2 : 1.3);
-    this.fx.spawn(kind, t.pos.x + (dx / d) * 0.3, y, t.pos.z + (dz / d) * 0.3, (-dx / d) * 0.6, (-dz / d) * 0.6);
+    if (at) this.fx.spawn(kind, at.x, at.y, at.z, (-dx / d) * 0.6, (-dz / d) * 0.6);
+    else this.fx.spawn(kind, t.pos.x + (dx / d) * 0.3, t.pos.y + (horse ? 1.35 : t.horse ? 2.2 : 1.3), t.pos.z + (dz / d) * 0.3, (-dx / d) * 0.6, (-dz / d) * 0.6);
   }
 
-  applyHit(att, t, raw, dtype, horse, head, dir) {
-    this.impactFx('blood', t, att, horse && !!t.horse);
+  // `at`: where the blow landed (Battle.resolveMelee), for the blood.
+  applyHit(att, t, raw, dtype, horse, head, dir, at = null) {
+    this.impactFx('blood', t, att, horse && !!t.horse, at);
     if (horse && t.horse) {
       const dmg = computeDamage(raw * 1.1, dtype, t.horse.armor);
       t.damageHorse(dmg, att);
@@ -1346,6 +1357,8 @@ export class Battle {
     for (const a of this.agents) a.integrate(dt);
     this.rebuildGrid();
     this.separate();
+    // whom each blow will hit, for the pose (strike.js: no random numbers)
+    for (const a of this.agents) if (a.alive) trackStrike(this, a, dt);
     this.updateHorses(dt);
     this.projectiles.update(dt);
     this.checkEnd();

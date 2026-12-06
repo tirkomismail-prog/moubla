@@ -299,11 +299,19 @@ function pickDir(a, t) {
   return dirs[Math.floor(Math.random() * dirs.length)];
 }
 
+// How far a man on foot with weapon `w` keeps from one of radius `radius`
+// (on a horse or not) he fights: the reach of his blow at him (combat.js
+// pickMeleeTarget), and the share of it he closes to (meleeFoot; strike.js
+// aims a blow at nobody as far off).
+export function meleeWant(w, radius, horse) {
+  return Math.max(0.9, (w.reach + 0.55 + radius) * (horse ? 0.7 : 0.78));
+}
+
 function meleeFoot(battle, a, t, dist) {
   const ai = a.ai;
   const w = a.weapon;
   const reach = w.reach + 0.55 + t.radius;
-  const want = Math.max(0.9, reach * (t.horse ? 0.7 : 0.78));
+  const want = meleeWant(w, t.radius, !!t.horse);
   const tx = t.pos.x + t.vel.x * 0.25;
   const tz = t.pos.z + t.vel.z * 0.25;
   const wp = battle.terrain.waypoint(a.pos.x, a.pos.z, tx, tz);

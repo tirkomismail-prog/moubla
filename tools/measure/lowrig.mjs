@@ -63,6 +63,11 @@ const battle = {
   },
   onDeath() {},
   areEnemies: (a, b) => a.team !== b.team,
+  // (whom a blow will hit: strike.js, combat.js pickMeleeTarget)
+  agents: [],
+  nearby() {
+    return this.agents;
+  },
 };
 battle.camera.position.set(4, 2, 1);
 battle.camera.updateMatrixWorld();
@@ -70,6 +75,7 @@ battle.camera.updateMatrixWorld();
 const man = (team, weapon, shield, horse = null, x = 0, z = 0) => {
   const a = new Agent(battle, { team, x, z, loadout: { weapons: [weapon], shield, armor: 'padded', helmet: null, horse } });
   battle.scene.add(a.rig.root);
+  battle.agents.push(a);
   return a;
 };
 const cast = {
