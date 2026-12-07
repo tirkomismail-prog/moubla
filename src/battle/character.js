@@ -16,6 +16,8 @@ import { loadTrees } from './trees.js';
 import { loadGround } from './ground.js';
 import { clamp, wrapAngle, smoothstep } from '../core/util.js';
 import { NEUTRAL, handsOut } from './stature.js';
+import { T } from './combat.js';
+import { stanceState, stanceUpdate, stanceKind, groundOf, footShare, footLift, STANCE, IK_DIST, SPINE_MOST } from './stance.js';
 
 const state = { status: 'idle', promise: null, t: null };
 
@@ -179,6 +181,10 @@ function prepare(gltf) {
   t.shoulder = { l: wpos(bones.upperarm_l), r: wpos(bones.upperarm_r) };
   t.reach = t.limbs.arm_r.a + t.limbs.arm_r.b + bones.middle_01_r.position.length() * 0.9;
   t.pelvisY = wpos(bones.pelvis).y;
+  // (the ankle's height over the soles, standing, and the feet's turns
+  // flat on the ground: stance.js)
+  t.ankleY = wpos(bones.foot_l).y;
+  t.footRest = [bones.foot_l.getWorldQuaternion(new THREE.Quaternion()), bones.foot_r.getWorldQuaternion(new THREE.Quaternion())];
   // the rest pose of the bones a fall moves: a lying pose is built from it
   t.fallRest = FALL_BONES.map((n) => bones[n].quaternion.clone());
   t.pelvisRest = bones.pelvis.position.clone();
@@ -244,6 +250,7 @@ function prepare(gltf) {
     const act = mixer.clipAction(c.clip);
     act.play();
     let best = -Infinity;
+    let bestR = -Infinity;
     for (let i = 0; i < 32; i++) {
       act.time = (i / 32) * c.dur;
       mixer.update(0);
@@ -253,6 +260,13 @@ function prepare(gltf) {
       if (score > best) {
         best = score;
         c.offset = i / 32;
+      }
+      // (and the right foot's: setting off from a blow with it ahead,
+      // SkinnedHuman.legsAndHips)
+      const zr = wpos(bones.foot_r).z - wpos(bones.pelvis).z;
+      if ((k === 'walk_back' ? -zr : zr) > bestR) {
+        bestR = k === 'walk_back' ? -zr : zr;
+        c.offsetR = i / 32;
       }
     }
     act.stop();
@@ -314,6 +328,7 @@ const SECOND_EASE = 12;
 // the arms' bones turned no faster than this out of a swing (rad/s, each
 // in his own space: steadyArm)
 const ARM_TURN = 14.5;
+const ARM_CATCH = 1.6;
 // (the first this long of an action: steadyArm, and on the second hand
 // too, s; and all through these)
 const TRANSITION = 0.25;
@@ -321,7 +336,19 @@ const STEADY = new Set(['windup', 'hold', 'recover', 'block', 'bounce', 'stun'])
 // a two-handed weapon drawn towards the left shoulder for the second hand
 // to reach its handle (pullSecond): as far as that if it is short by up to
 // [0] m (by PULL_STEP more), less and less by more, not at all by [1]
-const SECOND_PULL = [0.1, 0.2];
+const SECOND_PULL = [0.3, 0.45];
+// (as a blow lands, within SECOND_PULL_NEAR s of its hit, the weapon turned
+// about where it strikes instead (Agent.strikeLength), more and more: the
+// blade stays where the pose of the hit put it; at the hit, all of it; if
+// no turn brings the handle within reach, only drawn this far,
+// SECOND_PULL_HIT)
+const SECOND_PULL_NEAR = 0.1;
+const SECOND_PULL_HIT = [0.1, 0.2];
+// (turned so at most this far, rad, found to within PIVOT_MOST / 2^PIVOT_STEPS)
+const PIVOT_MOST = 0.6;
+const PIVOT_STEPS = 6;
+// (a turn of more than PIVOT_FADE of PIVOT_MOST: less and less of it)
+const PIVOT_FADE = 0.6;
 const PULL_STEP = 0.01;
 // handle radii (m) the hands close round (models.js: sword grips 16-18 mm,
 // axes, spears, maces and bows 20-24)
@@ -1104,6 +1131,36 @@ export class SkinnedHuman {
       this.turned.push(this.bones[name], this.bones[name].quaternion.clone());
     }
     this.hipYaw = 0;
+    // the body in a blow (stage 4.6): the stance (stance.js), the bones of
+    // the legs and the pelvis' place as the clips left them (pose: the legs'
+    // IK and the pelvis moved are put back before the clips' next frame),
+    // the clips' feet in the world, the body shown (Agent.bodyNow as the
+    // stance takes it)
+    this.legs = stanceState();
+    this.legBones = ['thigh_l', 'calf_l', 'foot_l', 'ball_l', 'thigh_r', 'calf_r', 'foot_r', 'ball_r'].map((n) => this.bones[n]);
+    this.legKept = this.legBones.map(() => new THREE.Quaternion());
+    this.pelvisKept = new THREE.Vector3();
+    this.legsTouched = false;
+    this.clipFeet = [0, 1].map(() => ({ x: 0, y: 0, z: 0, q: new THREE.Quaternion(), flat: new THREE.Quaternion(), hip: new THREE.Vector3(), knee: new THREE.Vector3(), ankle: new THREE.Vector3() }));
+    this.bodyShown = { yaw: 0, fwd: 0, side: 0, drop: 0 };
+    this.rootInv = null;
+    this.rootScale = 1;
+    // (nearer the camera than the legs' IK as last posed; the ground under
+    // the feet, made as first needed; the arms as shown (steadyArm), behind
+    // where they go, catching up)
+    this.legsNear = undefined;
+    this.groundFn = null;
+    this.armPrev = null;
+    this.armBehind = false;
+    this.armCatch = false;
+    // (the poses so far; each elbow's way off its arm in his own space as
+    // the IK last placed it, and in which pose: placeWrist)
+    this.poseN = 0;
+    this.poseDt = 0;
+    this.elbowPrev = { l: { v: new THREE.Vector3(), n: -2 }, r: { v: new THREE.Vector3(), n: -2 } };
+    // (the second hand's palm on its handle, its way in his own space, and
+    // in which pose: secondRoll)
+    this.handRoll = { v: new THREE.Vector3(), n: -2 };
     // grips: where a held item sits in each hand
     this.grip = {};
     for (const s of ['l', 'r']) {
@@ -1152,6 +1209,7 @@ export class SkinnedHuman {
     const b = this.bones;
     const k = st.height;
     this.k = k;
+    this.legs.ankle = t.ankleY * k;
     // (his hands hang as far from his hips as the model's: hang)
     this.handsOut = handsOut(st);
     this.space.position.multiplyScalar(k);
@@ -1309,6 +1367,8 @@ export class SkinnedHuman {
   pose(agent, dt) {
     const r = agent.rig;
     const b = this.bones;
+    this.poseN++;
+    this.poseDt = dt;
     if (!agent.alive) {
       // (the clips stop where he died)
       this.fall(agent);
@@ -1320,8 +1380,21 @@ export class SkinnedHuman {
     // and the turns would otherwise add up.
     const turned = this.turned;
     for (let i = 0; i < turned.length; i += 2) turned[i].quaternion.copy(turned[i + 1]);
+    const legs = this.legBones;
+    if (this.legsTouched) {
+      for (let i = 0; i < legs.length; i++) legs[i].quaternion.copy(this.legKept[i]);
+      b.pelvis.position.copy(this.pelvisKept);
+      this.legsTouched = false;
+    }
     this.locomotion(agent, dt);
     for (let i = 0; i < turned.length; i += 2) turned[i + 1].copy(turned[i].quaternion);
+    // (in a blow the legs and the pelvis' place too: blowing)
+    const blowing = !agent.horse && this.blowing(agent);
+    if (blowing) {
+      for (let i = 0; i < legs.length; i++) this.legKept[i].copy(legs[i].quaternion);
+      this.pelvisKept.copy(b.pelvis.position);
+      this.legsTouched = true;
+    }
     b.pelvis.updateWorldMatrix(true, false);
     const rootQ = r.root.getWorldQuaternion(U.rootQ);
     // (his trunk as the clips pose it as he begins a blow, kept for it:
@@ -1333,9 +1406,18 @@ export class SkinnedHuman {
     }
 
     // hips turn towards the walking direction (and an archer's in the
-    // saddle towards his aim, Agent.seatTurn); the torso follows the aim
-    const hipYaw = this.hipYaw + (agent.seatTurn || 0);
+    // saddle towards his aim, Agent.seatTurn); the torso follows the aim;
+    // in a blow they turn and move with it (legsAndHips)
+    const extra = blowing ? this.legsAndHips(agent, dt, rootQ) : 0;
+    const hipYaw = this.hipYaw + (agent.seatTurn || 0) + extra;
     if (Math.abs(hipYaw) > 1e-3) rotateWorld(b.pelvis, worldRot(rootQ, U.a.setFromAxisAngle(Y, hipYaw), U.inc));
+    // (the legs: held by the IK in the stance; else on the clips' way as
+    // they were, his pelvis turned on top of them)
+    const ik = blowing && this.legs.on && this.legs.ik && this.legs.w > 0;
+    if (blowing && extra && !ik) {
+      U.a.setFromAxisAngle(Y, -extra);
+      for (let i = 0; i < 8; i += 4) rotateWorld(legs[i], worldRot(rootQ, U.a, U.inc));
+    }
     if (agent.horse) this.ride(rootQ, agent.horse.rig, U.toLocal);
     const torsoQ = U.a.copy(r.torso.quaternion).premultiply(U.b.setFromAxisAngle(Y, -hipYaw));
     const step = U.c.identity().slerp(torsoQ, 1 / 3);
@@ -1349,8 +1431,181 @@ export class SkinnedHuman {
     const neckInc = worldRot(torsoWorld, half, U.inc);
     rotateWorld(b.neck_01, neckInc);
     rotateWorld(b.head, neckInc);
+    if (ik) this.standLegs();
     this.arms(agent, rootQ, dt);
     this.fingers();
+  }
+
+  // Whether `agent` is in a blow, his body in it (stage 4.6): from its
+  // windup until the foot it stepped with is back (Agent.footBack) and the
+  // recovery over, his body eased out of it (Agent.bodyNow), his stance
+  // over.
+  blowing(agent) {
+    const a = agent.action;
+    const s = a.s;
+    return s === 'windup' || s === 'hold' || s === 'swing' || s === 'recover' || (agent.battle.time || 0) < agent.footBack || this.legs.on || (a === agent._bodyAct && a.t < agent._bodyDur);
+  }
+
+  // The body in a blow (strike.js blowBody, Agent.bodyNow), into bodyShown:
+  // standing (the stance, stance.js), his pelvis turned and moved with it
+  // and his legs held by the IK (standLegs) as far as the stance's weight;
+  // on the move, his pelvis turned with it, his legs on the clips' way
+  // (pose turns the thighs back); beyond IK_DIST of the camera his spine
+  // alone turns. His pelvis kept within SPINE_MOST of his chest (the pose
+  // rig's torso). Moves the pelvis; returns its turn on top of the clips'.
+  legsAndHips(agent, dt, rootQ) {
+    const S = this.legs;
+    const b = this.bones;
+    const battle = agent.battle;
+    const now = battle.time || 0;
+    const near = !battle.camera || battle.camera.position.distanceToSquared(agent.pos) < IK_DIST * IK_DIST;
+    const a = agent.action;
+    this.legsNear = near;
+    // (beyond IK_DIST no stance at all: his spine alone turns, his legs on
+    // the clips)
+    if (S.on || (near && (a.s === 'windup' || a.s === 'hold') && agent.vel.x * agent.vel.x + agent.vel.z * agent.vel.z < STANCE.start * STANCE.start)) {
+      this.clipFeetNow();
+      stanceUpdate(S, agent, this.clipFeet, now, dt, near, this.groundFn || (this.groundFn = groundOf(battle.terrain)));
+      if (S.setOff) {
+        // (walked off: into the walk with the foot that stepped ahead)
+        const walk = this.actions.walk && this.actions.walk.clip;
+        this.phase = S.setOff === 2 && walk ? (walk.offsetR - walk.offset + 1) % 1 : 0;
+        S.setOff = 0;
+      }
+    }
+    const prof = agent.bodyNow();
+    const out = this.bodyShown;
+    const w = S.on && S.ik ? S.w : 0;
+    out.yaw = (S.on ? S.ik : near) ? prof.yaw : 0;
+    out.fwd = prof.fwd * w;
+    out.side = prof.side * w;
+    out.drop = prof.drop * w;
+    // (the spine turned no farther than SPINE_MOST: the pelvis after the
+    // chest)
+    const pelvis = this.hipYaw + (agent.seatTurn || 0) + out.yaw;
+    const over = wrapAngle(agent.rig.torso.rotation._y - pelvis);
+    if (Math.abs(over) > SPINE_MOST) out.yaw += over - Math.sign(over) * SPINE_MOST;
+    if (out.fwd || out.side || out.drop) {
+      // (moved in his own space: into the pelvis' parent's)
+      this.rootFrame();
+      b.pelvis.position.add(U.v4.set(out.side, out.drop, out.fwd).applyQuaternion(this.rootInv).divideScalar(this.rootScale));
+      refresh(b.pelvis);
+    }
+    return out.yaw;
+  }
+
+  // The turn of the pelvis' parent (the root bone) in his own space, back
+  // (rootInv), and its scale (rootScale): the same for good, worked out
+  // once.
+  rootFrame() {
+    if (this.rootInv) return;
+    const p = this.bones.pelvis.parent;
+    p.updateWorldMatrix(true, false);
+    this.rootInv = worldQuat(p, new THREE.Quaternion()).invert();
+    this.rootScale = new THREE.Vector3().setFromMatrixColumn(p.matrixWorld, 0).length();
+  }
+
+  // The clips' feet in the world (clipFeet: ankles and turns, and the
+  // turns flat on level ground, the way they point), as the clips posed the
+  // legs this frame (their world matrices worked out).
+  clipFeetNow() {
+    const legs = this.legBones;
+    const rest = this.t.footRest;
+    for (let i = 0; i < 2; i++) {
+      const c = this.clipFeet[i];
+      refresh(legs[4 * i]);
+      refresh(legs[4 * i + 1]);
+      refresh(legs[4 * i + 2]);
+      const m = legs[4 * i + 2].matrixWorld.elements;
+      // (the hip, the knee and the ankle as the clips put them, in his own
+      // space: standLegs bends the knee from there)
+      c.hip.setFromMatrixPosition(legs[4 * i].matrixWorld);
+      c.knee.setFromMatrixPosition(legs[4 * i + 1].matrixWorld);
+      c.ankle.set(m[12], m[13], m[14]);
+      U.v1.set(m[12], m[13], m[14]).applyQuaternion(U.q).add(U.p);
+      c.x = U.v1.x;
+      c.y = U.v1.y;
+      c.z = U.v1.z;
+      worldQuat(legs[4 * i + 2], c.q);
+      // (its rest pose's forward turned as it is turned from its rest: the
+      // way it points; flat, the rest pose turned so far about the upright)
+      U.v2.set(0, 0, 1).applyQuaternion(U.b.copy(rest[i]).invert().premultiply(c.q));
+      c.flat.setFromAxisAngle(Y, Math.atan2(U.v2.x, U.v2.z)).multiply(rest[i]).premultiply(U.q);
+      c.q.premultiply(U.q);
+    }
+  }
+
+  // His legs on the stance's feet (stance.js: where each is shown, its turn
+  // along the ground), as far as its weight from the clips': two bones each
+  // (solveLimb), the knee towards the way the foot points (from the clips'
+  // knee as the weight comes: the leg's turn about its length not leaping as
+  // the IK takes it); a foot out of the leg's reach raised on its ball (the
+  // heel up), the rear one in a long step; as he walks off, the feet lifted
+  // on their way back to the clips' (a step, not a slide).
+  standLegs() {
+    const S = this.legs;
+    const legs = this.legBones;
+    const w = S.w;
+    const inv = SL2.inv.copy(U.q).invert();
+    this.rootFrame();
+    const wf = footShare(S);
+    const lift = footLift(S) * this.k;
+    for (let i = 0; i < 2; i++) {
+      const f = S.feet[i];
+      const c = this.clipFeet[i];
+      const thigh = legs[4 * i];
+      const calf = legs[4 * i + 1];
+      const foot = legs[4 * i + 2];
+      const ball = legs[4 * i + 3];
+      const info = i ? this.limbs.leg_r : this.limbs.leg_l;
+      // (the ankle and the foot's turn in his own space)
+      const T = SL2.t.set(c.x + (f.sx - c.x) * wf, c.y + (f.sy - c.y) * wf + lift, c.z + (f.sz - c.z) * wf).applyMatrix4(U.toLocal);
+      const q = SL2.q.copy(c.q).slerp(f.sq, wf).premultiply(inv);
+      refresh(thigh);
+      const hip = SL2.hip.setFromMatrixPosition(thigh.matrixWorld);
+      const ballOff = SL2.ball.copy(ball.position).multiplyScalar(this.rootScale).applyQuaternion(q);
+      const most = (info.a + info.b) * LEG_REACH;
+      if (T.distanceTo(hip) > most) this.onBall(T, q, ballOff, hip, most);
+      // (the knee towards the foot's way and a little out)
+      const fx = ballOff.x;
+      const fz = ballOff.z;
+      const fl = Math.sqrt(fx * fx + fz * fz) || 1;
+      const out = i ? -KNEE_OUT : KNEE_OUT;
+      const pole = SL2.pole.set(hip.x + fx / fl + (out * fz) / fl, hip.y, hip.z + fz / fl - (out * fx) / fl);
+      // (the clips' knee: as far out of the line from the hip to the ankle
+      // again)
+      if (w < 1) pole.lerp(SL2.v.copy(c.knee).multiplyScalar(2).sub(SL2.p.copy(c.hip).add(c.ankle).multiplyScalar(0.5)).sub(hip).normalize().add(hip), 1 - w);
+      bendLeg(thigh, calf, info, hip, T, pole);
+      setWorldQuat(foot, q);
+      refresh(ball);
+    }
+  }
+
+  // The ankle `T` (and the foot's turn `q`; its ball `ballOff` from the
+  // ankle) raised about the ball until the hip reaches it (`most` m), in
+  // place: the heel up (as far as HEEL_MOST).
+  onBall(T, q, ballOff, hip, most) {
+    const B = SL2.b.copy(T).add(ballOff);
+    // (about the level line across the foot, the way that raises the heel)
+    const axis = SL2.axis.set(ballOff.z, 0, -ballOff.x).normalize();
+    const v = SL2.v.subVectors(T, B);
+    let lo = 0;
+    let hi = HEEL_MOST;
+    if (heelAt(v, axis, B, 0.1, SL2.p).y < T.y) axis.negate();
+    // (the turn about the axis, Rodrigues': v cos + (axis x v) sin + axis (axis . v)(1 - cos))
+    const w = SL2.w.crossVectors(axis, v);
+    const kv = axis.dot(v);
+    const most2 = most * most;
+    if (heelFar(hi, B, v, w, axis, kv, hip, most2)) lo = hi;
+    else {
+      for (let k = 0; k < 10; k++) {
+        const m = (lo + hi) / 2;
+        if (heelFar(m, B, v, w, axis, kv, hip, most2)) lo = m;
+        else hi = m;
+      }
+    }
+    heelAt(v, axis, B, lo === hi ? lo : hi, T);
+    q.premultiply(SL2.r.setFromAxisAngle(axis, lo === hi ? lo : hi));
   }
 
   // The bones of his arm `s` (upper arm, forearm, hand; `placed`: as the
@@ -1364,7 +1619,7 @@ export class SkinnedHuman {
     if (!this.armSteady) return;
     const chain = s === 'l' ? this.armL : this.armR;
     const prev = (this.armPrev ||= { l: this.armL.map(() => new THREE.Quaternion()), r: this.armR.map(() => new THREE.Quaternion()) })[s];
-    const most = ARM_TURN * dt;
+    const most = ARM_TURN * dt * (this.armCatch ? ARM_CATCH : 1);
     // (the first frame it is needed: from where they are)
     const steady = placed && this.armStale === false;
     // (as the IK left them, all three first: a bone turned back moves its
@@ -1375,6 +1630,7 @@ export class SkinnedHuman {
     for (let i = 0; i < 3; i++) {
       const want = SA.want[i];
       const limit = steady && prev[i].angleTo(want) > most;
+      if (limit) this.armBehind = true;
       if (limit) prev[i].rotateTowards(want, most);
       else prev[i].copy(want);
       if (limit || moved) {
@@ -1413,16 +1669,36 @@ export class SkinnedHuman {
   // blow (holdTrunk): Agent.hitPose works out the blow from there, arms()
   // puts the hand as far from it (the same in both, whatever the clips do
   // meanwhile).
-  shoulderAt(agent, T, out, left = false) {
+  // `body`: in a blow, the pelvis turned and moved more (Agent.bodyNow,
+  // hitBody: legsAndHips turns and moves it so), the spine's thirds of the
+  // rest.
+  shoulderAt(agent, T, out, left = false, body = null) {
     const h = this.held;
     // (the trunk turned to where his hips were, worked out once for what
     // holdTrunk took: heldTurned)
     const k = h.turned && h.turned.n === h.n ? h.turned : heldTurned(h);
-    const step = SH.step.identity().slerp(SH.t.copy(T).premultiply(k.yi), 1 / 3);
-    const d3s = SH.d.copy(left ? k.d3sl : k.d3s);
-    // p1 + I (d12 + I (d23 + I d3s)), I the step
-    d3s.applyQuaternion(step).add(k.d23).applyQuaternion(step).add(k.d12).applyQuaternion(step);
-    return out.copy(k.p1).add(d3s);
+    if (!body || (!body.yaw && !body.fwd && !body.side && !body.drop)) {
+      const step = SH.step.identity().slerp(SH.t.copy(T).premultiply(k.yi), 1 / 3);
+      const d3s = SH.d.copy(left ? k.d3sl : k.d3s);
+      // p1 + I (d12 + I (d23 + I d3s)), I the step
+      d3s.applyQuaternion(step).add(k.d23).applyQuaternion(step).add(k.d12).applyQuaternion(step);
+      return out.copy(k.p1).add(d3s);
+    }
+    // (the pelvis turned body.yaw more about its place, Y; the spine's step
+    // a third of the rest; all of it moved)
+    const yq = SH.y.setFromAxisAngle(Y, body.yaw);
+    const step = SH.step.identity().slerp(SH.t.copy(T).premultiply(k.yi).premultiply(SH.y2.setFromAxisAngle(Y, -body.yaw)), 1 / 3);
+    const d3s = SH.d.copy(left ? k.d3sl : k.d3s).applyQuaternion(yq);
+    d3s.applyQuaternion(step).add(SH.d2.copy(k.d23).applyQuaternion(yq)).applyQuaternion(step).add(SH.d2.copy(k.d12).applyQuaternion(yq)).applyQuaternion(step);
+    SH.d2.copy(k.p1).sub(h.pel).applyQuaternion(yq).add(h.pel);
+    return out.copy(SH.d2).add(d3s).add(SH.d2.set(body.side, body.drop, body.fwd));
+  }
+
+  // How the stance holds the body in a blow as it lands (Agent.hitBody):
+  // 'stand' (his legs' IK on), 'far' (beyond IK_DIST of the camera: his
+  // spine alone turns), 'walk' (on the move, or not standing for it yet).
+  stanceAt() {
+    return stanceKind(this.legs, this.legsNear);
   }
 
   locomotion(agent, dt) {
@@ -1455,7 +1731,10 @@ export class SkinnedHuman {
     // (a taller man's strides are longer)
     freq = clamp(freq / this.k, 0.35, 2.4);
     this.phase = (this.phase + dt * freq) % 1;
-    this.idleTime += dt * this.idleRate;
+    // (his own way of standing paused through a blow, until the foot it
+    // stepped with is back: his trunk stays where the blow was worked out
+    // from, holdTrunk)
+    if (!((agent.battle.time || 0) < agent.footBack)) this.idleTime += dt * this.idleRate;
     for (const [name, a] of Object.entries(acts)) {
       a.weight += (target[name] - a.weight) * k;
       // (a clip with no weight is not even sampled)
@@ -1493,6 +1772,11 @@ export class SkinnedHuman {
     const a = agent.action;
     const changing = a.s === 'bounce' || a.s === 'stun' || a.t < TRANSITION;
     this.armSteady = dt > 0 && a.s !== 'swing' && !agent.hitFrame && w.cls !== 'bow' && (changing || STEADY.has(a.s));
+    // (into a swing with an arm still behind where it goes: it catches up,
+    // ARM_CATCH times as fast, not at once)
+    this.armCatch = !this.armSteady && this.armBehind && dt > 0 && a.s === 'swing' && !agent.hitFrame && w.cls !== 'bow';
+    if (this.armCatch) this.armSteady = true;
+    this.armBehind = false;
     if (!this.armSteady) this.armStale = true;
     // the world matrices of the rig's arms and hands, and of the clips' arms
     // on the turned spine, worked out once for what follows (placeWrist
@@ -1517,7 +1801,7 @@ export class SkinnedHuman {
     // (shoulderAt: Agent.hitPose works out the blow from there), as the rig
     // puts it from its own: the clips' sway of his body no longer moves it.
     const steady = agent._pose.steady || 0;
-    if (steady > 0 && this.held) sway.lerp(this.shoulderAt(agent, r.torso.quaternion, A.held).sub(A.sway), steady);
+    if (steady > 0 && this.held) sway.lerp(this.shoulderAt(agent, r.torso.quaternion, A.held, false, this.blowing(agent) && !agent.horse ? this.bodyShown : null).sub(A.sway), steady);
     const ground = agent.horse ? 0 : agent._pose.ground;
     if (ground) this.pivot(agent, wristP, wristQ, sway, ground);
     const floor = agent.horse ? 0 : agent._pose.floor;
@@ -1570,8 +1854,18 @@ export class SkinnedHuman {
     // two-handed weapon's handle as it goes, but as an action begins, in a
     // bounce, a stun and a windup: TRANSITION; a windup from the middle of a
     // recovery swings the handle round faster than the arm on it may turn)
-    this.steadyArm(agent, 'l', dt, this.placedL && (changing || agent.action.s === 'windup' || !(this.second > 0.5 && secondRanges(w))));
+    this.steadyArm(agent, 'l', dt, this.placedL && !this.armCatch && (changing || agent.action.s === 'windup' || !(this.second > 0.5 && secondRanges(w))));
     if (this.armSteady) this.armStale = false;
+    // (the frame of a hit, its pose exactly: the arms kept from it, the
+    // action after it (a bounce, a stun) easing them on from there)
+    else if (agent.hitFrame && dt > 0 && w.cls !== 'bow') {
+      const prev = (this.armPrev ||= { l: this.armL.map(() => new THREE.Quaternion()), r: this.armR.map(() => new THREE.Quaternion()) });
+      for (let i = 0; i < 3; i++) {
+        worldQuat(this.armL[i], prev.l[i]);
+        worldQuat(this.armR[i], prev.r[i]);
+      }
+      this.armStale = false;
+    }
   }
 
   // How far the clips have moved his shoulder `s` from the pose rig's (they
@@ -1653,10 +1947,42 @@ export class SkinnedHuman {
       return;
     }
     const h = handOnAxis(shoulder, p, dir, this.secondAt, hl.back, hl.side, S2.h);
+    this.secondRoll(h, dir, rootQ, dt);
     const q = this.handFrame('l', h.len, h.knuck, S2.q3);
     if (this.second < 0.999) this.placeWrist('l', S2.w.lerp(h.wrist, this.second), S2.q2.slerp(q, this.second), rootQ);
     else this.placeWrist('l', h.wrist, q, rootQ);
     this.handPose.l = this.second > 0.5 ? handle : 'relaxed';
+  }
+
+  // The second hand on the handle (handOnAxis's `h`, the axis `dir`) turned
+  // round the handle from where it was the pose before (handRoll) no faster
+  // than HAND_ROLL rad/s: it is on the side of the handle that faces the
+  // shoulder, and where the handle passes by the shoulder that side swings
+  // round in a frame (a two-handed thrust's recovery, 1.9 rad).
+  secondRoll(h, dir, rootQ, dt) {
+    const prev = this.handRoll;
+    if (prev.n === this.poseN - 1) {
+      // (each square to the handle: the palm's way now and before)
+      const e = S2.e.copy(prev.v).applyQuaternion(rootQ);
+      e.addScaledVector(dir, -e.dot(dir));
+      const pv = S2.pv.copy(h.palm).addScaledVector(dir, -h.palm.dot(dir));
+      if (e.lengthSq() > 1e-10 && pv.lengthSq() > 1e-10) {
+        e.normalize();
+        pv.normalize();
+        const ang = Math.atan2(S2.ax.crossVectors(e, pv).dot(dir), e.dot(pv));
+        const most = HAND_ROLL * dt;
+        if (Math.abs(ang) > most) {
+          // (turned back about the handle by what is over)
+          const R = S2.q4.setFromAxisAngle(dir, Math.sign(ang) * most - ang);
+          h.len.applyQuaternion(R);
+          h.knuck.applyQuaternion(R);
+          h.palm.applyQuaternion(R);
+          h.wrist.sub(h.grip).applyQuaternion(R).add(h.grip);
+        }
+      }
+    }
+    prev.v.copy(h.palm).applyQuaternion(S2.q4.copy(rootQ).invert());
+    prev.n = this.poseN;
   }
 
   // A two-handed weapon held with its grip at `pos`, turned `q` (as the rig
@@ -1675,6 +2001,40 @@ export class SkinnedHuman {
     const arm = this.limbs.arm_l;
     const reach = (arm.a + arm.b) * REACH;
     const [want, from, to] = secondFor(secondRanges(agent.weapon)[0], this.k, S2.range);
+    const a = agent.action;
+    // (near the hit turned about where it strikes instead, more and more:
+    // within SECOND_PULL_NEAR s of it, less and less over as long again
+    // and once more; its recovery's time on from the swing's)
+    const swing = T.swing / (agent.weapon.speed * agent.atkSpeed);
+    const since = a.s === 'swing' ? Math.abs(a.t - T.hitAt * a.dur) : a.s === 'recover' ? (1 - T.hitAt) * swing + a.t : Infinity;
+    const turn = 1 - smoothstep(SECOND_PULL_NEAR, 2.5 * SECOND_PULL_NEAR, since);
+    if (turn > 0 && Number.isNaN(secondGrip(shoulder, pos, dir, from, to, want, reach, hl.back, hl.side))) {
+      const P = S2.p2.copy(pos);
+      const Q = S2.q3.copy(q);
+      const th = this.pivotSecond(agent, P, Q, dir, shoulder, from, to, want, reach);
+      // (as far as it is turned: less and less as the turn it needs nears
+      // PIVOT_MOST, none past it; the rest drawn as below. From one frame
+      // to the next the weapon goes on from where it was: switched whole
+      // from turned to drawn, the left arm swung 2 rad in a frame)
+      const w = th < 0 ? 0 : turn * (1 - smoothstep(PIVOT_FADE * PIVOT_MOST, PIVOT_MOST, th));
+      this.pullSecond2(pos, dir, shoulder, from, to, want, reach, turn);
+      if (w > 0) {
+        pos.lerp(P, w);
+        q.slerp(Q, w);
+      }
+      return;
+    }
+    // (a turn that does not bring it within reach: near the hit only drawn
+    // as far as SECOND_PULL_HIT, the blade where the pose of the hit put it)
+    this.pullSecond2(pos, dir, shoulder, from, to, want, reach, turn);
+  }
+
+  // (the weapon drawn, its grip at `pos` and its axis `dir`: pullSecond;
+  // `near` of the way to SECOND_PULL_HIT from SECOND_PULL)
+  pullSecond2(pos, dir, shoulder, from, to, want, reach, near) {
+    const hl = this.hand.l;
+    const p0 = SECOND_PULL[0] + (SECOND_PULL_HIT[0] - SECOND_PULL[0]) * near;
+    const p1 = SECOND_PULL[1] + (SECOND_PULL_HIT[1] - SECOND_PULL[1]) * near;
     for (let i = 0; i < 3; i++) {
       if (!Number.isNaN(secondGrip(shoulder, pos, dir, from, to, want, reach, hl.back, hl.side))) return;
       // (the place of the handle nearest the shoulder: how far it is from
@@ -1683,12 +2043,39 @@ export class SkinnedHuman {
       const g = S2.w.copy(pos).addScaledVector(dir, at).sub(shoulder);
       const d = g.length();
       const short = Math.max(0, d - reach - hl.back) + PULL_STEP;
-      if (short > SECOND_PULL[0] && i === 0) {
-        pos.addScaledVector(g, (-short * (1 - smoothstep(SECOND_PULL[0], SECOND_PULL[1], short))) / d);
+      if (short > p0 && i === 0) {
+        pos.addScaledVector(g, (-short * (1 - smoothstep(p0, p1, short))) / d);
         return;
       }
       pos.addScaledVector(g, -short / d);
     }
+  }
+
+  // The weapon (grip at `pos`, turned `q`, its axis `dir`) turned about
+  // the place it strikes with (Agent.strikeLength) towards the left
+  // shoulder, the least that brings its handle within the second hand's
+  // reach (secondGrip; PIVOT_MOST rad at most): into pos and q; the turn
+  // (rad), -1 if none does.
+  pivotSecond(agent, pos, q, dir, shoulder, from, to, want, reach) {
+    const len = agent.strikeLength(agent.action.dir, pos, dir);
+    if (!len) return -1;
+    const hl = this.hand.l;
+    const P = S2.pv.copy(pos).addScaledVector(dir, len);
+    const axis = S2.ax.subVectors(pos, P).cross(S2.w.subVectors(shoulder, P));
+    if (axis.lengthSq() < 1e-10) return -1;
+    axis.normalize();
+    if (!pivotAt(PIVOT_MOST, axis, P, pos, dir, shoulder, from, to, want, reach, hl)) return -1;
+    let lo = 0;
+    let hi = PIVOT_MOST;
+    for (let i = 0; i < PIVOT_STEPS; i++) {
+      const m = (lo + hi) / 2;
+      if (pivotAt(m, axis, P, pos, dir, shoulder, from, to, want, reach, hl)) hi = m;
+      else lo = m;
+    }
+    pivotAt(hi, axis, P, pos, dir, shoulder, from, to, want, reach, hl);
+    pos.copy(S2.g);
+    q.premultiply(S2.q2);
+    return hi;
   }
 
   // The archer (Agent.drawPose): his bow arm from hanging to straight at
@@ -1790,13 +2177,44 @@ export class SkinnedHuman {
   // The arm's elbow bends towards `pole` (a point; by default down, out and
   // back from the shoulder). (The arm's world matrices as arms() has worked
   // them out.)
+  // The elbow towards its pole (down, back and out of the shoulder), but
+  // turned round the arm from where it was the pose before (elbowPrev) no
+  // faster than ELBOW_TURN rad/s: where the pole lies nearly along the arm
+  // (a hand raised across him, the pole behind it) the way to it swings
+  // round the arm, and the elbow with it, 2.5-3 rad in a frame (a cut from
+  // the left, a spear's overhand blow).
   placeWrist(s, wrist, handWorldQ, rootQ, pole = null) {
-    const b = this.bones;
     const side = s === 'l' ? 1 : -1;
     const [upper, lower, hand] = s === 'l' ? this.armL : this.armR;
     const shoulder = H.shoulder.setFromMatrixPosition(upper.matrixWorld);
-    if (!pole) pole = H.pole.set(side * 0.55, -0.55, -0.45).applyQuaternion(rootQ).add(shoulder);
+    const prev = this.elbowPrev[s];
+    if (!pole) {
+      pole = H.pole.set(side * 0.55, -0.55, -0.45).applyQuaternion(rootQ).add(shoulder);
+      const d = H.d.subVectors(wrist, shoulder);
+      const dl = d.length();
+      if (prev.n === this.poseN - 1 && dl > 1e-6) {
+        // (each square to the arm: the way to the pole, and the elbow's way
+        // before; the angle between them about the arm)
+        d.divideScalar(dl);
+        const pv = H.pv.subVectors(pole, shoulder);
+        pv.addScaledVector(d, -pv.dot(d));
+        const e = H.e.copy(prev.v).applyQuaternion(rootQ);
+        e.addScaledVector(d, -e.dot(d));
+        if (pv.lengthSq() > 1e-10 && e.lengthSq() > 1e-10) {
+          pv.normalize();
+          e.normalize();
+          const ang = Math.atan2(H.c.crossVectors(e, pv).dot(d), e.dot(pv));
+          const most = ELBOW_TURN * this.poseDt;
+          if (Math.abs(ang) > most) pole = H.pole.copy(e.applyAxisAngle(d, Math.sign(ang) * most)).add(shoulder);
+        }
+      }
+    }
     solveLimb(upper, lower, hand, s === 'l' ? this.limbs.arm_l : this.limbs.arm_r, wrist, pole, true);
+    // (the elbow's way off the arm in his own space, as solveLimb bent it:
+    // not the elbow's place, which an arm all but straight puts a hair off
+    // the line, the arm's own move swamping it)
+    prev.v.copy(SL.p).applyQuaternion(H.ri.copy(rootQ).invert());
+    prev.n = this.poseN;
     setWorldQuat(hand, handWorldQ);
     if (s === 'l') this.placedL = true;
   }
@@ -2006,7 +2424,16 @@ const scratch = (vs, qs, extra = {}) => {
 };
 const U = scratch(['v1', 'v2', 'v3', 'v4', 'p'], ['rootQ', 'a', 'b', 'c', 'd', 'inc', 'q'], { toLocal: new THREE.Matrix4(), one: new THREE.Vector3(1, 1, 1), e: new THREE.Euler() });
 const A = scratch(['wristP', 'pos', 'dir', 'hang', 'sway', 'd0', 'd1', 'butt', 'grip', 'held'], ['wristQ', 'q', 'q2', 'qp', 'qp2'], { m: new THREE.Matrix4(), m2: new THREE.Matrix4() });
-const SH = scratch(['d'], ['y', 't', 'step']);
+const SH = scratch(['d', 'd2'], ['y', 'y2', 't', 'step']);
+const SL2 = scratch(['t', 'hip', 'ball', 'pole', 'b', 'axis', 'v', 'p', 'w'], ['q', 'inv', 'r']);
+// the legs' IK (standLegs): a foot farther from the hip than this share of
+// the leg's length is raised on its ball; the knee goes this far out (m, a
+// metre ahead along the foot)
+const LEG_REACH = 0.985;
+// (and the heel no higher than this turn of the foot about its ball, rad:
+// farther, the leg reaches as far as it goes)
+const HEEL_MOST = 0.7;
+const KNEE_OUT = 0.15;
 // His trunk as holdTrunk took it (`h`), turned about the upright to where
 // his hips were then (hy): the first spine bone's place (p1), the ways on
 // to the next two and to each shoulder (d12, d23, d3s, d3sl), and the turn
@@ -2024,10 +2451,17 @@ function heldTurned(h) {
   return k;
 }
 const SA = { want: Array.from({ length: 3 }, () => new THREE.Quaternion()), p: new THREE.Quaternion() };
-const S2 = scratch(['p', 'dir', 'sh', 'w'], ['q', 'q2', 'q3'], { h: scratch(['grip', 'wrist', 'len', 'knuck', 'palm'], []), range: [0, 0, 0] });
+const S2 = scratch(['p', 'p2', 'dir', 'sh', 'w', 'pv', 'ax', 'g', 'd2', 'e'], ['q', 'q2', 'q3', 'q4'], { h: scratch(['grip', 'wrist', 'len', 'knuck', 'palm'], []), range: [0, 0, 0] });
+// (secondRoll: the second hand turned round its handle no faster than this,
+// rad/s)
+const HAND_ROLL = 20;
 const AR = scratch(['T', 'up', 'right', 'x', 'y', 'jaw', 'g', 'ro', 'v', 's', 'rest', 'grip', 'p', 'at', 'w', 'wh', 'pole', 'pole2', 'meet'],
   ['q', 'aimQ', 'bowQ', 'hq', 'hr', 'q2', 'qh'], { m: new THREE.Matrix4(), bm: new THREE.Matrix4() });
-const H = scratch(['len', 'knuck', 'palm', 'wrist', 'shoulder', 'pole'], ['q', 'inv', 'lower'], { m: new THREE.Matrix4() });
+const H = scratch(['len', 'knuck', 'palm', 'wrist', 'shoulder', 'pole', 'd', 'pv', 'e', 'c'], ['q', 'inv', 'lower', 'ri'], { m: new THREE.Matrix4() });
+// (placeWrist: an elbow turned round its arm no faster than this, rad/s:
+// a swing's own turn of it is far slower but where the pole lies along
+// the arm)
+const ELBOW_TURN = 20;
 const WR = scratch([], ['inv']);
 const RW = scratch([], ['p', 'inv']);
 const SQ = scratch([], ['p']);
@@ -2148,6 +2582,55 @@ function aim(bone, localDir, target) {
   const pos = AI.pos.setFromMatrixPosition(bone.matrixWorld);
   const to = AI.to.subVectors(target, pos).normalize();
   rotateWorld(bone, AI.r.setFromUnitVectors(from, to));
+}
+
+// (whether the ankle so turned, heelAt, is farther than sqrt(most2) from
+// the hip: w = axis x v, kv = axis . v)
+function heelFar(phi, B, v, w, axis, kv, hip, most2) {
+  const c = Math.cos(phi);
+  const sn = Math.sin(phi);
+  const u = kv * (1 - c);
+  const x = B.x + v.x * c + w.x * sn + axis.x * u - hip.x;
+  const y = B.y + v.y * c + w.y * sn + axis.y * u - hip.y;
+  const z = B.z + v.z * c + w.z * sn + axis.z * u - hip.z;
+  return x * x + y * y + z * z > most2;
+}
+// (the ankle `v` from the ball B turned `phi` about `axis`, into `out`:
+// SkinnedHuman.onBall)
+function heelAt(v, axis, B, phi, out) {
+  return out.copy(v).applyAxisAngle(axis, phi).add(B);
+}
+// (the weapon, its grip at `pos` and its axis `dir`, turned `th` about
+// `axis` through P, into S2.g, S2.d2 and S2.q2: whether the second hand
+// reaches its handle so, secondGrip; SkinnedHuman.pivotSecond)
+function pivotAt(th, axis, P, pos, dir, shoulder, from, to, want, reach, hl) {
+  const R = S2.q2.setFromAxisAngle(axis, th);
+  const G = S2.g.subVectors(pos, P).applyQuaternion(R).add(P);
+  const D = S2.d2.copy(dir).applyQuaternion(R);
+  return !Number.isNaN(secondGrip(shoulder, G, D, from, to, want, reach, hl.back, hl.side));
+}
+
+// A leg's two bones on `target` (the ankle; `hip`: the thigh's place, its
+// world matrix up to date), the knee in the plane through the pole: each
+// bone turned the least from the clips' pose to point at the knee and the
+// ankle (not rolled to its hinge as solveLimb: the leg's turn about its
+// length goes on from the clips', the IK's weight coming and going).
+function bendLeg(thigh, calf, info, hip, target, pole) {
+  const { a, b } = info;
+  const dir = SL.dir.subVectors(target, hip);
+  let d = dir.length();
+  if (d < 1e-4) return;
+  dir.divideScalar(d);
+  d = clamp(d, Math.abs(a - b) + 1e-3, (a + b) * 0.999);
+  const cosA = clamp((a * a + d * d - b * b) / (2 * a * d), -1, 1);
+  const sinA = Math.sqrt(1 - cosA * cosA);
+  const p = SL.p.subVectors(pole, hip);
+  p.addScaledVector(dir, -p.dot(dir));
+  if (p.lengthSq() < 1e-8) p.set(0, 0, 1).addScaledVector(dir, -dir.z);
+  p.normalize();
+  const E = SL.E.copy(hip).addScaledVector(dir, a * cosA).addScaledVector(p, a * sinA);
+  aim(thigh, info.lowerDir, E);
+  aim(calf, info.endDir, SL.T.copy(hip).addScaledVector(dir, d));
 }
 
 // Two-bone IK: put the end of the limb at `target`, bending in the plane that

@@ -3,10 +3,11 @@
 import * as THREE from 'three';
 import { ITEMS } from '../data/items.js';
 import { TROOPS } from '../data/troops.js';
-import { buildHuman, buildHorse, weaponGeo, shieldGeo, nockedGeo, stringGeo, bowNock, armQuat, armQuatOf, pickSkin, pickHair, ARROW_NOCK, ARROW_REST, BOW_CANT, BOW_LOWER, STRING_NOCK } from './models.js';
+import { buildHuman, buildHorse, weaponGeo, shieldGeo, nockedGeo, stringGeo, bowNock, armQuat, armQuatOf, pickSkin, pickHair, ARROW_NOCK, ARROW_REST, BOW_CANT, BOW_LOWER, STRING_NOCK, LEG_ANKLE } from './models.js';
 import { SkinnedHorse, horseReady } from './horse.js';
 import { T, allowedDir } from './combat.js';
-import { strikeState, strikePoint, solveStrike, shortOf, weaponSpec, poseTier, TOP_LEAST, SHIFT_TIME } from './strike.js';
+import { strikeState, strikePoint, solveStrike, shortOf, weaponSpec, poseTier, blowBody, blowSide, BLOW, TOP_LEAST, SHIFT_TIME, FOOT_BACK } from './strike.js';
+import { stanceState, stanceUpdate, stanceKind, groundOf, footShare, footLift, STANCE, IK_DIST_LOW, SPINE_MOST } from './stance.js';
 import { SkinnedHuman, charactersReady, itemMaterial, knightArms, LIE, lieHeight, lieTarget, lieTurn, onGround, GROUND_FOLLOW } from './character.js';
 import { groundFit, fitNormal, layFlat, footprint, lowest, rigidGrip, secondFor, secondRanges, STEEPEST } from './grips.js';
 import { stature, scaledY, hitZone, NEUTRAL } from './stature.js';
@@ -173,11 +174,24 @@ const OTHER = {
 // left of the swing) and drawn back out of it the way it came (HIT_BACK of
 // its last stretch; a rider's at once and all of it, HIT_BACK_RIDER: from
 // and how much).
+// (His pelvis turns with it, less and first: strike.js blowBody. A cut from
+// the left, a spear's blows and a two-handed thrust turn him to his right:
+// strike.js blowSide.)
 const HIT_TURN = {
+  one: { right: [0.78, 0.06], left: [-0.7, 0.06], overhead: [0.78, 0.1], thrust: [0.78, 0.08] },
+  two: { right: [0.78, 0.06], left: [-0.84, 0.06], overhead: [0.78, 0.1], thrust: [-0.84, 0.08] },
+  pole: { thrust: [-0.84, 0.08], overhead: [-0.84, 0.1] },
+};
+// (a rider and the realistic body beyond the legs' IK: as before stage
+// 4.6's body in the blow, and its lean)
+const HIT_TURN_LOW = {
   one: { right: [0.3, 0.06], left: [0.25, 0.06], overhead: [0.1, 0.1], thrust: [0.3, 0.08] },
   two: { right: [0.3, 0.06], left: [0.1, 0.06], overhead: [0.05, 0.1], thrust: [0.2, 0.08] },
   pole: { thrust: [-0.1, 0.08], overhead: [0.1, 0.1] },
 };
+// (the low graphics' rig's straight arms, Agent.lowStraight: as before but
+// an overhead blow with one hand turned on with his hips)
+const HIT_TURN_STRAIGHT = { ...HIT_TURN_LOW, one: { ...HIT_TURN_LOW.one, overhead: [0.3, 0.1] } };
 const HIT_ON_TURN = 0.03;
 const HIT_STOP = 0.3;
 const HIT_BACK = 0.5;
@@ -186,7 +200,15 @@ const HIT_BACK_RIDER = [0, 1];
 // that missed goes on along its arc this far (rad).
 const ARC = 0.9;
 const APPROACH = 0.3;
+// (a thrust's start, its point APPROACH m back, worked out apart: its hand
+// more than APPROACH_OFF times as far from the hit's, or its blade turned
+// more than APPROACH_DOT's angle from it, is another way of holding it)
+const APPROACH_OFF = 2;
+const APPROACH_DOT = Math.cos(0.35);
 const MISS_ARC = 1.2;
+// (a weapon in both hands of the realistic body, its blade turned with his
+// body: not as far, the second hand kept on its handle)
+const MISS_ARC_TWO = 0.7;
 // a cut that falls this short of the body (m) lands with the end of its
 // blade on the near side of it, more and more (hitPose)
 const FAR_END = [0.01, 0.08];
@@ -202,16 +224,25 @@ const WRIST_REACH = 0.985;
 const TWIST_HOLD = 0.02;
 // Farther than he reaches easily (REACH_EASY of his arm and the weapon's
 // length to its striking part), he leans into the blow: by [0] m more, as
-// far as [1] rad more turned to his left (his right shoulder forward) and
-// [2] more bent.
+// far as [1] rad more turned to his left (his right shoulder forward; not
+// in a blow that turns him to his right, strike.js blowSide) and [2] more
+// bent.
 const REACH_EASY = 0.9;
-const REACH_LEAN = [0.3, 0.5, 0.2];
+const REACH_LEAN = [0.3, 0.12, 0.12];
+const REACH_LEAN_LOW = [0.3, 0.5, 0.2];
+// (a blow that turns him to his right: as far as [0] rad less turned, the
+// chest still past the pelvis (strike.js BLOW.hit), and [1] more bent: his
+// right shoulder, back in such a blow, as far forward again)
+const REACH_LEAN_BACK = [0.08, 0.3];
 // A new action (a bounce off a block, a stun, a blow after a blow, a block
 // raised in a windup...) eases his arm and torso from the pose shown to its
 // own: over TURN_TIME[0] s at least, [1] at most, nothing turning faster than
-// TURN_RATE rad/s on average (rightPose).
-const TURN_TIME = [0.08, 0.45];
+// TURN_RATE rad/s on average (rightPose); into a bounce off a block, whose
+// pose moves on meanwhile (from his guard to his rest), over [2] s at most,
+// TURN_RATE_BOUNCE.
+const TURN_TIME = [0.08, 0.45, 0.55];
 const TURN_RATE = 7;
+const TURN_RATE_BOUNCE = 5;
 // (two arm turns this near (the cosine of half the angle: ~1.1 rad) eased
 // between along a straight line: easeFrom)
 const NLERP_DOT = Math.cos(0.55);
@@ -395,6 +426,20 @@ const SECOND_EASED = 13;
 // (held: within this of the handle (rad); the cosine of half of it)
 const SECOND_HELD = 0.02;
 const SECOND_HELD_DOT = Math.cos(SECOND_HELD / 2);
+// (secondArm: the arm's ways, a turn)
+const SA = { a: new THREE.Vector3(), b: new THREE.Vector3(), c: new THREE.Vector3(), q: new THREE.Quaternion() };
+// the way an arm turned `q` points (its y; it reaches down it), into `v`
+function armWay(q, v) {
+  const x = q.x;
+  const y = q.y;
+  const z = q.z;
+  const w = q.w;
+  return v.set(2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x));
+}
+// the angle between two unit ways
+function wayAngle(a, b) {
+  return Math.acos(Math.min(1, Math.max(-1, a.dot(b))));
+}
 // the pose of a blow keeps the second hand's grip within this share of
 // its reach (Agent.twoHands: the realistic body's arm), the low graphics'
 // straight arm this share within its least and most (LOW_REACH)
@@ -427,18 +472,38 @@ const HP = {
   m: new THREE.Vector3(),
   sol: { hand: new THREE.Vector3(), blade: new THREE.Vector3(), s: 0, slide: 0, way: 0, near: false },
   sol2: { hand: new THREE.Vector3(), blade: new THREE.Vector3(), s: 0, slide: 0, way: 0, near: false },
+  solMix: { hand: new THREE.Vector3(), blade: new THREE.Vector3(), s: 0, slide: 0, way: 0, near: false },
   c2: { kind: 'point', c: new THREE.Vector3(), r: 0, side: 1, descent: 0, thrust: true, dir: null, rider: false, parry: false, body: null },
   // (the shoulders: the right, and the left with both hands on the weapon,
   // twoHands)
   sl: new THREE.Vector3(),
   two: { s: null, min: 0, max: 0, from: 0, to: 0 },
+  body: { yaw: 0, fwd: 0, side: 0, drop: 0, lean: 0 },
 };
 HP.two.s = HP.sl;
+// Two of a blow's hands and blades (strike.js solveStrike's) `w` of the way
+// from `a` to `b`, into `out`: the hand along the line between, the blade
+// turned between (b's if they point apart), where it lands along it and
+// slides in the hand between.
+function mixStrike(out, a, b, w) {
+  out.hand.lerpVectors(a.hand, b.hand, w);
+  out.blade.lerpVectors(a.blade, b.blade, w);
+  if (out.blade.lengthSq() < 1e-8) out.blade.copy(b.blade);
+  out.blade.normalize();
+  out.s = a.s + (b.s - a.s) * w;
+  out.slide = (a.slide || 0) + ((b.slide || 0) - (a.slide || 0)) * w;
+  out.way = a.way + (b.way - a.way) * w;
+  out.near = w < 0.5 ? a.near : b.near;
+  return out;
+}
 const TMP_POSE = armPose();
 const GUARD = armPose();
 // how far apart two poses are (rad): the most the arm, the wrist or the
 // torso turns between them
 const poseTurn = (p0, p1) => Math.max(p0.q.angleTo(p1.q), Math.abs(p0.wrist - p1.wrist), Math.abs(p0.twist - p1.twist), Math.abs(p0.pitch - p1.pitch));
+// (and how far a bone of the arm turns in the world between them, at most:
+// the arm's turn on top of the torso's, easeFrom)
+const easeTurn = (p0, p1) => Math.max(p0.q.angleTo(p1.q) + Math.abs(p0.twist - p1.twist) + Math.abs(p0.pitch - p1.pitch), Math.abs(p0.wrist - p1.wrist));
 
 // A bowstring's holder (models.js stringGeo) spanning from `a` to `b` (in its
 // parent's space).
@@ -656,6 +721,96 @@ function crowding(pts, near) {
   return n;
 }
 
+// The body in a blow (strike.js blowBody): his pelvis' turn (rad), its
+// move ahead, to his left and down (m).
+const bodyPose = () => ({ yaw: 0, fwd: 0, side: 0, drop: 0, lean: 0 });
+function copyBody(out, b) {
+  out.yaw = b.yaw;
+  out.fwd = b.fwd;
+  out.side = b.side;
+  out.drop = b.drop;
+  out.lean = b.lean;
+  return out;
+}
+// (the body the pose of a hit was worked out for, off the one it lands
+// with by more than this, rad or m: worked out anew)
+const BODY_SAME = 0.01;
+// (a rider's lean as his blow lands, off the one its pose was worked out
+// for by more than BODY_SAME rad)
+const leanOff = (a, b) => Math.abs(a.a - b.a) > BODY_SAME || (a.a > 0 && Math.abs(a.x * b.z - a.z * b.x) * a.a > BODY_SAME);
+const bodyOff = (a, b) => Math.abs(a.yaw - b.yaw) > BODY_SAME || Math.abs(a.fwd - b.fwd) > BODY_SAME || Math.abs(a.side - b.side) > BODY_SAME || Math.abs(a.drop - b.drop) > BODY_SAME;
+// a new action eases the body in a blow from the one shown (Agent.bodyNow):
+// its turn no faster than [0] rad/s, its move than [1] m/s, a rider's lean
+// than [2] of it a second on average, over
+// BODY_TIME[0] s at least and [1] at most; not if it is within BODY_STILL
+const BODY_EASE = [3, 0.6, 3];
+const BODY_TIME = [0.08, 0.45];
+const BODY_STILL = 1e-3;
+// the low graphics' rig in a blow (Agent.lowBody): its leg (no knee) made
+// no shorter than [0] of itself and no longer than [1] to reach its foot;
+// the leg's length to the ankle (models.js LEG_ANKLE); the torso turned no
+// farther than stance.js SPINE_MOST from the hips
+const LOW_LEG = [0.9, 1.06];
+const LOW_TWO_HIPS = 0.5;
+// (the low graphics' right arm turned towards the left shoulder, or away
+// from it, for the left hand to reach the handle: Agent.lowPull, rad at
+// most; found to within LOW_PULL / 2^PULL_STEPS; not within LOW_PULL_NEAR s
+// of a hit (before it, after it), coming in over as long again; into a
+// bounce or a stun over LOW_PULL_IN s)
+const LOW_PULL = 0.6;
+const PULL_STEPS = 6;
+// (from the last frame's pull: within this of it, rad, found in so many
+// steps to about as near as PULL_STEPS find it)
+const PULL_NEAR = 0.04;
+const PULL_WARM = 2;
+const LOW_PULL_NEAR = [0.05, 0.1];
+const LOW_PULL_IN = 0.4;
+const LOW_PULL_Q = new THREE.Quaternion();
+// (lowPullAt's terms: the grip along the arm, the wrist's turn, the second
+// hand's places on the handle (secondFor's, over his height: from, to,
+// want; n of them), a point and a way)
+const PULL = { hy: 0, ws: 0, wc: 1, n: 0, from: [0, 0, 0, 0], to: [0, 0, 0, 0], want: [0, 0, 0, 0], p: new THREE.Vector3(), d: new THREE.Vector3() };
+const LOW_PULL_Q0 = new THREE.Quaternion();
+const LOW_PULL_V = new THREE.Vector3();
+const LOW_PULL_V2 = new THREE.Vector3();
+const LOW_PULL_AXIS = new THREE.Vector3();
+const LOW_LEG_LEN = Math.hypot(LEG_ANKLE[1], LEG_ANKLE[2]);
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const X_AXIS = new THREE.Vector3(1, 0, 0);
+const LOW_Q = new THREE.Quaternion();
+const LEAN_Q = new THREE.Quaternion();
+const LEAN_AXIS = new THREE.Vector3();
+// A rider's lean in a blow at a man on foot (Agent.riderLean): as far as
+// RIDER_LEAN[0] of the angle down from his shoulder to where the blow lands
+// on him (RIDER_AIM of his height over his feet), RIDER_LEAN[1] rad at most;
+// towards him, his way ahead counted RIDER_AHEAD as much as his way to the
+// side (a rider leans out over his horse's flank, not onto its neck). His
+// hips turned in the saddle RIDER_SEAT of his torso's turn (SEAT_TURN at
+// most). A couched lance: bent forward COUCH_LEAN rad, eased over
+// COUCH_TIME s.
+const RIDER_LEAN = [0.7, 0.6];
+const RIDER_AIM = 1.4;
+const RIDER_AHEAD = 0.4;
+const RIDER_SEAT = 0.4;
+const COUCH_LEAN = 0.25;
+const COUCH_TIME = 0.3;
+// (the turn of Euler angles in the order YXZ, into `q`, from the half
+// angles' cosines and sines: three.js's terms)
+function halvesYXZ(q, c1, s1, c2, s2, c3, s3) {
+  return q.set(s1 * c2 * c3 + c1 * s2 * s3, c1 * s2 * c3 - s1 * c2 * s3, c1 * c2 * s3 - s1 * s2 * c3, c1 * c2 * c3 + s1 * s2 * s3);
+}
+// (from the angles)
+function eulerYXZ(q, x, y, z) {
+  return halvesYXZ(q, Math.cos(x / 2), Math.sin(x / 2), Math.cos(y / 2), Math.sin(y / 2), Math.cos(z / 2), Math.sin(z / 2));
+}
+// (from the angles' cosines and sines (within half a turn), the half
+// angles' cosines and sines from them)
+const half = (c) => Math.sqrt(Math.max(0, (1 + c) / 2));
+const halfSin = (c, s) => (s < 0 ? -1 : 1) * Math.sqrt(Math.max(0, (1 - c) / 2));
+function legQuat(q, cx, sx, cy, sy, cz, sz) {
+  return halvesYXZ(q, half(cx), halfSin(cx, sx), half(cy), halfSin(cy, sy), half(cz), halfSin(cz, sz));
+}
+
 let nextAgentId = 1;
 
 export class Agent {
@@ -680,6 +835,9 @@ export class Agent {
     this.move = { x: 0, z: 0, walk: false };
     this.ride = { throttle: 0, turn: 0 };
     this.action = { s: 'idle', t: 0, dur: 0 };
+    // the battle's time by which the foot his blow steps with is back
+    // (setAction)
+    this.footBack = -Infinity;
     this.couched = false;
     this.couchCd = 0;
     this.loaded = true;
@@ -892,6 +1050,41 @@ export class Agent {
     this._ways = { hit: null, solve: -1, guard: null, d0: 0, d1: 0 };
     // (the frame his blow lands, or meets a block: strike.js strikeHit)
     this.hitFrame = false;
+    // the body in his blow (bodyNow): as shown, as a new action began, for
+    // which, eased over how long; as it lands (hitBody), and as the pose of
+    // the hit was worked out for it (solvedOff)
+    this._body = bodyPose();
+    this._bodyFrom = bodyPose();
+    this._bodyAct = null;
+    this._bodyDur = 0;
+    this._bodyHit = bodyPose();
+    this._solvedBody = bodyPose();
+    // (the low graphics' rig in a blow, lowBody: its stance, made as it is
+    // first needed; whether it was nearer the camera than the legs' IK goes
+    // as last posed; whether its hips and legs are off the walk's)
+    // (all of it made for every soldier at once: soldiers of one shape to
+    // the engine, whatever they did)
+    this._legs = stanceState();
+    this._legsNear = undefined;
+    this._lowTouched = false;
+    this._lowShown = bodyPose();
+    this._lowFeet = [0, 1].map(() => ({ x: 0, y: 0, z: 0, flat: new THREE.Quaternion() }));
+    // (lowFeet as this pose has them, once: whether done)
+    this._lowFresh = false;
+    this._lowFeetFn = () => {
+      if (!this._lowFresh) this.lowFeet(this.bodyYaw, this.rig.root.scale.x, Math.cos(this.bodyYaw), Math.sin(this.bodyYaw));
+    };
+    this._lowGround = null;
+    this._lowDir = 'right';
+    // (the low graphics' right arm drawn in for the second hand last frame,
+    // rad: lowPull)
+    this._pullLast = 0;
+    // (a rider's lean as his blow lands, riderLean: its axis in his horse's
+    // frame and angle; as the pose of the hit was worked out for it; how far
+    // his couched lance has him bent forward, 0..1)
+    this._lean = { x: 0, z: 0, a: 0 };
+    this._solvedLean = { x: 0, z: 0, a: 0 };
+    this._couch = 0;
   }
 
   // ---- equipment helpers --------------------------------------------------------------
@@ -1052,8 +1245,23 @@ export class Agent {
     return s === 'stun' || s === 'bounce' || s === 'switch' || s === 'dead' || s === 'reload';
   }
 
+  // A new action `s`, `dur` s long. And the battle's time by which the
+  // foot his blow steps with is back where it stood (footBack, strike.js
+  // FOOT_BACK): from his windup on not yet (Infinity), through the hold and
+  // the swing; its share of the recovery into it, or a moment after a swing
+  // cut short (a bounce off a block, a stun, death); at once if the blow is
+  // given up before its swing. Until then the AI does not circle (ai.js
+  // meleeFoot), and the pose brings the foot back by then. Only the
+  // simulation's time and the action's own length go into it: the same on
+  // every preset and at every frame rate.
   setAction(s, dur = 0, extra = {}) {
+    const from = this.action ? this.action.s : 'idle';
     this.action = { s, t: 0, dur, ...extra };
+    if (s === 'windup') this.footBack = Infinity;
+    else if (this.footBack === Infinity && s !== 'hold' && s !== 'swing') {
+      const now = this.battle.time || 0;
+      this.footBack = now + (s === 'recover' ? FOOT_BACK.recover * dur : from === 'swing' ? FOOT_BACK.after : 0);
+    }
   }
 
   beginAttack(dir) {
@@ -1779,8 +1987,9 @@ export class Agent {
   easeFrom(out, a) {
     if (this._fromDur < 0) {
       const far = !this.body && this.poseTier() === 2;
-      const turn = this._shownOnce && a.s !== 'windup' && !far ? poseTurn(this._from, out) : 0;
-      this._fromDur = turn > TURN_LEAST ? clamp(turn / TURN_RATE, TURN_TIME[0], TURN_TIME[1]) : 0;
+      const turn = this._shownOnce && a.s !== 'windup' && !far ? easeTurn(this._from, out) : 0;
+      const bounce = a.s === 'bounce';
+      this._fromDur = turn > TURN_LEAST ? clamp(turn / (bounce ? TURN_RATE_BOUNCE : TURN_RATE), TURN_TIME[0], bounce ? TURN_TIME[2] : TURN_TIME[1]) : 0;
     }
     if (!(a.t < this._fromDur)) return;
     if (out.q.dot(this._fromQ) < 0) out.q.set(-out.q.x, -out.q.y, -out.q.z, -out.q.w);
@@ -1891,7 +2100,7 @@ export class Agent {
   // his torso turned `yaw`) is off the one its pose was last worked out for
   // by more than `move` m or `turn` rad, or of another kind (swingPose).
   solvedOff(c, rel, yaw, move, turn) {
-    return c.kind !== this._solvedKind || c.parry !== this._solvedParry || rel.distanceToSquared(this._solvedRel) > move * move || Math.abs(wrapAngle(yaw - this._solvedYaw)) > turn;
+    return c.kind !== this._solvedKind || c.parry !== this._solvedParry || rel.distanceToSquared(this._solvedRel) > move * move || Math.abs(wrapAngle(yaw - this._solvedYaw)) > turn || bodyOff(this.hitBody(), this._solvedBody) || (!!this.horse && leanOff(this.riderLean(), this._solvedLean));
   }
   // The pose as his blow lands worked out (hitPose) for the contact `c`, and
   // what it was worked out for kept (solvedOff).
@@ -1903,6 +2112,12 @@ export class Agent {
     this._solvedYaw = yaw;
     this._solvedKind = c.kind;
     this._solvedParry = c.parry;
+    copyBody(this._solvedBody, this._bodyHit);
+    const L = this._lean;
+    const S = this._solvedLean;
+    S.x = L.x;
+    S.z = L.z;
+    S.a = L.a;
   }
 
   // The pose of the blow as it lands and how it comes in, as they are now
@@ -1944,7 +2159,8 @@ export class Agent {
     const landed = st.outcomeId === a.id && (st.outcome === 'hit' || st.outcome === 'horse');
     if (!landed) {
       // (a cut on along its arc, slowing; a thrust to the end of the swing)
-      if (this._arc > 0) this.along(out, 1 + (MISS_ARC / this._arc) * (1 - (1 - r) ** 3));
+      const arc = this.body && set !== this.poses().one ? MISS_ARC_TWO : MISS_ARC;
+      if (this._arc > 0) this.along(out, 1 + (arc / this._arc) * (1 - (1 - r) ** 3));
       else blendPose(out, hit, set.strike[dir], 1 - (1 - r) ** 3);
       return;
     }
@@ -2017,7 +2233,12 @@ export class Agent {
   hitPose(out, set, kind, dir, exact, c = null) {
     const r = this.rig;
     this._solves++;
-    const turn = (HIT_TURN[kind] && HIT_TURN[kind][dir]) || HIT_TURN.one[dir] || [0, 0];
+    // (the body in the blow within the legs' IK; beyond it his spine alone
+    // turns, as far as before it: stance.js IK_DIST, IK_DIST_LOW)
+    // (at a rider, by his horse's shoulder, a blow that turns him to his
+    // left turns his chest no farther than before the body in the blow:
+    // his right shoulder forward as far again takes the blade into the
+    // horse)
     const spec = weaponSpec(this);
     if (!spec) {
       copyPose(out, set.strike[dir]);
@@ -2027,6 +2248,9 @@ export class Agent {
       return;
     }
     if (!c) c = this.strikeContact(exact);
+    const bodied = !this.horse && this.stanceAt() !== 'far';
+    const table = !bodied || (c.rider && blowSide(this.weapon, dir) > 0) ? HIT_TURN_LOW : this.lowStraight(kind, dir) ? HIT_TURN_STRAIGHT : HIT_TURN;
+    const turn = (table[kind] && table[kind][dir]) || table.one[dir] || [0, 0];
     out.twist = turn[0];
     out.pitch = turn[1];
     out.ground = out.free = out.floor = out.slide = 0;
@@ -2054,10 +2278,14 @@ export class Agent {
     // point is beyond what he reaches easily (REACH_LEAN)
     let tq = this.hitShoulder(turn[0], turn[1], two);
     const far = HP.s.distanceTo(c.c) - c.r * 0.5 - REACH_EASY * (len + spec.len * (c.kind === 'point' && c.thrust ? 1 : spec.to));
-    const lean = clamp(far / REACH_LEAN[0], 0, 1);
+    const leans = bodied ? REACH_LEAN : REACH_LEAN_LOW;
+    const lean = clamp(far / leans[0], 0, 1);
     if (lean > 0) {
-      out.twist += REACH_LEAN[1] * lean;
-      out.pitch += REACH_LEAN[2] * lean;
+      // (a blow that turns him to his right leans on, the chest no less
+      // turned past the pelvis)
+      const back = bodied && this.strike.step.side < 0;
+      out.twist += (back ? REACH_LEAN_BACK[0] : leans[1]) * lean;
+      out.pitch += (back ? REACH_LEAN_BACK[1] : leans[2]) * lean;
       tq = this.hitShoulder(out.twist, out.pitch, two);
     }
     const S = HP.s;
@@ -2065,7 +2293,7 @@ export class Agent {
     // (his torso's forward then: the hand of a thrust kept ahead of his
     // shoulder along it, strike.js pointStrike)
     reach.fwd = HP.f.set(0, 0, 1).applyQuaternion(tq);
-    const sol = this.fitStrike(S, c, spec, reach, low, HP.sol, false, two);
+    let sol = this.fitStrike(S, c, spec, reach, low, HP.sol, false, two);
     tq.invert();
     this.armTerms(out, S, sol, tq, len);
     if (c.kind !== 'point') {
@@ -2080,7 +2308,15 @@ export class Agent {
       if (w > 0) {
         const end = this.fitStrike(S, c, spec, reach, low, HP.sol2, true, two);
         w *= 1 - smoothstep(END_SHORT[0], END_SHORT[1], shortOf(c, end) - short);
-        if (w > 0) {
+        if (w > 0 && this.body) {
+          // (the realistic body: the hand and the blade between the two,
+          // its pose worked out from there, the arc of the cut too. Its arm
+          // pose blended instead swings the blade off both: the two can lie
+          // far apart, a cut from the left uphill with both hands, and
+          // halfway between them the blade went 30 cm wide)
+          sol = mixStrike(HP.solMix, sol, end, w);
+          this.armTerms(out, S, sol, tq, len);
+        } else if (w > 0) {
           this.armTerms(copyPose(TMP_POSE, out), S, end, tq, len);
           blendPose(out, out, TMP_POSE, w);
         }
@@ -2100,7 +2336,18 @@ export class Agent {
       back.parry = c.parry;
       back.r = c.r;
       back.c.copy(c.c).add(HP.d.subVectors(S, P).setY(0).setLength(APPROACH));
-      this.armTerms(pre, S, this.fitStrike(S, back, spec, reach, low, HP.sol2, false, two), tq, len);
+      const from = this.fitStrike(S, back, spec, reach, low, HP.sol2, false, two);
+      // (worked out apart it can come out another way of holding it (a
+      // two-handed thrust from the hip, from over the left shoulder back
+      // there): then, on the realistic body, from where it lands back along
+      // its own line, as one; else its arms snapped over 2 rad in a frame)
+      if (this.body && (from.hand.distanceToSquared(sol.hand) > (APPROACH_OFF * APPROACH) ** 2 || from.blade.dot(sol.blade) < APPROACH_DOT)) {
+        from.blade.copy(sol.blade);
+        from.hand.copy(sol.hand).addScaledVector(sol.blade, -APPROACH);
+        from.s = sol.s;
+        from.slide = sol.slide;
+      }
+      this.armTerms(pre, S, from, tq, len);
       this._arc = 0;
       return;
     }
@@ -2137,7 +2384,10 @@ export class Agent {
   // along the hand) within its arm's reach, the grip brought in so far if
   // not.
   fitStrike(S, c, spec, reach, low, out, end = false, two = null) {
-    solveStrike(S, c, spec, reach, low, out, end, two);
+    // (the realistic body steps into a cut: across the line to him,
+    // strike.js solveStrike's `cross`)
+    const cross = !!this.body;
+    solveStrike(S, c, spec, reach, low, out, end, two, cross);
     if (!this.body) return out;
     const arm = this.body.limbs.arm_r;
     const most = (arm.a + arm.b) * WRIST_REACH;
@@ -2154,7 +2404,7 @@ export class Agent {
       const next = Math.max(reach.min, reach.want - over - 0.01);
       if (next === reach.want) break;
       reach.want = next;
-      solveStrike(S, c, spec, reach, low, out, end, two);
+      solveStrike(S, c, spec, reach, low, out, end, two, cross);
     }
     reach.want = want;
     return out;
@@ -2239,11 +2489,28 @@ export class Agent {
     const cy = Math.cos(y);
     const sy = Math.sin(y);
     const tq = HP.q.set(sx * cy, cx * sy, -sx * sy, cx * cy);
+    // (a rider leaning as his blow lands: riderLean)
+    if (this.horse) {
+      const L = this.riderLean();
+      if (L.a > 0) tq.premultiply(LEAN_Q.setFromAxisAngle(LEAN_AXIS.set(L.z, 0, -L.x), L.a));
+    }
     const held = this.body && this.body.held;
+    // (his body as it will be then: hitBody; his pelvis no farther than
+    // SPINE_MOST from his torso, as the realistic body's legsAndHips keeps it)
+    let body = this.hitBody();
+    if (held && !this.horse) {
+      const over = wrapAngle(this._twistBase + twist - (this.body.hipYaw + (this.seatTurn || 0) + body.yaw));
+      if (Math.abs(over) > SPINE_MOST) {
+        body = copyBody(HP.body, body);
+        body.yaw += over - Math.sign(over) * SPINE_MOST;
+      }
+    }
     for (let i = two ? 1 : 0; i >= 0; i--) {
       const S = i ? HP.sl : HP.s;
-      if (held) this.body.shoulderAt(this, tq, S, i === 1);
-      else S.copy((i ? r.armL : r.armR).position).multiplyScalar(k).applyQuaternion(tq).add(HP.o.copy(r.hips.position).multiplyScalar(k));
+      if (held) this.body.shoulderAt(this, tq, S, i === 1, body);
+      // (the low graphics' hips as the walk has them, moved as the blow
+      // will have moved them then: lowBody)
+      else S.copy((i ? r.armL : r.armR).position).multiplyScalar(k).applyQuaternion(tq).add(HP.o.set(body.side, r.hips.position.y * k + body.drop, body.fwd));
       S.applyQuaternion(r.root.quaternion).add(r.root.position);
     }
     tq.premultiply(r.root.quaternion);
@@ -2277,6 +2544,290 @@ export class Agent {
     two.from = range[1];
     two.to = range[2];
     return two;
+  }
+
+  // The body in his blow now (strike.js blowBody, into _body, returned): a
+  // new action (a bounce off a block, a stun, a blow after a blow) eased
+  // from the body shown as it began, nothing moving faster than BODY_EASE
+  // (rad/s, m/s) on average, over BODY_TIME[0] s at least and [1] at most;
+  // a blow's own actions (its windup, hold, swing and recovery) go on from
+  // one another as they are.
+  bodyNow() {
+    const out = this._body;
+    const a = this.action;
+    if (a !== this._bodyAct) {
+      this._bodyAct = a;
+      copyBody(this._bodyFrom, out);
+      blowBody(this, out);
+      const d = Math.max(Math.abs(out.yaw - this._bodyFrom.yaw) / BODY_EASE[0], Math.hypot(out.fwd - this._bodyFrom.fwd, out.side - this._bodyFrom.side, out.drop - this._bodyFrom.drop) / BODY_EASE[1], Math.abs(out.lean - this._bodyFrom.lean) / BODY_EASE[2]);
+      this._bodyDur = d > BODY_STILL ? clamp(d, BODY_TIME[0], BODY_TIME[1]) : 0;
+    } else blowBody(this, out);
+    if (a.t < this._bodyDur) {
+      const k = smoothstep(0, this._bodyDur, a.t);
+      const f = this._bodyFrom;
+      out.yaw = f.yaw + (out.yaw - f.yaw) * k;
+      out.fwd = f.fwd + (out.fwd - f.fwd) * k;
+      out.side = f.side + (out.side - f.side) * k;
+      out.drop = f.drop + (out.drop - f.drop) * k;
+      out.lean = f.lean + (out.lean - f.lean) * k;
+    }
+    return out;
+  }
+
+  // The body in his blow as it lands (strike.js blowBody at its hit), as
+  // his stance will hold it then (stanceAt: whole, as far as its weight;
+  // its turn alone on the move; none beyond the legs' IK). Into _bodyHit,
+  // returned.
+  hitBody() {
+    const out = this._bodyHit;
+    blowBody(this, out, true);
+    const k = this.stanceAt();
+    if (k === 'stand') {
+      // (moved as far as the stance's weight on the legs is now, as the pose
+      // shows it: its frame of the hit, worked out then, the same)
+      const w = this.body ? this.body.legs.w : this._legs.w;
+      if (w < 1) {
+        out.fwd *= w;
+        out.side *= w;
+        out.drop *= w;
+      }
+      return out;
+    }
+    if (k === 'far') out.yaw = 0;
+    out.fwd = out.side = out.drop = 0;
+    return out;
+  }
+
+  // How far along his weapon from the grip (at `grip`, its axis `axis`) its
+  // blow is nearest where the pose of the hit was worked out to land (the
+  // contact, solveHit; within strike.js weaponSpec's blade), or 0.
+  strikeLength(dir, grip, axis) {
+    const spec = weaponSpec(this);
+    if (!spec) return 0;
+    const r = this._solvedRel;
+    const along = (this.pos.x + r.x - grip.x) * axis.x + (this.pos.y + r.y - grip.y) * axis.y + (this.pos.z + r.z - grip.z) * axis.z;
+    return clamp(along, spec.len * (dir === 'thrust' ? 1 : spec.from), spec.len);
+  }
+
+  // How his stance holds his body in a blow as it lands (stance.js
+  // stanceKind): the realistic body's (SkinnedHuman.stanceAt) or the low
+  // graphics' rig's (lowBody).
+  stanceAt() {
+    return this.body ? this.body.stanceAt() : stanceKind(this._legs, this._legsNear);
+  }
+
+  // A rider's lean in his blow (stage 4.6, "Тіло в ударі"), as it lands:
+  // towards the man on foot it is meant for (strike.js trackStrike: whom it
+  // will hit), into _lean (its axis in his horse's frame, level, and its
+  // angle); kept as it was once the blow is past (its share then going:
+  // blowBody), none at a rider. RIDER_LEAN.
+  riderLean() {
+    const L = this._lean;
+    const st = this.strike;
+    const a = this.action;
+    if (st.id !== a.id) return L;
+    const t = st.outcomeId === a.id ? st.hitTarget : st.target;
+    if (!t || t.horse || !t.alive) {
+      L.a = 0;
+      return L;
+    }
+    const k = this.rig.root.scale.x;
+    const yaw = this.horse.yaw;
+    const dx = t.pos.x - this.pos.x;
+    const dz = t.pos.z - this.pos.z;
+    const c = Math.cos(yaw);
+    const sn = Math.sin(yaw);
+    const lx = dx * c - dz * sn;
+    const lz = (dx * sn + dz * c) * RIDER_AHEAD;
+    const l = Math.sqrt(lx * lx + lz * lz) || 1;
+    const down = this.rig.root.position.y + (HIPS + this.rig.shoulder.y) * k - t.pos.y - RIDER_AIM * t.stature.height;
+    L.x = lx / l;
+    L.z = lz / l;
+    L.a = clamp(RIDER_LEAN[0] * Math.atan2(down, Math.sqrt(dx * dx + dz * dz)), 0, RIDER_LEAN[1]);
+    return L;
+  }
+
+  // Whether the low graphics' rig's blow of the set `kind` (HIT_TURN) and
+  // way `dir` turns his chest about as before the body in the blow
+  // (HIT_TURN_STRAIGHT; his hips half as far, LOW_TWO_HIPS): but a cut from the side with one
+  // hand, its straight arm, with the chest turned as far as the realistic
+  // body's, takes the blade too deep at close quarters (into a horse).
+  lowStraight(kind, dir) {
+    return !this.body && (kind !== 'one' || dir === 'thrust' || dir === 'overhead');
+  }
+
+  // The low graphics' rig in a blow (stage 4.6, "Тіло в ударі"; the
+  // realistic body's: SkinnedHuman.legsAndHips): standing, his feet planted
+  // (stance.js, as the walk's legs have them, the blow's foot stepping), his
+  // hips turned, moved and lowered with the blow (bodyNow) as far as the
+  // stance's weight, each leg pointed at its foot and made as much longer
+  // or shorter as it needs within LOW_LEG (the leg has no knee); on the
+  // move or beyond IK_DIST_LOW of the camera his torso alone turns (as the
+  // rig's turn already has it), his legs the walk's. Keeps his torso
+  // within SPINE_MOST of his hips (turn: the torso's turn on his body).
+  // Returns the hips' turn (the torso is turned as much less). `dt` 0:
+  // nothing moves on (stance.js).
+  lowBody(dt, bodyYaw, turn) {
+    const r = this.rig;
+    const a = this.action;
+    const s = a.s;
+    const now = this.battle.time || 0;
+    const S = this._legs;
+    const blowing = !this.horse && this.alive && (s === 'windup' || s === 'hold' || s === 'swing' || s === 'recover' || now < this.footBack || S.on || (a === this._bodyAct && a.t < this._bodyDur));
+    let near = false;
+    if (blowing) {
+      const cam = this.battle.camera;
+      near = !cam || cam.position.distanceToSquared(this.pos) < IK_DIST_LOW * IK_DIST_LOW;
+      this._legsNear = near;
+    }
+    const k = r.root.scale.x;
+    if (blowing && (S.on || (near && (s === 'windup' || s === 'hold') && this.vel.x * this.vel.x + this.vel.z * this.vel.z < STANCE.start * STANCE.start))) {
+      if (!this._lowGround) this._lowGround = groundOf(this.battle.terrain);
+      S.ankle = (HIPS + LEG_ANKLE[1]) * k;
+      // (the walk's feet worked out only if the stance needs them: lowFeet)
+      this._lowFresh = false;
+      stanceUpdate(S, this, this._lowFeet, now, dt, near, this._lowGround, this._lowFeetFn);
+      if (S.setOff) {
+        // (walked off: the walk's legs with the foot that stepped ahead)
+        this.walkPhase = S.setOff === 2 ? HALF_PI : 3 * HALF_PI;
+        S.setOff = 0;
+      }
+    }
+    // (no stance, on the move or beyond the legs' IK: the torso alone turns,
+    // as the rig's turn has it; the hips and legs the walk's)
+    if (!blowing || !S.on || !S.ik) {
+      if (this._lowTouched) {
+        this._lowTouched = false;
+        r.hips.position.x = r.hips.position.z = 0;
+        turnTo(r.hips, 0, 0, 0);
+        r.legL.scale.y = r.legR.scale.y = 1;
+      }
+      if (!blowing && S.on) S.on = false;
+      const shown = this._lowShown;
+      shown.yaw = shown.fwd = shown.side = shown.drop = 0;
+      return 0;
+    }
+    const prof = this.bodyNow();
+    const w = S.w;
+    const wf = footShare(S);
+    // (the walk's feet, as the legs and hips are before they are moved
+    // here: what the feet are shown from as the weight comes and goes)
+    if (wf < 1) this._lowFeetFn();
+    // (his straight arms in most blows: his chest turned about as before
+    // the body in the blow, his hips half as far that way: lowStraight)
+    const wp = this.weapon;
+    const kind = wp.cls === 'spear' ? 'pole' : wp.twoHanded ? 'two' : 'one';
+    if (a.dir) this._lowDir = a.dir;
+    let gain = 1;
+    if (this.lowStraight(kind, this._lowDir)) {
+      const t = HIT_TURN_STRAIGHT[kind][this._lowDir] || HIT_TURN_STRAIGHT.one[this._lowDir];
+      gain = t ? (LOW_TWO_HIPS * t[0] * this.strike.step.side) / BLOW.hit : 0;
+    }
+    let yaw = prof.yaw * w * gain;
+    // (his torso turned no farther than SPINE_MOST from his hips)
+    const over = wrapAngle(turn - yaw);
+    if (Math.abs(over) > SPINE_MOST) yaw += over - Math.sign(over) * SPINE_MOST;
+    const shown = this._lowShown;
+    shown.yaw = yaw;
+    shown.fwd = prof.fwd * w;
+    shown.side = prof.side * w;
+    shown.drop = prof.drop * w;
+    this._lowTouched = true;
+    const hx = shown.side / k;
+    const hy = r.hips.position.y + shown.drop / k;
+    const hz = shown.fwd / k;
+    r.hips.position.set(hx, hy, hz);
+    turnTo(r.hips, 0, yaw, 0);
+    if (!w) {
+      r.legL.scale.y = r.legR.scale.y = 1;
+      return yaw;
+    }
+    // each leg at its foot: where the walk has it, to where the stance
+    // shows it as far as its weight (the world), from its hip; its turn
+    // about the upright that of the foot's
+    const cy = Math.cos(yaw);
+    const sy = Math.sin(yaw);
+    const cb = Math.cos(bodyYaw);
+    const sb = Math.sin(bodyYaw);
+    const p = this.pos;
+    const lift = footLift(S) * k;
+    for (let i = 0; i < 2; i++) {
+      const f = S.feet[i];
+      const c = this._lowFeet[i];
+      const leg = i ? r.legR : r.legL;
+      const lx = leg.position.x;
+      // (the target in his own space, the model's size)
+      // (as he walks off, lifted on its way back to the walk's: a step)
+      const wx = (c.x + (f.sx - c.x) * wf - p.x) / k;
+      const wy = (c.y + (f.sy - c.y) * wf + lift - p.y) / k;
+      const wz = (c.z + (f.sz - c.z) * wf - p.z) / k;
+      const dx = wx * cb - wz * sb - (hx + lx * cy);
+      const dy = wy - hy;
+      const dz = wx * sb + wz * cb - (hz - lx * sy);
+      // (the foot's own way: the stance's turned from the walk's, fy, as
+      // its cosine and sine: its forward, seen from above, against his
+      // body's way; as far as the weight, an angle)
+      const q = f.sq;
+      const qx = 2 * (q._x * q._z + q._w * q._y);
+      const qz = 1 - 2 * (q._x * q._x + q._y * q._y);
+      const ql = Math.sqrt(qx * qx + qz * qz) || 1;
+      let c2 = (qz * cb + qx * sb) / ql;
+      let s2 = (qx * cb - qz * sb) / ql;
+      if (wf < 1) {
+        const fy = Math.atan2(s2, c2) * wf;
+        c2 = Math.cos(fy);
+        s2 = Math.sin(fy);
+      }
+      const ex = dx * c2 - dz * s2;
+      const ez = dx * s2 + dz * c2;
+      const d = Math.sqrt(ex * ex + dy * dy + ez * ez);
+      // the leg's turn, YXZ: about y the foot's way less the hips' (ly),
+      // about x and z to its foot (rx, rz), from their cosines and sines
+      const sz = clamp((ex * LOW_LEG_LEN) / (-LEG_ANKLE[1] * d), -1, 1);
+      const cz = Math.sqrt(1 - sz * sz);
+      const ta = Math.sqrt(ez * ez + dy * dy) || 1;
+      const ca = -dy / ta;
+      const sa = -ez / ta;
+      const by = -LEG_ANKLE[1] * cz;
+      const tb = Math.sqrt(by * by + LEG_ANKLE[2] * LEG_ANKLE[2]);
+      const cbx = by / tb;
+      const sbx = -LEG_ANKLE[2] / tb;
+      legQuat(LOW_Q, ca * cbx + sa * sbx, sa * cbx - ca * sbx, c2 * cy + s2 * sy, s2 * cy - c2 * sy, cz, sz);
+      quatTo(leg, LOW_Q);
+      leg.scale.y = clamp(d / LOW_LEG_LEN, LOW_LEG[0], LOW_LEG[1]);
+    }
+    return yaw;
+  }
+
+  // The walk's feet of the low graphics' rig (its ankles in the world, and
+  // their way flat on the ground: the body's), into _lowFeet, as its legs
+  // are turned now (in the root's frame: XYZ, about x and z) and its hips
+  // stand before the blow moves them (cb, sb: the cosine and sine of
+  // bodyYaw).
+  lowFeet(bodyYaw, k, cb, sb) {
+    this._lowFresh = true;
+    const r = this.rig;
+    const hy = r.hips.position.y;
+    for (let i = 0; i < 2; i++) {
+      const leg = i ? r.legR : r.legL;
+      const e = leg.rotation;
+      const cx = Math.cos(e._x);
+      const sx = Math.sin(e._x);
+      const cz = Math.cos(e._z);
+      const sz = Math.sin(e._z);
+      // (the ankle turned about z, then x)
+      const ax = -LEG_ANKLE[1] * sz;
+      const ay0 = LEG_ANKLE[1] * cz;
+      const ay = ay0 * cx - LEG_ANKLE[2] * sx;
+      const az = ay0 * sx + LEG_ANKLE[2] * cx;
+      const x = (leg.position.x + ax) * k;
+      const z = az * k;
+      const c = this._lowFeet[i];
+      c.x = this.pos.x + x * cb + z * sb;
+      c.y = this.pos.y + (hy + ay) * k;
+      c.z = this.pos.z - x * sb + z * cb;
+      c.flat.setFromAxisAngle(Y_AXIS, bodyYaw);
+    }
   }
 
   // How much he stands at rest (1) or moves (0), for a pole stood on the
@@ -2567,8 +3118,36 @@ export class Agent {
     }
     const seat = Math.min(SEAT_TURN, Math.max(Math.abs(turn) * SEAT_SHARE, Math.abs(turn) - SPINE_TURN));
     this.seatTurn = this.horse && bow ? Math.sign(turn) * seat * draw.side : 0;
+    // (the low graphics' hips in a blow, turned that much of it: lowBody)
+    const hipYaw = this.body ? 0 : this.lowBody(dt, bodyYaw, turn);
+    // a rider in a blow at a man on foot leans towards him (riderLean, as
+    // much of it as his blow has come to: blowBody's lean), his hips turned
+    // in the saddle (seatTurn, the realistic body's: RIDER_SEAT of his
+    // torso's turn); with a couched lance he leans forward (COUCH_LEAN,
+    // eased in and out over COUCH_TIME s, the arm and the lance as they
+    // were)
+    let lean = 0;
+    if (this.horse && !bow) {
+      const a = this.action;
+      const s = a.s;
+      if (s === 'windup' || s === 'hold' || s === 'swing' || s === 'recover' || (this._bodyAct === a ? a.t < this._bodyDur : this._body.lean > 0)) {
+        lean = this.bodyNow().lean;
+        if (lean > 0) {
+          this.riderLean();
+          lean *= this._lean.a;
+          this.seatTurn = Math.sign(turn) * Math.min(SEAT_TURN, Math.abs(turn) * RIDER_SEAT) * this._body.lean;
+        }
+      }
+      if (dt > 0 && (this.couched || this._couch > 0)) this._couch = clamp(this._couch + (this.couched ? dt : -dt) / COUCH_TIME, 0, 1);
+    } else this._couch = 0;
+    const couch = this._couch > 0 ? COUCH_LEAN * smoothstep(0, 1, this._couch) : 0;
     // (and leans away from it to aim up)
-    turnTo(r.torso, pose.pitch - this.aimPitch * (ranged ? 0.75 : 0.3) * (1 - draw.side), turn, this.aimPitch * LEAN * draw.side);
+    let pitch = pose.pitch - this.aimPitch * (ranged ? 0.75 : 0.3) * (1 - draw.side);
+    if (couch) pitch += couch;
+    if (lean > 0) {
+      eulerYXZ(LOW_Q, pitch, turn - hipYaw, this.aimPitch * LEAN * draw.side);
+      quatTo(r.torso, LOW_Q.premultiply(LEAN_Q.setFromAxisAngle(LEAN_AXIS.set(this._lean.z, 0, -this._lean.x), lean)));
+    } else turnTo(r.torso, pitch, turn - hipYaw, this.aimPitch * LEAN * draw.side);
     // the head turns to the foe he means to fight (while fighting the torso
     // already turns that way), not further than over a shoulder. Where he
     // looks is eased relative to the body, which turns smoothly, not to the
@@ -2589,7 +3168,8 @@ export class Agent {
       ny += (Math.atan2(toAim.x, toAim.z) - ny) * draw.side;
     }
     turnTo(r.neck, nx, ny, 0);
-    quatTo(r.armR, pose.q);
+    if (couch) quatTo(r.armR, LEAN_Q.setFromAxisAngle(X_AXIS, -couch).multiply(pose.q));
+    else quatTo(r.armR, pose.q);
     // (the realistic body's hand nearer the shoulder: its elbow bends; the
     // low graphics' straight arm made as much shorter, not what it holds:
     // a blow with both hands on the weapon, Agent.twoHands)
@@ -2641,7 +3221,117 @@ export class Agent {
     } else if (this.body || !secondRanges(w)) {
       // (the realistic body places its second hand itself)
       quatTo(r.armL, LEFT.free);
-    } else this.secondArm(dt, pose.free <= 0.5 ? this.secondRig() : null);
+    } else {
+      // (a melee weapon's handle drawn in, lowPull, for a man nearer the
+      // camera than the legs' IK goes (stance.js IK_DIST_LOW: farther its
+      // cost showed on the weakest machines, the hand small); not a
+      // crossbow, held as it was)
+      if (pose.free <= 0.5 && w.slot === 'melee') {
+        const cam = this.battle.camera;
+        if (!cam || cam.position.distanceToSquared(this.pos) < IK_DIST_LOW * IK_DIST_LOW) this.lowPull();
+        else this._pullLast = 0;
+      }
+      this.secondArm(dt, pose.free <= 0.5 ? this.secondRig() : null);
+    }
+  }
+
+  // The low graphics' right arm turned about its shoulder towards the left
+  // one (or away from it, the handle too near it), the least that brings
+  // the handle of his two-handed weapon within the left arm's reach
+  // (secondRig; LOW_PULL rad at most), but within LOW_PULL_NEAR s of his
+  // blow's hit (its pose keeps both hands on it where it can: twoHands):
+  // the straight arms' way of drawing it in (character.js pullSecond).
+  lowPull() {
+    const a = this.action;
+    // (none at the hit, more and more over as long again on either side of
+    // it; and coming in over LOW_PULL_IN s into a bounce or a stun)
+    let w = 1;
+    if (a.s === 'swing') {
+      const near = LOW_PULL_NEAR[a.t < T.hitAt * a.dur ? 0 : 1];
+      w = smoothstep(near, 2 * near, Math.abs(a.t - T.hitAt * a.dur));
+    } else if (a.s === 'bounce' || a.s === 'stun') w = smoothstep(0, LOW_PULL_IN, a.t);
+    if (w <= 0) return;
+    const sr = this.secondRig();
+    if (sr.ok) {
+      this._pullLast = 0;
+      return;
+    }
+    const r = this.rig;
+    const aq = r.armR.quaternion;
+    // (the grip in the torso's space, and the way from the right shoulder
+    // to the left)
+    const g = LOW_PULL_V.set(0, r.handR.position.y * r.armR.scale.y, 0).applyQuaternion(aq);
+    const axis = LOW_PULL_AXIS.crossVectors(g, LOW_PULL_V2.subVectors(r.armL.position, r.armR.position));
+    if (axis.lengthSq() < 1e-10) return;
+    axis.normalize();
+    const q0 = LOW_PULL_Q0.copy(aq);
+    this.lowPullTerms();
+    // (from the last frame's pull, if it still reaches and a little less
+    // does not: the least within PULL_NEAR of it, found to as near)
+    let lo = 0;
+    let hi = 0;
+    const last = this._pullLast;
+    if (last !== 0 && this.lowPullAt(last, axis, q0)) {
+      const less = last - Math.sign(last) * PULL_NEAR;
+      if (Math.sign(less) === Math.sign(last) && !this.lowPullAt(less, axis, q0)) {
+        lo = less;
+        hi = last;
+      } else hi = last;
+    }
+    let steps = PULL_STEPS;
+    if (lo !== 0) steps = PULL_WARM;
+    else if (hi === 0) {
+      // (towards the left shoulder; or, the handle too near it for the arm
+      // made as short as it goes, away from it)
+      hi = LOW_PULL;
+      if (!this.lowPullAt(hi, axis, q0)) {
+        hi = -LOW_PULL;
+        if (!this.lowPullAt(hi, axis, q0)) {
+          this._pullLast = 0;
+          return;
+        }
+      }
+    }
+    for (let i = 0; i < steps; i++) {
+      const m = (lo + hi) / 2;
+      if (this.lowPullAt(m, axis, q0)) hi = m;
+      else lo = m;
+    }
+    this._pullLast = hi;
+    quatTo(r.armR, LOW_PULL_Q.setFromAxisAngle(axis, hi * w).multiply(q0));
+  }
+  // (what the reach of the left hand is worked out of, as secondRig works
+  // it out, but for the right arm's turn: lowPullAt's, the rig untouched)
+  lowPullTerms() {
+    const r = this.rig;
+    const P = PULL;
+    P.hy = r.handR.position.y * r.armR.scale.y;
+    P.ws = -Math.sin(r.wristR.rotation.x);
+    P.wc = Math.cos(r.wristR.rotation.x);
+    const ranges = secondRanges(this.weapon);
+    const k = this.stature.height;
+    P.n = Math.min(ranges.length, P.from.length);
+    for (let i = 0; i < P.n; i++) {
+      const at = secondFor(ranges[i], k, SECOND_AT);
+      P.from[i] = at[1] / k;
+      P.to[i] = at[2] / k;
+      P.want[i] = at[0] / k;
+    }
+  }
+  // (the right arm `q0` turned `th` about `axis`: whether the left hand
+  // would reach the handle so, as secondRig finds it; lowPullTerms first)
+  lowPullAt(th, axis, q0) {
+    const r = this.rig;
+    const P = PULL;
+    const q = LOW_PULL_Q.setFromAxisAngle(axis, th).multiply(q0);
+    const p = P.p.set(0, P.hy, 0).applyQuaternion(q).add(r.armR.position);
+    const dir = P.d.set(0, P.ws, P.wc).applyQuaternion(q);
+    const min = r.armLen * LOW_REACH[0];
+    const max = r.armLen * LOW_REACH[1];
+    for (let i = 0; i < P.n; i++) {
+      if (!Number.isNaN(rigidGrip(r.armL.position, p, dir, P.from[i], P.to[i], P.want[i], min, max))) return true;
+    }
+    return false;
   }
 
   // How far the archer has raised his bow (raise), drawn its string (pull:
@@ -2776,7 +3466,7 @@ export class Agent {
     const sy = r.armR.scale.y;
     const wx = r.wristR.rotation.x;
     const w = this.weapon;
-    const sr = this._secondRig || (this._secondRig = { q: new THREE.Quaternion(), scale: 1, w: null, x: NaN, y: 0, z: 0, qw: 0, hy: 0, sy: 0, wx: 0 });
+    const sr = this._secondRig || (this._secondRig = { q: new THREE.Quaternion(), scale: 1, ok: false, w: null, x: NaN, y: 0, z: 0, qw: 0, hy: 0, sy: 0, wx: 0 });
     if (sr.w === w && sr.x === aq.x && sr.y === aq.y && sr.z === aq.z && sr.qw === aq.w && sr.hy === hy && sr.sy === sy && sr.wx === wx) return sr;
     sr.w = w;
     sr.x = aq.x;
@@ -2800,7 +3490,8 @@ export class Agent {
     // (out of reach: towards the place of the handle nearest the shoulder,
     // the arm as long or as short as it goes, to take it as soon as a blow
     // brings it back within reach)
-    if (Number.isNaN(s)) {
+    sr.ok = !Number.isNaN(s);
+    if (!sr.ok) {
       const at = secondFor(ranges[0], k, SECOND_AT);
       s = clamp(F.c.subVectors(r.armL.position, p).dot(dir), at[1] / k, at[2] / k);
     }
@@ -2834,27 +3525,54 @@ export class Agent {
     // way below: with it, at once, as that would; a cosine of half the
     // angle, not the angle)
     const most = Math.min(SECOND_LEAP, this.action.s === 'swing' ? Infinity : SECOND_EASED * dt) - SECOND_HELD;
-    const still = on && s.held && s.on && most > 0 && Math.abs(s.to.dot(to)) > Math.cos(most / 2);
+    // (and as it was shown, turned about itself too: as the handle was)
+    const still = on && s.held && s.on && most > 0 && Math.abs(s.to.dot(to)) > Math.cos(most / 2) && Math.abs(s.q.dot(s.to)) > SECOND_HELD_DOT;
+    let held = still;
     if (still) {
       s.q.copy(to);
       s.scale = scale;
-    } else {
-      // (how far the handle moved since the last frame, as far as the right
-      // arm's turn lets it: more is a leap)
-      const moved = on && s.on ? s.to.angleTo(to) : 0;
+    } else if (on) {
+      // on the handle: the arm's way (where the hand is) and its turn about
+      // itself (only how the hand is turned) apart. Where the handle passes
+      // along the arm, its turn about itself is all but undefined and leaps
+      // (models.js armQuatOf's hint): the hand stays on the handle, turned
+      // as fast as it may (SECOND_EASED)
+      const ys = armWay(s.q, SA.a);
+      const yt = armWay(to, SA.b);
+      // (how far the handle's place moved since the last frame, as far as
+      // the right arm's turn lets it: more is a leap)
+      const moved = s.on ? wayAngle(armWay(s.to, SA.c), yt) : 0;
       const leap = 2 * s.armR.angleTo(r.armR.quaternion) + SECOND_LEAP;
-      const follow = on && s.held && moved <= leap;
-      const left = s.q.angleTo(to);
+      const follow = s.held && moved <= leap;
+      const left = wayAngle(ys, yt);
       let step = follow ? left : Math.min(moved, leap) + SECOND_TURN * dt;
-      // (out of a swing, no faster than SECOND_EASED: the right arm eased
-      // into a new action or a blow, rightPose, can still swing the handle
-      // fast round the left shoulder)
+      // (out of a swing, no faster than SECOND_EASED, its way and its turn
+      // about itself together: the right arm eased into a new action or a
+      // blow, rightPose, can still swing the handle fast round the left
+      // shoulder)
+      const eased = this.action.s !== 'swing' ? SECOND_EASED * dt : Infinity;
+      step = Math.min(step, eased);
+      const k = left > step ? step / left : 1;
+      if (left > 1e-9) {
+        // (the arm swung towards its way by `step`, its turn about itself
+        // carried along; then that turn towards the handle's)
+        SA.c.crossVectors(ys, yt);
+        if (SA.c.lengthSq() < 1e-12) SA.c.set(1, 0, 0).cross(ys);
+        s.q.premultiply(SA.q.setFromAxisAngle(SA.c.normalize(), left * k));
+      }
+      s.q.rotateTowards(to, Math.min(SECOND_EASED * dt, eased - left * k));
+      s.scale += (scale - s.scale) * k;
+      s.hangs = false;
+      held = k >= 1;
+    } else {
+      const left = s.q.angleTo(to);
+      let step = SECOND_TURN * dt;
       if (this.action.s !== 'swing') step = Math.min(step, SECOND_EASED * dt);
       s.q.rotateTowards(to, step);
       s.scale += (scale - s.scale) * (left > step ? step / left : 1);
-      s.hangs = !on && left <= step;
+      s.hangs = left <= step;
     }
-    s.held = on && (still || Math.abs(s.q.dot(to)) > SECOND_HELD_DOT);
+    s.held = on && held;
     s.on = on;
     s.to.copy(to);
     s.armR.copy(r.armR.quaternion);

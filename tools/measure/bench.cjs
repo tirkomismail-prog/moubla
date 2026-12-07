@@ -4,10 +4,10 @@
 //
 //   node tools/measure/bench.cjs <mode> [--url URL | --port PORT] [--out FILE]
 //                                [--quick] [--seed N] [--balance N] [--hp]
-//                                [--frames N] [--timeout MIN]
+//                                [--frames N] [--low] [--timeout MIN]
 //
 // <mode>: melee, falls, duel, balance, parts, corpses or all (the whole
-// benchmark: bench.html with no mode). --hp, --frames N: ?melee with the
+// benchmark: bench.html with no mode). --hp, --frames N, --low: ?melee with the
 // soldiers' real hit points, N simulated frames in each of its two passes.
 // --out: where the JSON goes (by default bench-<mode>.json in the system's
 // temporary directory, not in the repository). A run whose page failed
@@ -42,6 +42,7 @@ if (mode !== 'all') query.push(mode === 'balance' && opt('balance') ? `balance=$
 if (args.includes('--quick')) query.push('quick');
 if (opt('seed')) query.push(`seed=${opt('seed')}`);
 if (args.includes('--hp')) query.push('hp');
+if (args.includes('--low')) query.push('low');
 if (opt('frames')) query.push(`frames=${opt('frames')}`);
 const url = `${base}${query.length ? `${base.includes('?') ? '&' : '?'}${query.join('&')}` : ''}`;
 const out = opt('out', path.join(os.tmpdir(), `bench-${mode}.json`));

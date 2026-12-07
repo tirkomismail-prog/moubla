@@ -52,6 +52,11 @@ export const PICK_EVERY = 0.1;
 // the point it goes to: poseTier)
 const SWING_PICK = [0, 0.06, 0.12];
 export const SHIFT_TIME = 0.06;
+// The foot a blow steps with is back where it stood (Agent.footBack) this
+// share of the way through the recovery, or this long (s) after a swing cut
+// short (a bounce off a block, a stun): the AI does not circle until then
+// (ai.js meleeFoot), and the pose has it back by then.
+export const FOOT_BACK = { recover: 0.75, after: 0.3 };
 // a guard raised for a thrust at a rider, or lowered, at this rate (1/s)
 const HIGH_RATE = 6;
 // the striking part of a weapon (share of its length from the grip; the
@@ -83,8 +88,10 @@ const THIGH_TOP = 0.8;
 const HIP_R = 0.19;
 const HIP_UP = 0.15;
 // the descent of a cut's blade where it lands (rad: 0 level, down towards
-// its point)
+// its point); the realistic body's, its blade across the line to him
+// (solveStrike's `cross`), less: as much of it as there is across
 const CUT_DESCENT = 0.3;
+const CUT_DESCENT_CROSS = 0.15;
 // with nobody struck at, a man of the model's height on the line of the
 // aim: his shoulder above the ground, his skull and chest above and below it
 // (m)
@@ -140,6 +147,11 @@ export function strikeState() {
     frozenId: -1,
     // how far his guard is raised for a thrust at a rider (Agent.guard)
     high: 0,
+    // the step his blow takes (planStep): for which attack, how long (m;
+    // back if less than 0), along which way (the aim's, unit), the way his
+    // body turns as it lands (blowSide), and whether it is fixed (from the
+    // swing on: the foot is off the ground)
+    step: { id: -1, len: 0, dx: 0, dz: 1, side: 1, fixed: false },
   };
 }
 
@@ -179,9 +191,190 @@ export function trackStrike(battle, a, dt) {
   if (s.next > 0) return;
   s.next = act.s === 'swing' ? SWING_PICK[poseTier(battle, a)] : PICK_EVERY;
   s.target = pickMeleeTarget(battle, a, a.weapon, act.dir, NEAR);
+  // (the step: with whom it picked and those about him, as the blow begins
+  // and again as the foot leaves the ground at the swing's start, fixed
+  // from then)
+  const st = s.step;
+  if (st.id !== act.id || (!st.fixed && act.s === 'swing')) {
+    planStep(battle, a, s.target, act, st);
+    st.fixed = act.s === 'swing';
+  }
 }
 // (whom trackStrike asks about, kept for good)
 const NEAR = [];
+
+// ---- the body in the blow (docs/soldiers-plan.md "Тіло в ударі") -------------------------
+
+// The way his body turns as a blow `dir` of the weapon `w` lands: 1 to his
+// left (his right shoulder drives it: a cut from the right, an overhead
+// blow, a one-handed thrust), -1 to his right (his left side forward: a cut
+// from the left; a spear and a two-handed thrust, held with the left hand
+// ahead, and a spear's overhand stab with it). He steps with the foot of
+// that side: 1 his right, -1 his left.
+export function blowSide(w, dir) {
+  if (dir === 'left') return -1;
+  if (w.cls === 'spear' || w.lance) return -1;
+  if (dir === 'thrust' && w.twoHanded) return -1;
+  return 1;
+}
+
+// The step of a blow (m): STEP[0] at the distance the AI keeps (ai.js
+// meleeWant), longer as his foe is farther, by STEP_RATE m a metre, up to
+// STEP[1]; half a step back (STEP_BACK) from one nearer than STEP_NEAR. The
+// foot (FOOT_OUT m to the side of his middle) lands no nearer than
+// STEP_CLEAR[0] to his foe's middle and [1] to anyone else's, on ground he
+// may walk to on the same level, else the step is shorter (STEP_SHORTER,
+// up to STEP_TRIES times); shorter than STEP_LEAST: none.
+export const STEP = [0.12, 0.45];
+const STEP_RATE = 0.55;
+const STEP_NEAR = 0.8;
+const STEP_BACK = -0.15;
+const FOOT_OUT = 0.12;
+const STEP_CLEAR = [0.5, 0.4];
+const STEP_SHORTER = 0.66;
+const STEP_TRIES = 3;
+const STEP_LEAST = 0.1;
+
+// The step `a`'s blow (the action `act`) at `t` (whom it will hit; null:
+// nobody) takes, into `st` (strike state's step): its length and way (his
+// aim), the way his body turns as it lands. Those about him: whom
+// pickMeleeTarget has just asked about (NEAR; a stub battle's nearby hands
+// back its own list instead: that list).
+function planStep(battle, a, t, act, st) {
+  const w = a.weapon;
+  st.id = act.id;
+  st.side = blowSide(w, act.dir);
+  st.dx = Math.sin(a.aimYaw);
+  st.dz = Math.cos(a.aimYaw);
+  st.len = 0;
+  if (a.horse) return;
+  const want = meleeWant(w, t ? t.radius : MAN_RADIUS, !!(t && t.horse));
+  const d = t ? Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z) : want;
+  let len = d < STEP_NEAR ? STEP_BACK : Math.min(STEP[1], Math.max(STEP[0], STEP[0] + (d - want) / STEP_RATE));
+  // (the foot's place before the step: his right is -dz, dx)
+  const fx = a.pos.x - st.dz * FOOT_OUT * st.side;
+  const fz = a.pos.z + st.dx * FOOT_OUT * st.side;
+  const near = NEAR.length ? NEAR : battle.agents || NEAR;
+  const terrain = battle.terrain;
+  for (let i = 0; i <= STEP_TRIES; i++) {
+    const x = fx + st.dx * len;
+    const z = fz + st.dz * len;
+    if (stepClear(terrain, a, t, near, x, z)) break;
+    len = i < STEP_TRIES ? len * STEP_SHORTER : 0;
+  }
+  st.len = Math.abs(len) < STEP_LEAST ? 0 : len;
+}
+
+// Whether the foot of `a` may land at (x, z): clear of `t`'s middle and
+// everyone else's about him (`near`), on ground he may walk to from where
+// he stands, on his level (a wall's top, a ramp).
+function stepClear(terrain, a, t, near, x, z) {
+  // (a rider's: as much farther as his horse is wider than a man)
+  if (t && (t.pos.x - x) ** 2 + (t.pos.z - z) ** 2 < (STEP_CLEAR[0] + t.radius - MAN_RADIUS) ** 2) return false;
+  const c2 = STEP_CLEAR[1] ** 2;
+  for (let i = 0; i < near.length; i++) {
+    const o = near[i];
+    if (o === a || o === t || !o.alive) continue;
+    if ((o.pos.x - x) ** 2 + (o.pos.z - z) ** 2 < c2) return false;
+  }
+  if (!terrain) return true;
+  if (terrain.walkable && !terrain.walkable(a.pos.x, a.pos.z, x, z)) return false;
+  return !terrain.level || terrain.level(a.pos.x, a.pos.z) === terrain.level(x, z);
+}
+
+// The body in a blow (docs/soldiers-plan.md "Тіло в ударі"), as its action
+// is now (or as it lands, `atHit`): his pelvis turned (`yaw`, rad, to his
+// left), moved (`fwd` ahead along his body's way, `side` to his left) and
+// lowered (`drop`, m, below 0), into `out`. A pure function of his action,
+// the weapon's speed and the step it plans (planStep): the same whenever it
+// is asked, on every preset (the stance and the walk scale it:
+// SkinnedHuman.legsAndHips).
+// - his pelvis turns first, his chest (the pose rig's torso: Agent.HIT_TURN)
+//   after it: cocked back BLOW.cock in the windup, round to BLOW.hit as the
+//   blow lands, its fastest well before (BODY_TURN of the way to the hit),
+//   back to his rest over the recovery;
+// - his weight back in the windup (BLOW.back), forward into the swing: as
+//   far as BLOW.lunge of the step, BLOW.side towards the stepping foot for a
+//   full step, the foot landing BLOW.lag s after the hit;
+// - lower as it lands (BLOW.drop: [1] an overhead blow, [0] in the windup),
+//   less in a long surcoat (BLOW.skirt; its step too).
+export const BLOW = { cock: 0.2, hit: 0.34, back: 0.035, lunge: 0.6, side: 0.025, drop: [0.01, 0.055, 0.035], skirt: 0.6, skirtStep: 0.7, lag: 0.03, leanCock: 0.35, leanBack: 0.8 };
+const BODY_TURN = 0.75;
+// (when in its action each moves, shares of it: cocked back by WINDUP_COCK
+// of the windup; forward from SWING_LUNGE[0] of the way to where the foot
+// lands, over [1] of it; lower from SWING_DROP[0] of the way to the hit,
+// over [1]; back to his rest in the recovery from RECOVER_FROM of it, the
+// turn and the drop over RECOVER_TURN of it, the step's move over
+// RECOVER_MOVE: the pelvis first, as in the swing, and the foot back by
+// Agent.footBack, FOOT_BACK.recover)
+const WINDUP_COCK = 0.8;
+const SWING_LUNGE = [0.1, 0.9];
+const SWING_DROP = [0.2, 0.8];
+const RECOVER_FROM = 0.1;
+const RECOVER_TURN = 0.7;
+const RECOVER_MOVE = 0.65;
+// - a rider leans towards the man on foot he strikes (out.lean, the share
+//   of his lean as it lands: Agent.riderLean): BLOW.leanCock of it in the
+//   windup, all of it as the blow lands, none BLOW.leanBack of the way
+//   through the recovery.
+export function blowBody(a, out, atHit = false) {
+  out.yaw = 0;
+  out.fwd = 0;
+  out.side = 0;
+  out.drop = 0;
+  out.lean = 0;
+  const act = a.action;
+  let s = act.s;
+  if (s !== 'windup' && s !== 'hold' && s !== 'swing' && s !== 'recover') return out;
+  if (a.horse) {
+    if (atHit) out.lean = 1;
+    else if (s === 'windup') out.lean = BLOW.leanCock * smooth(act.t / Math.max(1e-3, act.dur));
+    else if (s === 'hold') out.lean = BLOW.leanCock;
+    else if (s === 'swing') out.lean = BLOW.leanCock + (1 - BLOW.leanCock) * smooth(act.t / ((T.hitAt * T.swing) / (a.weapon.speed * a.atkSpeed)));
+    else out.lean = 1 - smooth(act.t / Math.max(1e-3, act.dur) / BLOW.leanBack);
+    return out;
+  }
+  const w = a.weapon;
+  const st = a.strike.step;
+  const sg = st.side;
+  const skirt = !!(a.body && a.body.longSkirt);
+  const len = st.len * (skirt ? BLOW.skirtStep : 1);
+  const D = (act.dir === 'overhead' ? BLOW.drop[2] : BLOW.drop[1]) * (skirt ? BLOW.skirt : 1);
+  const d0 = BLOW.drop[0];
+  const speed = w.speed * a.atkSpeed;
+  const S = T.swing / speed;
+  const h = T.hitAt * S;
+  let t = act.t;
+  if (atHit) {
+    s = 'swing';
+    t = h;
+  }
+  const lunge = BLOW.lunge * len;
+  // (the stepping foot his right: towards -x)
+  const side = -sg * BLOW.side * (len / STEP[1]);
+  if (s === 'windup' || s === 'hold') {
+    const p = s === 'hold' ? 1 : Math.min(1, t / Math.max(1e-3, act.dur));
+    out.yaw = -sg * BLOW.cock * smooth(p / WINDUP_COCK);
+    out.fwd = -BLOW.back * smooth(p);
+    out.drop = -d0 * smooth(p);
+  } else if (s === 'swing') {
+    const u = Math.min(1, t / h);
+    out.yaw = sg * (-BLOW.cock + (BLOW.cock + BLOW.hit) * smooth(u / BODY_TURN));
+    const v = smooth((t / (h + BLOW.lag) - SWING_LUNGE[0]) / SWING_LUNGE[1]);
+    out.fwd = -BLOW.back + (lunge + BLOW.back) * v;
+    out.side = side * v;
+    out.drop = -d0 - (D - d0) * smooth((u - SWING_DROP[0]) / SWING_DROP[1]);
+  } else {
+    const p = Math.min(1, t / Math.max(1e-3, act.dur));
+    const k = 1 - smooth((p - RECOVER_FROM) / RECOVER_TURN);
+    const kf = 1 - smooth((p - RECOVER_FROM) / RECOVER_MOVE);
+    out.yaw = sg * BLOW.hit * k;
+    out.fwd = lunge * kf;
+    out.side = side * kf;
+    out.drop = -D * k;
+  }
+  return out;
+}
 
 // The outcome of `a`'s blow as the rule found it (Battle.resolveMelee): `hit`
 // findMeleeTarget's, `blocked` isBlocked's. The frame shows him with his
@@ -297,7 +490,7 @@ export function contactOf(battle, a, t, dir, ahead, blocked, out) {
   const w = a.weapon;
   out.side = dir === 'left' ? -1 : 1;
   out.parry = false;
-  out.descent = CUT_DESCENT;
+  out.descent = a.body ? CUT_DESCENT_CROSS : CUT_DESCENT;
   out.thrust = dir === 'thrust' || w.cls === 'spear' || !!w.lance;
   out.dir = dir;
   out.rider = false;
@@ -487,17 +680,21 @@ export function weaponSpec(a) {
 // polearm or a two-handed weapon) or the side the blow comes from.
 // `two`: a weapon held in both hands (twoHands): the grip where the second
 // hand reaches the handle too, if it can be (else as if in one).
-export function solveStrike(S, c, spec, reach, low, out, end = false, two = null) {
+// `cross`: a cut from the side across the line from the shoulder to where
+// it lands, as far across as the arm and the wrist let it (crossWay: the
+// realistic body, stepping into the blow); else as stage 4.6's step 2 has
+// it (the way round the body it comes most often, wayTo).
+export function solveStrike(S, c, spec, reach, low, out, end = false, two = null, cross = false) {
   if (c.kind === 'point' || end) return pointStrike(S, c, spec, reach, low, out, two);
-  if (two && cutStrike(S, c, spec, reach, out, two) && seconds(out.hand, out.blade, two)) return out;
-  return cutStrike(S, c, spec, reach, out, null);
+  if (two && cutStrike(S, c, spec, reach, out, two, cross) && seconds(out.hand, out.blade, two)) return out;
+  return cutStrike(S, c, spec, reach, out, null, cross);
 }
 
 // A cut or an overhead blow (solveStrike); false if the striking part
 // reaches the contact no way round it with both hands (`two`) on the weapon.
 // (Its ways round the contact, a dozen and more for every blow worked out,
 // in plain numbers: landAt.)
-function cutStrike(S, c, spec, reach, out, two) {
+function cutStrike(S, c, spec, reach, out, two, cross = false) {
   out.slide = 0;
   const top = c.kind === 'top';
   const ways = top ? TOP_SCAN : CUT_SCAN;
@@ -546,10 +743,17 @@ function cutStrike(S, c, spec, reach, out, two) {
   // the head (TOP_LEAST): with its striking part, else as near the end of
   // its blade as it slides to; rising only where nothing else reaches
   let land = s0;
-  let th = wayTo(ways.th, s0, top ? TOP_LEAST : lo, pref);
+  let th = NaN;
+  if (cross && !top && !parry && crossWay(spec, sMin, sMax, s0, crown)) {
+    th = CW.th;
+    land = CW.s;
+  } else th = wayTo(ways.th, s0, top ? TOP_LEAST : lo, pref);
   if (top && !Number.isFinite(th)) {
     land = sMax - TOP_SHORT;
     th = wayTo(ways.th, land, TOP_LEAST, pref);
+    // (the realistic body, stepping into the blow: never rising onto the
+    // head, the hand as high as it reaches instead, highTop)
+    if (!Number.isFinite(th) && cross && !parry && highTop(S, c, spec, reach, out, two, s0, sMax - TOP_SHORT)) return true;
     if (!Number.isFinite(th)) {
       land = s0;
       th = wayTo(ways.th, s0, lo, pref);
@@ -630,6 +834,127 @@ function wayTo(th, s, least, pref) {
     if (m >= least && (!Number.isFinite(way) || Math.abs(m - pref) < Math.abs(way - pref))) way = m;
   }
   return way;
+}
+
+// The way round the contact a cut from the side crosses the line to it
+// most (cutStrike's `cross`; landFrom the blow): of the ways CROSS_N about
+// the body that land within [sMin, sMax] along the blade with the grip
+// `reach.want` from the shoulder (and both hands on it), the hand out of
+// him (below `crown`), the blade no farther off the arm than CROSS_WRIST,
+// the one whose blade, seen from above, is farthest off the level line
+// from the shoulder to where it lands, less CROSS_SLIDE for each length of
+// the weapon it lands off its striking part (s0); found to a hair between
+// its neighbours (CROSS_FINE halvings). Into CW { th, s }; false if none.
+const CROSS_N = 16;
+const CROSS_WRIST = Math.cos(1.4);
+const CROSS_SLIDE = 0.15;
+const CROSS_FINE = 7;
+const CW = { th: 0, s: 0, score: 0 };
+function crossScore(th, spec, sMin, sMax, s0, crown) {
+  const L = LAND;
+  const sl = landAt(Math.cos(th), Math.sin(th));
+  if (!(sl >= sMin && sl <= sMax)) return -Infinity;
+  const hx = L.px - L.bx * sl;
+  const hy = L.py - L.by * sl;
+  const hz = L.pz - L.bz * sl;
+  if (inside(hx, hy, hz, crown) > 0) return -Infinity;
+  const ax = hx - L.sx;
+  const ay = hy - L.sy;
+  const az = hz - L.sz;
+  const al = Math.sqrt(ax * ax + ay * ay + az * az) || 1;
+  if ((ax * L.bx + ay * L.by + az * L.bz) / al < CROSS_WRIST) return -Infinity;
+  const lx = L.px - L.sx;
+  const lz = L.pz - L.sz;
+  const ll = Math.sqrt(lx * lx + lz * lz) || 1;
+  const bl = Math.sqrt(L.bx * L.bx + L.bz * L.bz) || 1;
+  CW.s = sl;
+  return Math.acos(Math.min(1, Math.abs(lx * L.bx + lz * L.bz) / (ll * bl))) - (CROSS_SLIDE * Math.abs(sl - s0)) / spec.len;
+}
+function crossWay(spec, sMin, sMax, s0, crown) {
+  const [lo, hi] = CUT_WAYS;
+  const step = (hi - lo) / CROSS_N;
+  let best = -Infinity;
+  let bi = -1;
+  for (let i = 0; i <= CROSS_N; i++) {
+    const v = crossScore(lo + step * i, spec, sMin, sMax, s0, crown);
+    if (v > best) {
+      best = v;
+      bi = i;
+    }
+  }
+  if (bi < 0) return false;
+  // (to a hair: halving towards the better side of it)
+  let a = lo + step * Math.max(0, bi - 1);
+  let b = lo + step * Math.min(CROSS_N, bi + 1);
+  let th = lo + step * bi;
+  for (let k = 0; k < CROSS_FINE; k++) {
+    const m1 = (a + th) / 2;
+    const m2 = (th + b) / 2;
+    const v1 = crossScore(m1, spec, sMin, sMax, s0, crown);
+    const v2 = crossScore(m2, spec, sMin, sMax, s0, crown);
+    if (v1 > best && v1 >= v2) {
+      b = th;
+      th = m1;
+      best = v1;
+    } else if (v2 > best) {
+      a = th;
+      th = m2;
+      best = v2;
+    } else {
+      a = m1;
+      b = m2;
+    }
+  }
+  CW.th = th;
+  crossScore(th, spec, sMin, sMax, s0, crown);
+  CW.score = best;
+  return true;
+}
+
+// An overhead blow too far to come down onto the head with its striking
+// part (cutStrike's `cross`): the hand as high as the arm reaches over the
+// shoulder S towards him (the arm raised as far as TOP_RAISE, less and less
+// till the blade from it reaches the near top of his skull, TOP_NEAR of the
+// way down it, between its striking part (sFrom: nearer, the blade would
+// go down through his head) and sMost along it; the second hand, `two`, on
+// the handle too), the blade down onto it from there: level at the least,
+// never rising. Into `out` (as cutStrike's; its way TOP_LEAST: not the end
+// of the blade instead, Agent.hitPose); false if none comes down so.
+const TOP_RAISE = 1.5;
+const TOP_NEAR = 0.5;
+const TOP_STEPS = 24;
+function highTop(S, c, spec, reach, out, two, sFrom, sMost) {
+  let ux = c.c.x - S.x;
+  let uz = c.c.z - S.z;
+  const ul = Math.hypot(ux, uz) || 1;
+  ux /= ul;
+  uz /= ul;
+  const sn = Math.sin(Math.acos(1 - TOP_NEAR));
+  const px = c.c.x - ux * c.r * sn;
+  const py = c.c.y + c.r * (1 - TOP_NEAR);
+  const pz = c.c.z - uz * c.r * sn;
+  const R = reach.want;
+  for (let i = 0; i <= TOP_STEPS; i++) {
+    const e = TOP_RAISE * (1 - i / TOP_STEPS);
+    const hx = S.x + R * Math.cos(e) * ux;
+    const hy = S.y + R * Math.sin(e);
+    const hz = S.z + R * Math.cos(e) * uz;
+    const dx = px - hx;
+    const dy = py - hy;
+    const dz = pz - hz;
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (d > sMost) continue;
+    if (d < sFrom || dy > 0) return false;
+    out.hand.set(hx, hy, hz);
+    out.blade.set(dx / d, dy / d, dz / d);
+    if (two && !seconds(out.hand, out.blade, two)) continue;
+    out.s = d;
+    out.way = TOP_LEAST;
+    out.near = false;
+    out.slide = 0;
+    return true;
+  }
+  return false;
 }
 
 // How much deeper into a man's body (an upright capsule of BODY.r below

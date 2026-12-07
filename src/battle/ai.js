@@ -307,6 +307,16 @@ export function meleeWant(w, radius, horse) {
   return Math.max(0.9, (w.reach + 0.55 + radius) * (horse ? 0.7 : 0.78));
 }
 
+// A man on foot circles his foe at this share of his speed; in a blow (from
+// his windup until the foot it steps with is back, Agent.footBack) at a third
+// of it: he all but stands for it (docs/soldiers-plan.md, stage 4.6: the
+// plan's fallback 0.1, as not circling at all moved the share of blocks
+// past its tolerance). In a blow he closes in only while his foe is out of
+// its reach but for STRIKE_CLOSE m.
+const STRAFE = 0.3;
+export const STRIKE_STRAFE = 0.1;
+const STRIKE_CLOSE = 0.1;
+
 function meleeFoot(battle, a, t, dist) {
   const ai = a.ai;
   const w = a.weapon;
@@ -324,21 +334,33 @@ function meleeFoot(battle, a, t, dist) {
   const d = Math.hypot(dx, dz) || 1;
   const nx = dx / d;
   const nz = dz / d;
+  // (from his windup until the foot his blow steps with is back: Agent.footBack)
+  const striking = (battle.time || 0) < a.footBack;
+  // (how he moves: 1 closing in, 2 circling)
+  let way = 0;
   if (dist > want + 0.35) {
-    let [mx, mz] = avoidObstacles(battle, a, nx, nz);
-    a.move.x = mx;
-    a.move.z = mz;
+    // (in a blow, only if he is out of its reach but for STRIKE_CLOSE)
+    if (!striking || dist > reach - STRIKE_CLOSE) {
+      let [mx, mz] = avoidObstacles(battle, a, nx, nz);
+      a.move.x = mx;
+      a.move.z = mz;
+      way = 1;
+    }
   } else if (dist < want - 0.6) {
     a.move.x = -nx * 0.5;
     a.move.z = -nz * 0.5;
   } else {
+    // (the way he circles chosen as ever, in a blow too: the same random
+    // numbers drawn whatever he does with it)
     ai.strafeT -= 1 / 60;
     if (ai.strafeT <= 0) {
       ai.strafe = Math.random() < 0.5 ? -1 : Math.random() < 0.5 ? 1 : 0;
       ai.strafeT = 0.6 + Math.random() * 1.2;
     }
-    a.move.x = -nz * ai.strafe * 0.3;
-    a.move.z = nx * ai.strafe * 0.3;
+    const k = striking ? STRIKE_STRAFE : STRAFE;
+    a.move.x = -nz * ai.strafe * k;
+    a.move.z = nx * ai.strafe * k;
+    way = 2;
   }
   const yaw = Math.atan2(nx, nz);
   a.faceYaw = yaw;
@@ -346,6 +368,15 @@ function meleeFoot(battle, a, t, dist) {
   const facing = Math.abs(wrapAngle(yaw - a.yaw)) < 0.5;
   if (a.action.s === 'idle' && ai.attackCd <= 0 && dist <= reach + 0.15 && facing) {
     if (a.beginAttack(pickDir(a, t))) {
+      // (his windup begins this step, its move as in a blow from it on:
+      // circling at STRIKE_STRAFE, closing in only out of reach)
+      if (!striking && way === 2) {
+        a.move.x *= STRIKE_STRAFE / STRAFE;
+        a.move.z *= STRIKE_STRAFE / STRAFE;
+      } else if (!striking && way === 1 && dist <= reach - STRIKE_CLOSE) {
+        a.move.x = 0;
+        a.move.z = 0;
+      }
       a.action.holdFor = 0.05 + Math.random() * (0.5 - a.blockSkill * 0.3);
       ai.attackCd = (0.35 + Math.random() * 1.1) * (1.25 - a.blockSkill * 0.5);
     }

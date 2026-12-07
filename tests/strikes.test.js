@@ -218,7 +218,7 @@ test('the blade lands on the body: every weapon and blow, on foot and on a horse
   }
   // (and the transitions on foot, duelTransition)
   const turns = cases.filter((c) => c.who === 'turn');
-  cases = cases.filter((c) => c.who !== 'turn');
+  cases = cases.filter((c) => c.who !== 'turn' && c.who !== 'couch');
   assert.equal(cases.length, 168);
   assert.ok(turns.length >= 50, `${turns.length} transitions`);
   for (const c of turns) assert.ok(c.turnMax !== null && c.turnMax <= 0.25, `${c.w} ${c.dir} ${c.kind}: a bone turns ${c.turnMax} rad in a frame`);
@@ -960,12 +960,13 @@ test('the low graphics\' second hand kept while nothing moves (Agent.secondRig):
     let asked = false;
     let key = null;
     for (const a of men) {
+      // (kept: every time a frame asked for it, Agent.lowPull too)
       a.secondRig = function () {
         const sr = this._secondRig;
         const was = sr && [sr.x, sr.y, sr.z, sr.qw, sr.hy, sr.sy, sr.wx].join();
         const got = Agent.prototype.secondRig.call(this);
+        key = (!asked || key) && was === [got.x, got.y, got.z, got.qw, got.hy, got.sy, got.wx].join();
         asked = true;
-        key = was === [got.x, got.y, got.z, got.qw, got.hy, got.sy, got.wx].join();
         return got;
       };
     }

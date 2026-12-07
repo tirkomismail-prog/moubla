@@ -6,6 +6,8 @@
 //   weapon and direction, on foot at 0.57, 0.91, 1 and 1.24 of the AI's
 //   distance, against a rider, a rider standing and at 10 m/s), the blade's
 //   gap from the body at T.hitAt (src/battle/gauge.js);
+// - the body in a blow (src/benchmodes.js runStances: Agent.lowBody's
+//   hips, turn and legs apart, the feet);
 // - a rider killed in the saddle (standing and at 10 m/s): how far his
 //   legs turn in each 30 Hz frame at the start of his fall (the largest
 //   angle either leg's rotation changes by, rad) and how far the pose rig's
@@ -22,7 +24,7 @@ import fs from 'node:fs';
 import * as THREE from 'three';
 import { mulberry32 } from '../../src/core/rng.js';
 import { Agent } from '../../src/battle/agent.js';
-import { duelSummary, runDuels } from '../../src/benchmodes.js';
+import { duelSummary, runDuels, runStances, stanceSummary } from '../../src/benchmodes.js';
 
 const arg = (name) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -134,13 +136,17 @@ function saddleDeath(speed) {
 }
 
 const saddle = [saddleDeath(0), saddleDeath(10)];
+// the body in a blow (stage 4.6 step 3: Agent.lowBody), as ?duel's on the
+// realistic body
+const stances = stanceSummary(await runStances(battle, { foot: cast.foot, foe: cast.foe }));
 Math.random = random;
 
 const report = {
   preset: 'low',
   seed,
   date: new Date().toISOString(),
-  duels: { byWhoAndDistance: duels.byWhoAndDistance, summary: duels.summary, cases: duels.cases },
+  duels: { byWhoAndDistance: duels.byWhoAndDistance, summary: duels.summary, arms: duels.arms, cases: duels.cases },
+  stances: { sum: stances.sum, lines: stances.lines },
   saddleDeath: saddle,
   note: 'gaps in m (<= 0: the blade touches the body), gauge.js; legTurn in rad per 30 Hz frame',
 };
@@ -149,4 +155,5 @@ const text = JSON.stringify(report, null, 1);
 if (out) fs.writeFileSync(out, text);
 else console.log(text);
 console.error(duels.summary.join('\n'));
+console.error(stances.lines.join('\n'));
 console.error(report.saddleDeath.map((s) => `rider killed at ${s.speed} m/s: root jumps ${s.rootJump.m} m (${s.rootJump.down} down, ${s.rootJump.side} aside, ${s.rootJump.deg}°; at his death ${s.rootJump.atDeath} m), legs up to ${s.legTurnMax} rad a frame`).join('\n'));

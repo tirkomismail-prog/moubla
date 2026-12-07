@@ -351,3 +351,205 @@ export function armsGauge(a, blade = bladeOf(a)) {
   const d = new THREE.Vector3().subVectors(blade.tip, blade.grip).normalize();
   return { ahead, second, self, descent: -Math.asin(Math.max(-1, Math.min(1, d.y))) };
 }
+
+// ---- the body in a blow (stage 4.6, "Тіло в ударі") ------------------------------------------
+
+// The realistic body's rest pose, from its template (the soles on the
+// ground): the heights of the ankle and the ball of the foot over the
+// soles, the pelvis' and the chest's (spine_03) turns in the world.
+let restOfBody = null;
+export function bodyRest(body) {
+  if (restOfBody) return restOfBody;
+  const scene = body.t.scene;
+  scene.updateMatrixWorld(true);
+  const y = (name) => scene.getObjectByName(name).getWorldPosition(new THREE.Vector3()).y;
+  const q = (name) => scene.getObjectByName(name).getWorldQuaternion(new THREE.Quaternion());
+  restOfBody = { ankle: y('foot_l'), ball: y('ball_l'), pelvisQ: q('pelvis'), chestQ: q('spine_03') };
+  return restOfBody;
+}
+const BG = { m: new THREE.Matrix4(), s: new THREE.Vector3(), q: new THREE.Quaternion(), q2: new THREE.Quaternion(), f: new THREE.Vector3(), v: new THREE.Vector3() };
+// a bone of the realistic body in the world (its bones are in its own space)
+export function boneAt(a, name, out = new THREE.Vector3()) {
+  return out.setFromMatrixPosition(BG.m.multiplyMatrices(a.body.object.matrixWorld, a.body.bones[name].matrixWorld));
+}
+// the way a bone of the realistic body faces in the world (its rest pose's
+// forward, +z, turned as it is turned from its rest), as a heading (rad)
+export function boneHeading(a, name, restQ) {
+  BG.m.multiplyMatrices(a.body.object.matrixWorld, a.body.bones[name].matrixWorld).decompose(BG.s, BG.q, BG.f);
+  BG.q.multiply(BG.q2.copy(restQ).invert());
+  BG.v.set(0, 0, 1).applyQuaternion(BG.q);
+  return Math.atan2(BG.v.x, BG.v.z);
+}
+
+// The trunk and legs of `a`'s realistic body as posed now (its world
+// matrices up to date), in the world: { pelvisYaw, chestYaw (headings:
+// boneHeading), pelvis, shoulderR, shoulderL (places), feet: [left, right]
+// { ankle, ball (places), sole (the lower of the ankle's and the ball's
+// heights over the ground less their rest heights: 0 standing on it),
+// knee (rad: the knee's level way from the middle of the leg against the
+// foot's level way) } }.
+// (a knee this little (m) off the line from the hip to the ankle, seen from
+// above: a straight leg, no way it points)
+const KNEE_SEEN = 0.04;
+// (the procedural body's: its hips and torso, the ball of its foot in its
+// leg's frame (models.js legGeo: under the toes' end of the sole), and the
+// heights of the ankle and the ball over its soles standing, the model's)
+const LOW_BALL = [0, -0.9, 0.15];
+const LOW_SOLE = 0.9205;
+const LG = { q: new THREE.Quaternion(), v: new THREE.Vector3() };
+const headingIn = (o) => {
+  o.getWorldQuaternion(LG.q);
+  LG.v.set(0, 0, 1).applyQuaternion(LG.q);
+  return Math.atan2(LG.v.x, LG.v.z);
+};
+export function bodyGauge(a, terrain) {
+  if (!a.body) return bodyGaugeLow(a, terrain);
+  const rest = bodyRest(a.body);
+  const k = a.body.k;
+  const out = {
+    pelvisYaw: boneHeading(a, 'pelvis', rest.pelvisQ),
+    chestYaw: boneHeading(a, 'spine_03', rest.chestQ),
+    pelvis: boneAt(a, 'pelvis'),
+    shoulderR: boneAt(a, 'upperarm_r'),
+    shoulderL: boneAt(a, 'upperarm_l'),
+    feet: [],
+  };
+  for (const s of ['l', 'r']) {
+    const ankle = boneAt(a, `foot_${s}`);
+    const ball = boneAt(a, `ball_${s}`);
+    const hip = boneAt(a, `thigh_${s}`);
+    const knee = boneAt(a, `calf_${s}`);
+    const g = (p) => (terrain ? terrain.heightAt(p.x, p.z) : 0);
+    const sole = Math.min(ankle.y - g(ankle) - rest.ankle * k, ball.y - g(ball) - rest.ball * k);
+    const kx = knee.x - (hip.x + ankle.x) / 2;
+    const kz = knee.z - (hip.z + ankle.z) / 2;
+    const fx = ball.x - ankle.x;
+    const fz = ball.z - ankle.z;
+    const kl = Math.hypot(kx, kz);
+    const fl = Math.hypot(fx, fz);
+    const kneeOff = kl > KNEE_SEEN && fl > 1e-3 ? Math.acos(Math.max(-1, Math.min(1, (kx * fx + kz * fz) / (kl * fl)))) : 0;
+    out.feet.push({ ankle, ball, sole, knee: kneeOff });
+  }
+  return out;
+}
+
+// (bodyGauge of the procedural body: its hips for the pelvis, its torso for
+// the chest; no knee)
+function bodyGaugeLow(a, terrain) {
+  const r = a.rig;
+  const k = r.root.scale.x;
+  r.root.updateMatrixWorld(true);
+  const out = {
+    pelvisYaw: headingIn(r.hips),
+    chestYaw: headingIn(r.torso),
+    pelvis: new THREE.Vector3().setFromMatrixPosition(r.hips.matrixWorld),
+    shoulderR: new THREE.Vector3().setFromMatrixPosition(r.armR.matrixWorld),
+    shoulderL: new THREE.Vector3().setFromMatrixPosition(r.armL.matrixWorld),
+    feet: [],
+  };
+  const g = (p) => (terrain ? terrain.heightAt(p.x, p.z) : 0);
+  for (const leg of [r.legL, r.legR]) {
+    const ankle = boneWorld(a, leg, LOW_ANKLE, new THREE.Vector3());
+    const ball = boneWorld(a, leg, LOW_BALL, new THREE.Vector3());
+    const sole = Math.min(ankle.y - g(ankle) - (LOW_SOLE + LOW_ANKLE[1]) * k, ball.y - g(ball) - (LOW_SOLE + LOW_BALL[1]) * k);
+    out.feet.push({ ankle, ball, sole, knee: 0 });
+  }
+  return out;
+}
+
+// A cut across the line to `t` (stage 4.6: the plan's "клинок на лінії
+// цілі", redefined), the blade `blade` (bladeOf) as it lands: where along it
+// it is nearest his body's axis (BODY: the hit point, `point`), the level
+// line from the striking shoulder (the realistic body's upperarm_r, the
+// procedural one's armR) to there, and how far off it the blade is: psi
+// (rad, the blade's own way), psiH (seen from above); L the shoulder's
+// distance to the hit point, R to the grip, and the most the blade can be
+// off that line with the wrist bent no more than 70 degrees (cap: asin(R sin
+// 110° / L)).
+export function crossGauge(a, blade, t) {
+  const k = t.stature ? t.stature.height : 1;
+  const a0 = V[0].set(t.pos.x, t.pos.y + BODY.from * k, t.pos.z);
+  const a1 = V[1].set(t.pos.x, t.pos.y + BODY.to * k, t.pos.z);
+  const s = segSeg(blade.grip, blade.tip, a0, a1, SS).s;
+  const point = new THREE.Vector3().lerpVectors(blade.grip, blade.tip, s);
+  const S = a.body ? boneAt(a, 'upperarm_r') : new THREE.Vector3().setFromMatrixPosition(a.rig.armR.matrixWorld);
+  const lx = point.x - S.x;
+  const lz = point.z - S.z;
+  const ll = Math.hypot(lx, lz) || 1;
+  const b = V[2].subVectors(blade.tip, blade.grip).normalize();
+  const bh = Math.hypot(b.x, b.z) || 1;
+  const along = Math.abs(lx * b.x + lz * b.z) / ll;
+  const L = point.distanceTo(S);
+  const R = blade.grip.distanceTo(S);
+  return {
+    s,
+    point,
+    psi: Math.acos(Math.min(1, along)),
+    psiH: Math.acos(Math.min(1, along / bh)),
+    L,
+    R,
+    cap: Math.asin(Math.min(1, (R * Math.sin((110 * Math.PI) / 180)) / L)),
+    line: [lx / ll, lz / ll],
+  };
+}
+
+
+// ---- a rider in a blow (stage 4.6, "Тіло в ударі", верхи) -----------------------------------
+
+// The head and helmet (the realistic body's skull: limbsOf's, its radius
+// this much more for the helmet), the horse's neck: a capsule from its neck
+// bone to its head bone (the realistic horse, horse.glb), or HORSE_PARTS'
+// neck (the procedural one); a foot in its stirrup (the realistic body's
+// ankle against where SkinnedHuman.ride puts it).
+const HELMET = 0.02;
+const NECK_R = 0.17;
+const STIRRUP_UP = [0, 0.07, -0.06];
+const RG = { q: new THREE.Quaternion(), r: new THREE.Quaternion(), u: new THREE.Vector3(), v: new THREE.Vector3(), w: new THREE.Vector3(), m: new THREE.Matrix4() };
+// `a` on a horse as posed now (world matrices up to date), `t` whom his
+// blow is meant for (or null): his lean (rad: his torso's up off his
+// horse's), how much of it is towards `t` (the cosine, seen from above,
+// of its way against the way to him), the gap from his head and helmet to
+// his horse's neck (m), his feet's distances from their stirrups (m; the
+// realistic body on the realistic horse, else null).
+export function riderGauge(a, t = null) {
+  const r = a.rig;
+  const h = a.horse;
+  const hr = h.rig;
+  const up = r.torso.getWorldQuaternion(RG.q);
+  const tu = RG.u.set(0, 1, 0).applyQuaternion(up);
+  const hu = RG.v.set(0, 1, 0).applyQuaternion(r.root.getWorldQuaternion(RG.r));
+  const lean = Math.acos(Math.max(-1, Math.min(1, tu.dot(hu))));
+  let toward = null;
+  if (t) {
+    const dx = t.pos.x - a.pos.x;
+    const dz = t.pos.z - a.pos.z;
+    const lx = tu.x - hu.x;
+    const lz = tu.z - hu.z;
+    const l = Math.hypot(lx, lz);
+    toward = l > 1e-4 ? (lx * dx + lz * dz) / (l * Math.hypot(dx, dz)) : 0;
+  }
+  // the neck
+  let n0;
+  let n1;
+  if (hr.skinned && hr.bones && hr.bones.neck && hr.bones.head) {
+    hr.root.updateMatrixWorld(true);
+    n0 = new THREE.Vector3().setFromMatrixPosition(hr.bones.neck.matrixWorld).applyMatrix4(hr.root.matrixWorld);
+    n1 = new THREE.Vector3().setFromMatrixPosition(hr.bones.head.matrixWorld).applyMatrix4(hr.root.matrixWorld);
+  } else {
+    const c = horseCapsule(h, HORSE_PARTS[2], 'neck');
+    n0 = c.a;
+    n1 = c.b;
+  }
+  const head = limbsOf(a).find((c) => c.name === 'head');
+  const neck = segSeg(head.a, head.b, n0, n1).d - head.r - HELMET - (hr.skinned ? NECK_R : HORSE_PARTS[2].r);
+  let stirrups = null;
+  if (a.body && hr.skinned && hr.stirrup) {
+    const k = a.body.k;
+    const rq = r.root.getWorldQuaternion(RG.r);
+    stirrups = ['l', 'r'].map((s) => {
+      const at = hr.stirrup(s, new THREE.Vector3()).add(RG.w.fromArray(STIRRUP_UP).multiplyScalar(k).applyQuaternion(rq));
+      return boneAt(a, `foot_${s}`).distanceTo(at);
+    });
+  }
+  return { lean, toward, neck, stirrups };
+}
