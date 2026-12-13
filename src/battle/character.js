@@ -16,6 +16,7 @@ import { loadTrees } from './trees.js';
 import { loadGround } from './ground.js';
 import { clamp, wrapAngle, smoothstep } from '../core/util.js';
 import { NEUTRAL, handsOut } from './stature.js';
+import { horseFrame, legOutOfHorse, legNearHorse, legReach, ITEM_HORSE } from './falls.js';
 import { T } from './combat.js';
 import { stanceState, stanceUpdate, stanceKind, groundOf, footShare, footLift, STANCE, IK_DIST, SPINE_MOST } from './stance.js';
 
@@ -979,8 +980,16 @@ const HAND_TILT = 0.45;
 // ground); where they lie by `lie` of his time on the ground (and `into`
 // s); his hands and feet no lower than `hand`, `foot` over the ground (m,
 // the model's): the limb turned up for that `share` of the way at the hip or
-// shoulder, the rest at the knee or elbow (liftOut)
+// shoulder, the rest at the knee or elbow (liftOut); a leg, its hip to its
+// foot, pointing no higher than `legUp` (rad) over the level as he rolls
+// over onto his side while the horse is within its reach, `legLow` once out
+// of it (keepDown: the far leg over the horse's back would stand straight
+// up), unless it has to stay up out of the horse he fell from: each leg
+// `horse` m off its body (legOut)
 export const RIDE_FALL = {
+  legUp: 0.7,
+  legLow: 0.15,
+  horse: 0.12,
   trunk: 0.1,
   arms: [0.05, 0],
   near: [0.35, -1, 0.1, 0.25, 0.3, 0, 1, 0.97],
@@ -995,6 +1004,10 @@ export const RIDE_FALL = {
 // (liftOut: a limb pointing this near the upright, as the sine of its tilt,
 // is turned about the body's forward line, the more the nearer)
 const LIFT_AXIS = 0.3;
+// (legOut's: a leg's hip, knee, ankle and ball, and where they are in the
+// world)
+const LEG_CHAIN = [['thigh_l', 'calf_l', 'foot_l', 'ball_l'], ['thigh_r', 'calf_r', 'foot_r', 'ball_r']];
+const LEGP = new Float64Array(12);
 const SIDES = ['l', 'r'];
 const THIGHS = ['thigh_l', 'thigh_r'];
 const FEET = ['foot_l', 'foot_r'];
@@ -2302,6 +2315,14 @@ export class SkinnedHuman {
     const wl = smoothstep(agent.fallDir > 0 ? 0.4 : 0.3, 0.95, g);
     for (let i = 0; i < LEGS; i++) f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], i < TRUNK ? wt : wa);
     b.pelvis.position.lerpVectors(f.pelvisFrom, this.t.pelvisRest, wt);
+    // (a rider's trunk leaning out from his hips to the side he falls to,
+    // at once: Agent.rideLean)
+    const lean = plan ? agent.rideLean(tau) : 0;
+    if (lean) {
+      b.pelvis.updateWorldMatrix(true, false);
+      U.a.setFromAxisAngle(Z, (-plan.side * lean) / 3);
+      for (let i = 1; i < 4; i++) rotateWorld(f.bones[i], U.a);
+    }
 
     if (g >= 1) {
       for (let i = LEGS; i < FALL_BONES.length; i++) f.bones[i].quaternion.copy(f.to[i]);
@@ -2357,10 +2378,18 @@ export class SkinnedHuman {
         else q.slerpQuaternions(f.from[n], f.to[n], down);
       }
     }
-    // his feet and hands out of the ground: each leg turned up about its
-    // hip, each arm about its shoulder, RIDE_FALL.share of the way, then
-    // about the knee or the elbow the rest
+    // each leg no higher than RIDE_FALL.legUp over the level; his feet and
+    // hands out of the ground: each leg turned up about its hip, each arm
+    // about its shoulder, RIDE_FALL.share of the way, then about the knee
+    // or the elbow the rest
     const k = this.k;
+    if (tau < end) {
+      horseFrame(plan, tau, agent.battle.terrain);
+      // (the legs' world matrices from the pelvis' down: keepDown)
+      b.pelvis.updateWorldMatrix(true, false);
+      for (let i = 0; i < 2; i++) this.keepDown(b[THIGHS[i]], b[CALVES[i]], b[FEET[i]], RIDE_FALL.legUp, -plan.sx, -plan.sz, agent.lie.ride.air, plan);
+      if (tau < plan.air) for (let i = 0; i < 2; i++) this.legOut(plan, tau, i, agent.lie.ride.legs0[i]);
+    }
     for (let i = 0; i < 2; i++) {
       if (this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], RIDE_FALL.foot * k, i, RIDE_FALL.share)) this.liftOut(agent, b[CALVES[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 1);
       if (this.liftOut(agent, b[UPPERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, RIDE_FALL.share)) this.liftOut(agent, b[LOWERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, 1);
@@ -2394,6 +2423,59 @@ export class SkinnedHuman {
     if (axis.lengthSq() < 1e-12) return true;
     rotateWorld(upper, U.a.setFromAxisAngle(axis.normalize().applyQuaternion(U.c.copy(U.q).invert()), turn));
     return true;
+  }
+
+  // A leg (`upper` its root bone, `mid` the next, `end` the bone at its end)
+  // of a rider falling from the saddle turned down about its root, in the upright
+  // plane across his horse's way, as far as keeps it, from its root to its
+  // end, no higher in that plane than `most` (rad) over the level line
+  // towards the horse (`ix`, `iz`: the way from the side he falls to back to
+  // it) while the horse is within its reach, RIDE_FALL.legLow once out of it
+  // (falls.js legReach, `plan`'s horse as horseFrame worked it out), in the
+  // frame he falls in (`frame`: Agent.rideRoot's ride.air, before he turns
+  // to the one he lies in: the leg turns with him as he does): the far leg
+  // over the horse's back, as he rolls over onto his side, comes down
+  // towards it, not straight up (nor on over to his other side).
+  keepDown(upper, mid, end, most, ix, iz, frame, plan) {
+    // (its parent's world matrix fresh: rideOff)
+    refresh(upper);
+    refresh(mid);
+    refresh(end);
+    const v = U.v2.setFromMatrixPosition(end.matrixWorld).sub(U.v3.setFromMatrixPosition(upper.matrixWorld)).applyQuaternion(frame);
+    // (its hip in the world)
+    const hip = U.v3.setFromMatrixPosition(upper.matrixWorld).applyQuaternion(U.q).add(U.p);
+    const top = RIDE_FALL.legLow + (most - RIDE_FALL.legLow) * legReach(plan, hip.x, hip.y, hip.z);
+    const turn = Math.atan2(v.y, v.x * ix + v.z * iz) - top;
+    if (!(turn > 0)) return;
+    // (from up towards the horse: about up x in)
+    rotateWorld(upper, U.a.setFromAxisAngle(U.v3.set(iz, 0, -ix).applyQuaternion(U.c.copy(frame).invert()), turn));
+  }
+
+  // A leg (`i` 0: the left) of a rider falling from the saddle (`tau` s in)
+  // out of the horse he fell from, RIDE_FALL.horse m off its body or no
+  // deeper than as it first was (at0): turned up about the hip
+  // (falls.js legOutOfHorse; horseFrame worked out for tau).
+  legOut(plan, tau, i, at0) {
+    const b = this.bones;
+    const chain = LEG_CHAIN[i];
+    // (none if the horse is out of the leg's reach: its hip as keepDown left
+    // it; else in the world: the chain's world matrices fresh from its hip,
+    // keepDown's)
+    const hip = U.v1.setFromMatrixPosition(b[chain[0]].matrixWorld).applyQuaternion(U.q).add(U.p);
+    if (!legNearHorse(plan, hip.x, hip.y, hip.z)) return;
+    for (let j = 1; j < 4; j++) refresh(b[chain[j]]);
+    for (let j = 0; j < 4; j++) {
+      const v = U.v1.setFromMatrixPosition(b[chain[j]].matrixWorld).applyQuaternion(U.q).add(U.p);
+      LEGP[3 * j] = v.x;
+      LEGP[3 * j + 1] = v.y;
+      LEGP[3 * j + 2] = v.z;
+    }
+    const from = U.v2.set(LEGP[9] - LEGP[0], LEGP[10] - LEGP[1], LEGP[11] - LEGP[2]);
+    if (!legOutOfHorse(plan, tau, ITEM_HORSE, RIDE_FALL.horse, LEGP, 4, at0)) return;
+    const to = U.v3.set(LEGP[9] - LEGP[0], LEGP[10] - LEGP[1], LEGP[11] - LEGP[2]);
+    // (the turn in the world, in his own space)
+    const R = U.a.setFromUnitVectors(from.normalize(), to.normalize());
+    rotateWorld(b[chain[0]], R.premultiply(U.c.copy(U.q).invert()).multiply(U.q));
   }
 
   // The pose he will lie in, once, as the fall begins: the rest pose bent to
@@ -2547,6 +2629,7 @@ export class SkinnedHuman {
 
 const Y = new THREE.Vector3(0, 1, 0);
 const X = new THREE.Vector3(1, 0, 0);
+const Z = new THREE.Vector3(0, 0, 1);
 const HALF_PI = Math.PI / 2;
 const scratch = (vs, qs, extra = {}) => {
   const o = { ...extra };

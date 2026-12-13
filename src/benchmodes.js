@@ -724,6 +724,29 @@ function pelvisAt(a, out) {
   a.rig.hips.updateWorldMatrix(true, false);
   return out.setFromMatrixPosition(a.rig.hips.matrixWorld);
 }
+// (how upright his body is as posed, stage 4.6 step 4: his trunk, pelvis to
+// neck, over the level; the higher of his legs, hip to foot, over it; and
+// the higher of his feet over it from his head's middle: degrees)
+const SKULL = new THREE.Vector3(0, 0.185, 0);
+const rise = (p, q) => (Math.asin(Math.max(-1, Math.min(1, (q.y - p.y) / Math.max(1e-6, p.distanceTo(q))))) * 180) / Math.PI;
+function bodyLines(a, pelvis) {
+  const v = () => new THREE.Vector3();
+  let neck, head, hips, feet;
+  if (a.body) {
+    neck = boneAt(a, 'neck_01', v());
+    head = boneAt(a, 'head', v());
+    hips = [boneAt(a, 'thigh_l', v()), boneAt(a, 'thigh_r', v())];
+    feet = [boneAt(a, 'foot_l', v()), boneAt(a, 'foot_r', v())];
+  } else {
+    const r = a.rig;
+    r.root.updateMatrixWorld(true);
+    neck = v().setFromMatrixPosition(r.neck.matrixWorld);
+    head = SKULL.clone().applyMatrix4(r.neck.matrixWorld);
+    hips = [v().setFromMatrixPosition(r.legL.matrixWorld), v().setFromMatrixPosition(r.legR.matrixWorld)];
+    feet = [v(0, -0.9, 0).applyMatrix4(r.legL.matrixWorld), v(0, -0.9, 0).applyMatrix4(r.legR.matrixWorld)];
+  }
+  return { axis: rise(pelvis, neck), legUp: Math.max(rise(hips[0], feet[0]), rise(hips[1], feet[1])), headFoot: Math.max(rise(head, feet[0]), rise(head, feet[1])) };
+}
 // (whether his realistic body was posed since: its pose() watched while he
 // is followed; the procedural one is posed every frame)
 function watchPoses(e) {
@@ -814,7 +837,7 @@ function fallWatch(b, track) {
       const parts = posed && e.pre.pairs ? horsePartsPosed(e.h) : null;
       const rule = parts ? horseRule(e.pre.pairs, pairGaps(limbs, parts), t) : null;
       if (rule && rule.intoOf) rule.of = `${limbs[rule.intoOf[0]].name}/${parts[rule.intoOf[1]].name}@${t.toFixed(3)}`;
-      e.frames.push({ t, fs: e.a.fallS, root: e.a.rig.root.position.clone(), rootQ: e.a.rig.root.quaternion.clone(), pelvis, pos: e.a.pos.clone(), ground: b.terrain.heightAt(pelvis.x, pelvis.z), posed, settled: !!e.a.settled, horseGap: near && near.gap, horseNear: near && `${near.of}/${near.to}`, rule });
+      e.frames.push({ t, fs: e.a.fallS, root: e.a.rig.root.position.clone(), rootQ: e.a.rig.root.quaternion.clone(), pelvis, pos: e.a.pos.clone(), ground: b.terrain.heightAt(pelvis.x, pelvis.z), posed, settled: !!e.a.settled, horseGap: near && near.gap, horseNear: near && `${near.of}/${near.to}`, rule, lines: posed && !e.a.settled ? bodyLines(e.a, pelvis) : null });
       poseNext(e.a);
     }
     for (const e of rec.thrown) {
@@ -947,6 +970,11 @@ function fallSummary(rec, until) {
       pelvisDownAt: stats(falls.map((x) => x.pelvisDownAt)),
       horseGapMin: stats(falls.map((x) => x.horseGapMin)),
       horseTouched: falls.filter((x) => x.horseGapMin != null && x.horseGapMin <= 0).length,
+      axisMinDeg: stats(falls.map((x) => x.axisMinDeg)),
+      legUpDeg: stats(falls.map((x) => x.legUpDeg)),
+      headFootDeg: stats(falls.map((x) => x.headFootDeg)),
+      tilt1: stats(falls.map((x) => x.tilt1)),
+      tilt2: stats(falls.map((x) => x.tilt2)),
       posedShare: stats(falls.map((x) => x.posedShare)),
       speed: stats(falls.map((x) => x.speed)),
     },
@@ -1022,6 +1050,19 @@ function fallMore(e, f, posed) {
     out.horseIntoOf = worst.rule.of || null;
     out.horseDeeper = r3(Math.max(...rules.map((x) => x.rule.deeper)));
     out.horseLate = r3(Math.max(...rules.map((x) => x.rule.late)));
+  }
+  // (upright or not, from his posed frames until he lies: the trunk's
+  // least over the level, the legs' and the feet over the head most; the
+  // trunk from the upright at 0.1 and 0.2 s)
+  const lines = f.filter((x) => x.lines);
+  if (lines.length) {
+    out.axisMinDeg = r3(Math.min(...lines.map((x) => x.lines.axis)));
+    out.legUpDeg = r3(Math.max(...lines.map((x) => x.lines.legUp)));
+    out.headFootDeg = r3(Math.max(...lines.map((x) => x.lines.headFoot)));
+    for (const [k, at] of [['tilt1', 0.1], ['tilt2', 0.2]]) {
+      const n = lines.reduce((x, y) => (Math.abs(y.fs - at) < Math.abs(x.fs - at) ? y : x));
+      out[k] = Math.abs(n.fs - at) < 0.05 ? r3(90 - n.lines.axis) : null;
+    }
   }
   out.kind = p ? p.kind : null;
   return out;

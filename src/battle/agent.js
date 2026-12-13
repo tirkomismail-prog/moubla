@@ -13,7 +13,7 @@ import { groundFit, fitNormal, layFlat, footprint, lowest, rigidGrip, secondFor,
 import { stature, scaledY, hitZone, NEUTRAL } from './stature.js';
 import { coatFor, ownCoat } from './coats.js';
 import { clamp, wrapAngle, approachAngle, smoothstep } from '../core/util.js';
-import { fallPlan, planSaddleFall, groundAt, pathAt, inDeadHorse, overHorse, overLift, headOf, outOfHorse, HORSE_BACK, LOW_HORSE_BACK, ITEM_HORSE, LOW_ITEM_HORSE, BALL, FALL, DEAD_REACH } from './falls.js';
+import { fallPlan, planSaddleFall, groundAt, pathAt, inDeadHorse, overHorse, overLift, headOf, outOfHorse, itemOutOfHorse, horseFrame, legOutOfHorse, legNearHorse, legReach, HORSE_BACK, LOW_HORSE_BACK, ITEM_HORSE, LOW_ITEM_HORSE, ITEM_LEGS, LOW_ITEM_LEGS, BALL, FALL, DEAD_REACH } from './falls.js';
 import { sideCloth } from '../data/dyes.js';
 
 // colour of the mud and dust on legs and hooves, by the ground fought on
@@ -653,9 +653,13 @@ const FACE_LIES = [2, 3];
 const FALL_TURN = 0.7;
 // A rider's fall (rideRoot): his saddle's pitch and roll gone in RIDE_LEVEL
 // s; rolled over RIDE_ROLL rad by the time he touches the ground, by the
-// power RIDE_ROLL_POW of the time; into the frame he lies in from
-// RIDE_TURN[0] s before he touches it to [1] of his time on it
+// power RIDE_ROLL_POW of the time (his legs, about his pelvis, would swing
+// in under the horse running on from under him were he rolled faster at
+// first: his trunk leans out from his hips at once instead, RIDE_LEAN,
+// rideLean); into the frame he lies in from RIDE_TURN[0] s before he
+// touches it to [1] of his time on it
 const RIDE_LEVEL = 0.15;
+const RIDE_LEAN = [0.35, 0.15];
 const RIDE_ROLL = 1.45;
 const RIDE_ROLL_POW = 1.4;
 const RIDE_TURN = [0.05, 0.6];
@@ -666,14 +670,27 @@ const RIDE_LOW = 0.15;
 // (the procedural rider's legs, lowRideLegs: the far one turned to [0]
 // forward and [1] out to its side, up over the horse's back, by [2] s, then
 // down to how it lies from [3] s before he touches the ground to [4] s
-// after; the near one to [0] forward and [1] out, down off it, by [2] s, to
-// how it lies as his frame turns to the one he lies in (RIDE_TURN_LOW); his
+// after, or from [5] s before as the horse goes out of its reach (falls.js
+// legReach, eased: it need not stay up over it, and comes down as he does,
+// not after he lies); the near one to [0] forward and [1] out, down off it,
+// by [2] s, to how it lies as his frame turns to the one he lies in
+// (RIDE_TURN_LOW); his
 // feet and hands no lower than LOW_CLEAR m over the ground (lowAbove), the
 // leg's sole and the hand this far from their roots, m)
-const LOW_FAR = [-0.5, 1.6, 0.26, 0.1, 0.3];
+const LOW_FAR = [-0.5, 1.6, 0.26, 0.1, 0.3, 0.5];
 const LOW_NEAR = [-0.35, 0.15, 0.25];
 const LOW_CLEAR = [0.06, 0.04];
 const LOW_SOLE = 0.9;
+// (each procedural leg pointing no higher than LOW_LEG_UP rad over the level
+// towards the horse, in the upright plane across its way, as he rolls over
+// onto his side while the horse is within its reach, LOW_LEG_LOW once out
+// of it: lowLevel; out of the procedural horse that runs on,
+// LOW_LEG_HORSE m off its body: lowOut, falls.js legOutOfHorse; and room for
+// each leg's pieces against the parts of either horse, legs0)
+const LOW_LEG_UP = 0.8;
+const LOW_LEG_LOW = 0.55;
+const LOW_LEG_HORSE = 0.12;
+const LEGS0 = 3 * Math.max(ITEM_HORSE.length, LOW_ITEM_HORSE.length);
 const LOW_HAND = 0.6;
 // (and his frame turns to the one he lies in from RIDE_TURN_LOW[0] s before
 // he touches the ground to [1] of his time on it: the procedural body's
@@ -686,9 +703,12 @@ const RIDE_HEAD = [1.6, 0.1];
 // is drawn: his pelvis a ball of this radius, m: falls.js overHorse; the
 // realistic body on horse.glb, the procedural one on the procedural horse)
 const RIDE_OVER = [0.22, 0.24];
-// (and thrown up at least this fast, m/s: the procedural rider's far thigh
-// off the procedural horse's back as he leaves the saddle)
-const RIDE_OVER_LEAST = [0.6, 1.5];
+// (and thrown up at least this fast, m/s: the realistic body [0]; the
+// procedural one off the horse that runs on [1], his far leg kept out of it
+// by its turn as much as by the lift (lowOut, lowLevel: thrown up no more
+// than that needs, he topples over off it rather than rising over it); and
+// off one killed under him [2], his far thigh off its back as it falls)
+const RIDE_OVER_LEAST = [0.6, 0.6, 1.5];
 // (and his elbows and hands balls of this radius, m; the procedural body's
 // far knee as it comes over the croup [out to its side, up, ahead of his
 // pelvis, radius, m; the parts of falls.js LOW_HORSE_BACK it keeps out of:
@@ -698,7 +718,7 @@ const RIDE_OVER_ARM = 0.06;
 const ALL_PARTS = 0xff;
 // (rideBalls' own)
 const RB = { a: new THREE.Vector3(), b: new THREE.Vector3(), c: new THREE.Vector3(), m: new THREE.Matrix4() };
-const RIDE_OVER_FAR = [null, [0.4, -0.05, -0.2, 0.09, 1 << 2]];
+const RIDE_OVER_FAR = [null, [0.3, -0.05, -0.2, 0.05, 1 << 2]];
 // a hand or foot the ground under which is this much (m) farther below or
 // above the plane he lies on than his hands and feet follow it
 // (character.js GROUND_FOLLOW) is over a drop or in a bank (fallHeading)
@@ -751,6 +771,26 @@ const RIDE_DROP = [0.25, 0.1, 0.05];
 // him, m: its bob and pitch at a gallop, horse.js GAITS; or no deeper in it
 // than as he let go: falls.js outOfHorse)
 const RIDE_DROP_HORSE = 0.1;
+// (and the whole of each kept out of it too, falls.js itemOutOfHorse: a
+// long thing's length, one no wider than ITEM_THIN m, a flat one's edges, a
+// shield's; out of the horse's body and out of where its legs go,
+// LEN_HORSE, off it to the side his path takes him to, ITEM_CLEAR m off it:
+// more than its middle, the ends of the horse, its croup, neck and head,
+// rising and falling further than its middle with its bob and pitch at a
+// gallop, which falls.js horseFrame leaves out; the way it was moved,
+// ITEM_SHIFT)
+const ITEM_THIN = 0.25;
+const ITEM_CLEAR = 0.16;
+const LEN_HORSE = [...ITEM_HORSE, ...ITEM_LEGS];
+const LOW_LEN_HORSE = [...LOW_ITEM_HORSE, ...LOW_ITEM_LEGS];
+const ITEM_SHIFT = { x: 0, y: 0, z: 0 };
+// (and back to its way, once out of it, this fast, m/s; pushed out of it
+// no faster than ITEM_SLIDE, about a horse's gallop: rideItems, no thing
+// jumping more than a hand's breadth or two in a frame; where it was before
+// it was pushed, ITEM_WAS)
+const ITEM_BACK = 3;
+const ITEM_SLIDE = 14;
+const ITEM_WAS = new THREE.Vector3();
 const F = {
   q: new THREE.Quaternion(),
   q2: new THREE.Quaternion(),
@@ -772,6 +812,8 @@ const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
 // the arc (legBetween, into d). On scratch (LEG).
 const LEG = { d: new THREE.Vector3(), a: new THREE.Vector3(), q: new THREE.Quaternion(), s: new THREE.Quaternion() };
 const DOWN = new THREE.Vector3(0, -1, 0);
+// (lowOut's: a leg's root and sole in the world)
+const LOWP = new Float64Array(6);
 function legWay(q, d) {
   d.copy(DOWN).applyQuaternion(q);
   const r = LEG.s.setFromUnitVectors(DOWN, d).invert().multiply(q);
@@ -866,6 +908,7 @@ const LOW_PULL_AXIS = new THREE.Vector3();
 const LOW_LEG_LEN = Math.hypot(LEG_ANKLE[1], LEG_ANKLE[2]);
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const X_AXIS = new THREE.Vector3(1, 0, 0);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const LOW_Q = new THREE.Quaternion();
 const LEAN_Q = new THREE.Quaternion();
 const LEAN_AXIS = new THREE.Vector3();
@@ -1832,7 +1875,10 @@ export class Agent {
       lie.ride = {
         pivot,
         air: new THREE.Quaternion(),
-        lift: this.body ? Math.max(RIDE_OVER_LEAST[0], overHorse(plan, terrain, HORSE_BACK, this.rideBalls(plan), off.x, off.y, off.z)) : Math.max(RIDE_OVER_LEAST[1], overHorse(plan, terrain, LOW_HORSE_BACK, this.rideBalls(plan), off.x, off.y, off.z)),
+        // (how far each leg's pieces were in the horse he fell from as it
+        // was first looked at: falls.js legOutOfHorse)
+        legs0: [new Float64Array(LEGS0).fill(NaN), new Float64Array(LEGS0).fill(NaN)],
+        lift: this.body ? Math.max(RIDE_OVER_LEAST[0], overHorse(plan, terrain, HORSE_BACK, this.rideBalls(plan), off.x, off.y, off.z)) : Math.max(RIDE_OVER_LEAST[plan.dead ? 2 : 1], overHorse(plan, terrain, LOW_HORSE_BACK, this.rideBalls(plan), off.x, off.y, off.z)),
         off: off.clone(),
         axis: new THREE.Vector3(plan.fx, 0, plan.fz),
         level: new THREE.Quaternion().setFromAxisAngle(tmpV.set(0, 1, 0), Math.atan2(plan.fx, plan.fz)),
@@ -3193,6 +3239,18 @@ export class Agent {
     root.position.copy(pivot).applyQuaternion(q).negate().add(P);
   }
 
+  // How far (rad) a rider falling from the saddle leans out from his hips
+  // to the side he falls to, `t` s into his fall (SkinnedHuman.fall, lieRig):
+  // RIDE_LEAN[0] by RIDE_LEAN[1] s, as fast as the horse running on from
+  // under him throws his trunk off it (his root rolls over slowly at first,
+  // his legs about his pelvis with it: rideRoot), gone again as he touches
+  // the ground.
+  rideLean(t) {
+    const p = this.fallPlan;
+    if (t >= p.air) return 0;
+    return RIDE_LEAN[0] * smoothstep(0, RIDE_LEAN[1], t) * (1 - smoothstep(RIDE_LEAN[1], p.air, t));
+  }
+
   // How far the procedural body is on its way to lying (lieRig): eased by the
   // share of his fall; a rider's by the time he touches the ground and a
   // moment more (RIDE_LOW s: falls.js).
@@ -3264,6 +3322,9 @@ export class Agent {
     }
     const k = lie.rig;
     r.torso.quaternion.slerpQuaternions(k.from_t, F.q.setFromEuler(lieTurn(L.spine, lie.mirror * w, F.e)), w);
+    // (a rider's leaning out from his hips to the side he falls to, in the
+    // air: rideLean)
+    if (lie.ride && s < this.fallPlan.air) r.torso.quaternion.premultiply(F.q.setFromAxisAngle(Z_AXIS, -this.fallPlan.side * this.rideLean(s)));
     r.neck.quaternion.slerpQuaternions(k.from_n, F.q.setFromEuler(lieTurn(L.head, lie.mirror * w, F.e)), w);
     const g = k.legs;
     if (lie.ride) this.lowRideLegs(k, s);
@@ -3290,11 +3351,18 @@ export class Agent {
   // the near one (on the side he falls to) down and out, the far one out and
   // up over the horse's back (LOW_NEAR, LOW_FAR); then to how they lie, the
   // near one as his frame turns to the one he lies in, the far one, held up
-  // meanwhile, as he comes to the ground; never into it (lowAbove).
+  // meanwhile, as he comes to the ground, sooner as the horse goes out of
+  // its reach; never into it (lowAbove).
   lowRideLegs(k, s) {
     const r = this.rig;
     const p = this.fallPlan;
     const t = Math.min(s, p.time);
+    const air = t < p.air;
+    // (each leg kept down and out of the horse, lowLevel and lowOut, until
+    // both lie as they will: the far one's down, the near one's as his frame
+    // turns)
+    const level = t < Math.max(Math.min(p.time, p.air + LOW_FAR[4]), p.air + RIDE_TURN_LOW[1] * (p.time - p.air));
+    if (level) horseFrame(p, t, this.battle.terrain, true);
     for (let i = 0; i < 2; i++) {
       const leg = i ? r.legR : r.legL;
       const turns = k.turns[i];
@@ -3314,17 +3382,77 @@ export class Agent {
         // the far one at once as fast as his body leaves it (it is on the
         // horse's far side), held up as it is in the frame he falls in
         // (rideRoot: ride.air) while he turns to lie, down to how it lies
-        // as he comes to the ground
+        // as he comes to the ground, from LOW_FAR[5] s before it as the
+        // horse goes out of its reach (and no higher than LOW_LEG_UP over
+        // the level as he rolls over onto his side: lowLevel)
         e = Math.sin(HALF_PI * Math.min(1, t / LOW_FAR[2]));
         legBetween(saddle.d, key.d, e, d);
         d.applyQuaternion(r.hips.quaternion).applyQuaternion(this.lie.ride.air).applyQuaternion(F.q.copy(r.root.quaternion).invert()).applyQuaternion(F.q2.copy(r.hips.quaternion).invert());
-        down = smoothstep(p.air - LOW_FAR[3], Math.min(p.time, p.air + LOW_FAR[4]), t);
+        const end = Math.min(p.time, p.air + LOW_FAR[4]);
+        down = smoothstep(p.air - LOW_FAR[3], end, t);
+        if (level) {
+          // (sooner as the horse goes out of its reach: its root in the world)
+          const at = F.a.copy(leg.position).applyQuaternion(r.hips.quaternion).add(r.hips.position).multiplyScalar(r.root.scale.x).applyQuaternion(r.root.quaternion).add(r.root.position);
+          down = Math.max(down, smoothstep(p.air - LOW_FAR[5], end, t) * Math.sqrt(1 - legReach(p, at.x, at.y, at.z)));
+        }
       }
       legBetween(d, lying.d, down, d);
       const tw = saddle.tw + (key.tw - saddle.tw) * e;
       legTurn(d, tw + (lying.tw - tw) * down, leg.quaternion);
+      if (level) this.lowLevel(leg, LOW_SOLE, LOW_LEG_UP, -p.sx, -p.sz);
+      if (air) this.lowOut(leg, p, t, this.lie.ride.legs0[i]);
       this.lowAbove(leg, r.hips, LOW_SOLE, LOW_CLEAR[0]);
     }
+  }
+
+  // A leg of the procedural rider (`o`, on the hips) out of the procedural
+  // horse he fell from (`t` s into his fall: falls.js horseFrame worked out
+  // for it), LOW_LEG_HORSE m off its body or no deeper than as it first was
+  // (at0): turned up about its root (legOutOfHorse).
+  lowOut(o, p, t, at0) {
+    const r = this.rig;
+    const root = r.root;
+    const k = root.scale.x;
+    const at = F.a.copy(o.position).applyQuaternion(r.hips.quaternion).add(r.hips.position).multiplyScalar(k).applyQuaternion(root.quaternion).add(root.position);
+    // (none if the horse is out of the leg's reach)
+    if (!legNearHorse(p, at.x, at.y, at.z)) return;
+    const pq = F.q2.copy(root.quaternion).multiply(r.hips.quaternion);
+    const v = F.b.set(0, -LOW_SOLE * k, 0).applyQuaternion(o.quaternion).applyQuaternion(pq);
+    const P = LOWP;
+    P[0] = at.x;
+    P[1] = at.y;
+    P[2] = at.z;
+    P[3] = at.x + v.x;
+    P[4] = at.y + v.y;
+    P[5] = at.z + v.z;
+    if (!legOutOfHorse(p, t, LOW_ITEM_HORSE, LOW_LEG_HORSE, P, 2, at0)) return;
+    const to = F.c.set(P[3] - at.x, P[4] - at.y, P[5] - at.z);
+    // (the turn in the world, in the hips' frame)
+    const R = F.q.setFromUnitVectors(v.normalize(), to.normalize());
+    o.quaternion.premultiply(R.premultiply(LEG.q.copy(pq).invert()).multiply(pq));
+  }
+
+  // A leg of the procedural rider (`o`, on the hips; its sole `len` m down
+  // its y, the model's) turned down about its root, in the upright plane
+  // across his horse's way, as far as keeps it no higher in that plane than
+  // `most` (rad) over the level line towards the horse (`ix`, `iz`: the way
+  // from the side he falls to back to it) while the horse is within its
+  // reach, LOW_LEG_LOW once out of it (falls.js legReach): SkinnedHuman's
+  // keepDown. (In the world: in the frame he falls in, ride.air, his turn
+  // to the one he lies in would lift it up again.)
+  lowLevel(o, len, most, ix, iz) {
+    const r = this.rig;
+    const root = r.root;
+    // (its root in the world; the horse's frame worked out: lowRideLegs)
+    const at = F.a.copy(o.position).applyQuaternion(r.hips.quaternion).add(r.hips.position).multiplyScalar(root.scale.x).applyQuaternion(root.quaternion).add(root.position);
+    const top = LOW_LEG_LOW + (most - LOW_LEG_LOW) * legReach(this.fallPlan, at.x, at.y, at.z);
+    const pq = F.q2.copy(root.quaternion).multiply(r.hips.quaternion);
+    const v = F.b.set(0, -len, 0).applyQuaternion(o.quaternion).applyQuaternion(pq);
+    const turn = Math.atan2(v.y, v.x * ix + v.z * iz) - top;
+    if (!(turn > 0)) return;
+    // (from up towards the horse: about up x in, in the hips' frame)
+    const axis = F.c.set(iz, 0, -ix).applyQuaternion(F.q.copy(pq).invert());
+    o.quaternion.premultiply(F.q.setFromAxisAngle(axis, turn));
   }
 
   // A limb of the procedural rig (`o`, on `parent`: the hips or the torso;
@@ -3430,6 +3558,27 @@ export class Agent {
         d.horse = this.body ? ITEM_HORSE : LOW_ITEM_HORSE;
         d.near = new Float64Array(d.horse.length);
         outOfHorse(ride, d.s0, terrain, d.horse, RIDE_DROP_HORSE, F.b.copy(d.c0), d.near, true, !this.body);
+        // (how far off its way it is kept, and when it was last: rideItems)
+        d.off = new THREE.Vector3();
+        d.offAt = d.s0;
+        // (its whole shape too: its box's sides, longest first, k1 to k3; a
+        // long one's half length along its longest, e1; a flat one's half
+        // sides along its two longest, e1 and e2, the edges round them;
+        // their segments in the world, pts; how near each is as he lets go,
+        // nearShape)
+        const size = box.getSize(F.d);
+        const k1 = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+        const k3 = k1 === 0 ? (size.y <= size.z ? 1 : 2) : k1 === 1 ? (size.x <= size.z ? 0 : 2) : size.x <= size.y ? 0 : 1;
+        const k2 = 3 - k1 - k3;
+        d.thin = size.getComponent(k2) <= ITEM_THIN;
+        d.e1 = new THREE.Vector3().setComponent(k1, size.getComponent(k1) / 2);
+        d.e2 = d.thin ? null : new THREE.Vector3().setComponent(k2, size.getComponent(k2) / 2);
+        d.segs = d.thin ? 1 : 4;
+        d.pts = new Float64Array(6 * d.segs);
+        d.shapeHorse = this.body ? LEN_HORSE : LOW_LEN_HORSE;
+        d.nearShape = new Float64Array(d.segs * d.shapeHorse.length);
+        this.itemShape(d, d.q0, d.c0);
+        itemOutOfHorse(ride, d.s0, terrain, d.shapeHorse, ITEM_CLEAR, d.pts, d.segs, d.nearShape, ITEM_SHIFT, true, !this.body);
       }
       return d;
     });
@@ -3490,12 +3639,43 @@ export class Agent {
     }
   }
 
+  // A thing he let fall (d: Agent.dropItems), turned `q` with its box's
+  // middle at `c` (the world's): its shape's segments into d.pts (a long
+  // one's length; a flat one's four edges round its two longest sides).
+  itemShape(d, q, c) {
+    const P = d.pts;
+    const e1 = F.b.copy(d.e1).applyQuaternion(q);
+    if (d.thin) {
+      P[0] = c.x - e1.x;
+      P[1] = c.y - e1.y;
+      P[2] = c.z - e1.z;
+      P[3] = c.x + e1.x;
+      P[4] = c.y + e1.y;
+      P[5] = c.z + e1.z;
+      return;
+    }
+    const e2 = F.c.copy(d.e2).applyQuaternion(q);
+    // (its corners round it, each edge from one to the next)
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 2; j++) {
+        const k = (i + j) % 4;
+        const u = k === 0 || k === 3 ? 1 : -1;
+        const v = k < 2 ? 1 : -1;
+        const o = 6 * i + 3 * j;
+        P[o] = c.x + u * e1.x + v * e2.x;
+        P[o + 1] = c.y + u * e1.y + v * e2.y;
+        P[o + 2] = c.z + u * e1.z + v * e2.z;
+      }
+    }
+  }
+
   // A rider's things falling with him (falls.js: his path): carried along
   // with his pelvis from where he let go of them (until he touches the
   // ground, eased), and along his slide to where they lie by him; down
   // faster and faster to as high over the ground as they will lie, turning
   // over as they go, never into the ground nor into the horse he fell from
-  // (falls.js outOfHorse); by the time into his fall.
+  // (falls.js outOfHorse: its middle; itemOutOfHorse: the whole of it); by
+  // the time into his fall.
   rideItems(list, heightAt) {
     const p = this.fallPlan;
     const s = Math.min(this.fallS, p.time);
@@ -3511,7 +3691,29 @@ export class Agent {
       const c = F.a.set(d.c0.x + (at.x - d.x0) + (d.c1.x - p.ex - d.c0.x + d.x0) * w, 0, d.c0.z + (at.z - d.z0) + (d.c1.z - p.ez - d.c0.z + d.z0) * w);
       const y1 = heightAt(c.x, c.z) + d.up;
       c.y = d.c0.y + (y1 - d.c0.y) * t * t;
-      if (!d.end) outOfHorse(p, s, this.battle.terrain, d.horse, RIDE_DROP_HORSE, c, d.near, false, !this.body);
+      if (!d.end) {
+        // (where it would be, itemShape's scratch apart; kept off it as it
+        // was the frame before, less ITEM_BACK m/s back to it: a thing whose
+        // way goes through the horse slides round it as it is pushed out,
+        // not out of the far side of a part at once as it passes its axis)
+        const way = F.d.copy(c);
+        const dt = Math.max(0, s - d.offAt);
+        d.offAt = s;
+        const l = d.off.length();
+        if (l > ITEM_BACK * dt) c.addScaledVector(d.off, 1 - (ITEM_BACK * dt) / l);
+        const was = ITEM_WAS.copy(c);
+        outOfHorse(p, s, this.battle.terrain, d.horse, RIDE_DROP_HORSE, c, d.near, false, !this.body);
+        // (its whole shape out of it as it turns: a lance's ends, a shield's
+        // edges)
+        this.itemShape(d, h.quaternion, c);
+        if (itemOutOfHorse(p, s, this.battle.terrain, d.shapeHorse, ITEM_CLEAR, d.pts, d.segs, d.nearShape, ITEM_SHIFT, false, !this.body)) c.set(c.x + ITEM_SHIFT.x, c.y + ITEM_SHIFT.y, c.z + ITEM_SHIFT.z);
+        // (pushed no faster than ITEM_SLIDE m/s: where the way out turns
+        // over all the same, it slides there)
+        const k = c.sub(was).length();
+        if (k > ITEM_SLIDE * dt) c.multiplyScalar((ITEM_SLIDE * dt) / k);
+        c.add(was);
+        d.off.copy(c).sub(way);
+      }
       h.position.copy(d.centre).applyQuaternion(h.quaternion).negate().add(c);
       if (!d.end) {
         h.updateMatrix();

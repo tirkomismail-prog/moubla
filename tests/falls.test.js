@@ -8,8 +8,10 @@
 // under him, his own fall time and pos along the path, the realistic body
 // and the procedural one from the saddle (no jump, the horse kept out of,
 // the legs smooth, nothing in the ground; the procedural one at every speed
-// and on a slope), his things flying with him and lying by him off a dead
-// horse, the horse killed under him, a rider on his side on the side he fell
+// and on a slope; leaning out at once, never upside down nor a leg straight
+// up as he rolls onto his side), his things flying with him and lying by
+// him off a dead horse, the long ones' whole length out of the horse and its
+// legs, the horse killed under him, a rider on his side on the side he fell
 // to, men on foot as they were, and where the dead lie the same whatever is
 // posed, on either preset and at any frame rate.
 import { test } from 'node:test';
@@ -22,7 +24,7 @@ import { Agent } from '../src/battle/agent.js';
 import { Battle } from '../src/battle/battle.js';
 import { stature } from '../src/battle/stature.js';
 import { FALL, KIND, LIFT, SEARCH, fallPlan, planSaddleFall, pathAt, groundAt, horseWay, horseClear, inDeadHorse, overHorse, overLift, headOf, HORSE_BACK, shape, finish } from '../src/battle/falls.js';
-import { horseParts, horsePartsPosed, horseRule, limbsOf, pairGaps } from '../src/battle/gauge.js';
+import { horseParts, horsePartsPosed, horseRule, limbsOf, pairGaps, segSeg } from '../src/battle/gauge.js';
 import { LIE } from '../src/battle/character.js';
 
 // (which ways of lying are on a side: their roll an array, character.js LIE)
@@ -394,6 +396,106 @@ test('his feet leave the stirrups with him (not held where they were in the worl
   }
 });
 
+// his trunk's top (the realistic neck bone, the procedural neck) and a
+// hip (the thigh bone, the procedural leg's root) in the world
+function neckOf(a) {
+  if (a.body) return new THREE.Vector3().setFromMatrixPosition(a.body.bones.neck_01.matrixWorld).applyMatrix4(a.body.object.matrixWorld);
+  return new THREE.Vector3().setFromMatrixPosition(a.rig.neck.matrixWorld);
+}
+function hipOf(a, s) {
+  if (a.body) return new THREE.Vector3().setFromMatrixPosition(a.body.bones[`thigh_${s}`].matrixWorld).applyMatrix4(a.body.object.matrixWorld);
+  return new THREE.Vector3().setFromMatrixPosition((s === 'l' ? a.rig.legL : a.rig.legR).matrixWorld);
+}
+// (how far the way from p to q rises over the level, degrees)
+const rise = (p, q) => (Math.asin(Math.max(-1, Math.min(1, (q.y - p.y) / p.distanceTo(q)))) * 180) / Math.PI;
+
+test('a rider killed in the saddle topples over to his side from the first frames and comes down on it, never upside down: his trunk (pelvis to neck) leaning out 10° from the upright by 0.1 s and 24° by 0.2 s, never more than 30° head down; neither leg (hip to foot) more than 70° over the level (where it has to go up over the horse) nor a foot more than 40° over his head (477865f: the far leg straight up over him as he rolled onto his side), nor more than 0.3 m over it for over 0.35 s, 0.125 s of that once his pelvis is down (the lowest preset\'s far leg held up as he lay: 0.4 s, 0.17 s); on both presets, on flat ground and a 13° slope', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  const g = Math.tan((13 * Math.PI) / 180);
+  for (const standard of [true, false]) {
+    seeded(46414, () => {
+      for (const [v, from, slope] of [[0, 'left', null], [3, 'behind', null], [7, 'right', 0.4], [12, 'left', null], [12, 'ahead', null], [14, 'behind', 2.6], [9, 'right', 4.3]]) {
+        const h = slope == null ? () => 0 : (x, z) => g * (x * Math.sin(slope) + z * Math.cos(slope));
+        const battle = stubBattle(standard, h);
+        const a = mount(battle, 0, -v * 0.2, 0.3, v);
+        a.pos.y = h(a.pos.x, a.pos.z);
+        ride(battle, a, v);
+        const fx = Math.sin(0.3);
+        const fz = Math.cos(0.3);
+        const way = { ahead: [fx, fz], behind: [-fx, -fz], left: [fz, -fx], right: [-fz, fx] }[from];
+        a.die(foe(battle, a, way), 'cut');
+        const p = a.fallPlan;
+        const name = `${standard ? 'medium' : 'lowest'} ${v} m/s from ${from}${slope == null ? '' : ' on a slope'}`;
+        const tilt = {};
+        // (how long a foot is more than 0.3 m over his head, s: in all, and
+        // once his pelvis is down, 0.25 m over the ground)
+        let over = 0;
+        let lying = 0;
+        follow(battle, a, Math.ceil(p.time / DT) + 2, (f, t) => {
+          const pelvis = pointOf(a, 'pelvis');
+          const neck = neckOf(a);
+          const head = pointOf(a, 'head');
+          assert.ok(rise(pelvis, neck) >= -30, `${name}: head down ${rise(pelvis, neck)}° at ${t}`);
+          for (const s of ['l', 'r']) {
+            const foot = pointOf(a, `foot_${s}`);
+            assert.ok(rise(hipOf(a, s), foot) <= 70, `${name}: leg ${s} up ${rise(hipOf(a, s), foot)}° at ${t}`);
+            assert.ok(rise(head, foot) <= 40, `${name}: foot ${s} ${rise(head, foot)}° over his head at ${t}`);
+          }
+          if (Math.max(pointOf(a, 'foot_l').y, pointOf(a, 'foot_r').y) - head.y > 0.3) {
+            over += DT;
+            if (pelvis.y - battle.terrain.heightAt(pelvis.x, pelvis.z) < 0.25) lying += DT;
+          }
+          for (const at of [0.1, 0.2]) if (Math.abs(t - at) < DT / 2) tilt[at] = 90 - rise(pelvis, neck);
+        });
+        assert.ok(tilt[0.1] >= 10 && tilt[0.2] >= 24, `${name}: leaning out ${tilt[0.1]}° at 0.1 s, ${tilt[0.2]}° at 0.2 s`);
+        assert.ok(over <= 0.35 + 1e-9 && lying <= 0.125 + 1e-9, `${name}: a foot over his head ${over} s, ${lying} s of it lying`);
+        battle.scene.remove(a.rig.root);
+      }
+    });
+  }
+});
+
+// (a leg's pieces: the realistic body's thigh, calf and foot, the procedural
+// one's thigh and shin; gauge.js limbsOf)
+const legsOf = (a) => limbsOf(a).filter((l) => /^(thigh|calf|foot|shin)/.test(l.name));
+
+test('his legs go round the horse that runs on from under him, not into it (SkinnedHuman.legOut, Agent.lowOut: each turned out about its hip): a piece of a leg apart from the horse in the saddle never in it, one in it never deeper and out by 0.15 s, while he is in the air; where his far leg comes over the croup of a horse riding up a 13° slope, blows from behind and his right (the first part 2: a foot 10 cm into it on the medium preset), on both presets', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  const g = Math.tan((13 * Math.PI) / 180);
+  const h = (x, z) => g * (x * Math.sin(0.4) + z * Math.cos(0.4));
+  for (const [standard, v, from, id] of [[true, 6.5, 'right', 4321], [true, 8, 'right', 4324], [true, 8, 'behind', 4321], [false, 8, 'right', 4321], [false, 8, 'right', 4324], [false, 8, 'behind', 4324]]) {
+    seeded(46432, () => {
+      const battle = stubBattle(standard, h);
+      const a = mount(battle, 0, -v * 0.2, 0.3, v);
+      // (his id: the side he falls to from a blow from behind, how he lies;
+      // the horse's stride as he dies, whatever the shared stream drew for
+      // its looks: three.js draws it for each new geometry's id)
+      a.id = id;
+      if (a.horse.rig.skinned) a.horse.rig.cycle = 0;
+      else a.horse.phase = 0;
+      a.pos.y = h(a.pos.x, a.pos.z);
+      ride(battle, a, v);
+      const fx = Math.sin(0.3);
+      const fz = Math.cos(0.3);
+      const way = { behind: [-fx, -fz], right: [-fz, fx] }[from];
+      const k = foe(battle, a, way);
+      k.id = id + 1000;
+      const horse = a.horse;
+      const pairs = pairGaps(legsOf(a), horsePartsPosed(horse));
+      a.die(k, 'cut');
+      const p = a.fallPlan;
+      const name = `${standard ? 'medium' : 'lowest'} ${v} m/s from ${from}`;
+      const rule = { into: -Infinity, deeper: -Infinity, late: -Infinity };
+      follow(battle, a, Math.ceil(p.air / DT), (f, t) => {
+        if (t <= p.air) horseRule(pairs, pairGaps(legsOf(a), horsePartsPosed(horse)), t, rule);
+      });
+      assert.ok(rule.into <= 0, `${name}: a leg into the horse by ${rule.into}`);
+      assert.ok(rule.deeper <= 0 && rule.late <= 0, `${name}: a leg deeper in it by ${rule.deeper}, still in it after 0.15 s by ${rule.late}`);
+      battle.scene.remove(a.rig.root);
+    });
+  }
+});
+
 test('his own fall time, and men on foot\'s 0.8 s as they were: fallT the sum of the steps over it, pos where the path ends', () => {
   seeded(46413, () => {
     const battle = stubBattle(false);
@@ -570,6 +672,134 @@ test('the bench army\'s riders (a knight with his lance and shield, a horse arch
         assert.ok(deeper <= 0.005, `${name}: a thing ${deeper} m deeper in the horse than as he let go`);
         battle.scene.remove(a.rig.root);
       }
+    });
+  }
+});
+
+// The legs of a horse as they are posed (the realistic horse's bones: each
+// from its elbow or stifle to its knee or hock and on to the hoof; the
+// procedural horse's as models.js horseLegGeo shapes them), as capsules.
+function horseLegs(h) {
+  const rig = h.rig;
+  rig.root.updateMatrixWorld(true);
+  const out = [];
+  const v = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+  if (rig.skinned) {
+    for (const n of ['front_l', 'front_r', 'hind_l', 'hind_r']) {
+      const knee = v().setFromMatrixPosition(rig.bones[`${n}_3`].matrixWorld);
+      out.push({ a: v().setFromMatrixPosition(rig.bones[`${n}_2`].matrixWorld), b: knee, r: 0.07 });
+      out.push({ a: knee, b: v(0, 1, 0).transformDirection(rig.bones[`${n}_3`].matrixWorld).multiplyScalar(0.48).add(knee), r: 0.06 });
+    }
+  } else {
+    rig.legs.forEach((l, i) => {
+      const [up, low] = i < 2 ? [[[0, 0.05, 0.02], [0, -0.5, 0], 0.09], [[0, -0.5, 0], [0, -1.05, 0.03], 0.05]] : [[[0, 0.05, -0.02], [0, -0.48, -0.1], 0.1], [[0, -0.48, -0.1], [0, -1.05, 0], 0.06]];
+      for (const [a, b, r] of [up, low]) out.push({ a: v(...a).applyMatrix4(l.matrixWorld), b: v(...b).applyMatrix4(l.matrixWorld), r });
+    });
+  }
+  return out;
+}
+
+test('the long things he lets fall (a lance, a bow, a sword over 1 m) keep their whole length out of the horse he fell from, its body and its legs, no deeper in it than as he let go (477865f kept only their middles out: a lance through its hind legs); on both presets', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  const KNIGHT = { weapons: ['lance', 'sword_fine'], shield: 'shield_heater', armor: 'plate', helmet: null, horse: 'destrier' };
+  const ARCHER = { weapons: ['bow_short', 'sabre'], shield: 'shield_steppe', armor: 'lamellar', helmet: null, horse: 'steppe_horse' };
+  const SWORD = undefined;
+  // (a thing's length: its box's longest side through its centre)
+  const lengthOf = (d) => {
+    const size = d.box.getSize(new THREE.Vector3());
+    const k = size.x >= size.y && size.x >= size.z ? 'x' : size.y >= size.z ? 'y' : 'z';
+    if (size[k] <= 1) return null;
+    const half = new THREE.Vector3().setComponent('xyz'.indexOf(k), size[k] / 2);
+    const at = (q) => q.applyQuaternion(d.h.quaternion).add(d.h.position);
+    return { a: at(d.centre.clone().sub(half)), b: at(d.centre.clone().add(half)), r: 0.02 };
+  };
+  for (const standard of [true, false]) {
+    seeded(46424, () => {
+      for (const [loadout, v, from] of [[KNIGHT, 11, 'left'], [KNIGHT, 13, 'ahead'], [ARCHER, 12, 'right'], [SWORD, 0, 'left'], [SWORD, 3, 'behind'], [SWORD, 6, 'right']]) {
+        const battle = stubBattle(standard);
+        const a = mount(battle, 0, 0, 0.9, v, 1, loadout);
+        a.id = 4240 + v;
+        ride(battle, a, v);
+        const fx = Math.sin(0.9);
+        const fz = Math.cos(0.9);
+        const way = { ahead: [fx, fz], behind: [-fx, -fz], left: [fz, -fx], right: [-fz, fx] }[from];
+        a.die(foe(battle, a, way), 'cut');
+        const p = a.fallPlan;
+        const h = a.horse || battle.looseHorses[0];
+        const name = `${standard ? 'medium' : 'lowest'} ${loadout ? loadout.weapons[0] : 'sword'} ${v} m/s from ${from}`;
+        let start = null;
+        let deeper = -Infinity;
+        let long = 0;
+        follow(battle, a, Math.ceil(p.time / DT) + 2, () => {
+          const parts = horsePartsPosed(h).concat(horseLegs(h));
+          const gaps = a.drops.list.map(lengthOf).filter(Boolean).map((q) => parts.map((c) => segSeg(q.a, q.b, c.a, c.b).d - q.r - c.r));
+          long = gaps.length;
+          if (!start) start = gaps;
+          else for (let i = 0; i < gaps.length; i++) for (let j = 0; j < gaps[i].length; j++) deeper = Math.max(deeper, Math.min(0, start[i][j]) - gaps[i][j]);
+        });
+        assert.ok(long > 0, `${name}: nothing long let fall`);
+        assert.ok(deeper <= 0.01, `${name}: a long thing ${deeper} m deeper in the horse than as he let go`);
+        battle.scene.remove(a.rig.root);
+      }
+    });
+  }
+});
+
+test('the whole of every thing he lets fall, a shield\'s edges as well as a lance\'s length, no deeper in the horse he fell from (its body and its legs as they are posed) than as he let go, and none jumping (its middle no more than 0.35 m in a 60 Hz frame); blows from his left (the first part 2: his shield\'s edge 13 to 28 cm into the croup and barrel), behind and his right, on flat ground and a 13° slope; on both presets', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  const g = Math.tan((13 * Math.PI) / 180);
+  const KNIGHT = { weapons: ['lance', 'sword_fine'], shield: 'shield_heater', armor: 'plate', helmet: null, horse: 'destrier' };
+  const SWORD = undefined;
+  // (a thing's box, its twelve edges, as it is drawn)
+  const EDGES = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+  const edgesOf = (d) => {
+    const m = new THREE.Matrix4().compose(d.h.position, d.h.quaternion, d.h.scale);
+    const { min, max } = d.box;
+    const c = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => new THREE.Vector3(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).applyMatrix4(m));
+    return EDGES.map(([i, j]) => [c[i], c[j]]);
+  };
+  for (const [standard, loadout, v, from, slope] of [
+    [true, SWORD, 6, 'left', false], [true, SWORD, 3, 'left', true], [true, KNIGHT, 12, 'behind', true], [true, KNIGHT, 9, 'right', false],
+    [false, SWORD, 3, 'left', false], [false, KNIGHT, 9, 'left', true], [false, SWORD, 12, 'behind', true], [false, KNIGHT, 3, 'behind', false],
+  ]) {
+    seeded(46425, () => {
+      const h = slope ? (x, z) => g * (x * Math.sin(0.4) + z * Math.cos(0.4)) : () => 0;
+      const battle = stubBattle(standard, h);
+      const a = mount(battle, 0, 0, 0.9, v, 1, loadout);
+      // (his id and the horse's stride as he dies, whatever the shared
+      // stream drew before: the legs' test)
+      a.id = 4250 + v;
+      if (a.horse.rig.skinned) a.horse.rig.cycle = 0;
+      else a.horse.phase = 0;
+      a.pos.y = h(a.pos.x, a.pos.z);
+      ride(battle, a, v);
+      const fx = Math.sin(0.9);
+      const fz = Math.cos(0.9);
+      const way = { behind: [-fx, -fz], left: [fz, -fx], right: [-fz, fx] }[from];
+      const k = foe(battle, a, way);
+      k.id = a.id + 1000;
+      a.die(k, 'cut');
+      const p = a.fallPlan;
+      const horse = a.horse || battle.looseHorses[0];
+      const name = `${standard ? 'medium' : 'lowest'} ${loadout ? 'lance and shield' : 'sword and shield'} ${v} m/s from his ${from}${slope ? ' on the slope' : ''}`;
+      let start = null;
+      let deeper = -Infinity;
+      let jump = 0;
+      let was = null;
+      follow(battle, a, Math.ceil(p.time / DT) + 2, () => {
+        const parts = horsePartsPosed(horse).concat(horseLegs(horse));
+        const list = a.drops.list;
+        const gaps = list.map((d) => parts.map((c) => Math.min(...edgesOf(d).map(([q0, q1]) => segSeg(q0, q1, c.a, c.b).d)) - c.r));
+        const at = list.map((d) => d.centre.clone().applyQuaternion(d.h.quaternion).add(d.h.position));
+        if (was) for (let i = 0; i < at.length; i++) jump = Math.max(jump, at[i].distanceTo(was[i]));
+        was = at;
+        if (!start) start = gaps;
+        else for (let i = 0; i < gaps.length; i++) for (let j = 0; j < gaps[i].length; j++) deeper = Math.max(deeper, Math.min(0, start[i][j]) - gaps[i][j]);
+      });
+      assert.ok(a.drops.list.length >= 2, `${name}: ${a.drops.list.length} things let fall`);
+      assert.ok(deeper <= 0.01, `${name}: a thing ${deeper} m deeper in the horse than as he let go`);
+      assert.ok(jump <= 0.35, `${name}: a thing's middle ${jump} m in a frame`);
+      battle.scene.remove(a.rig.root);
     });
   }
 });

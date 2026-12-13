@@ -38,8 +38,11 @@
 // - over the horse (overHorse, overLift: a pose's matter, the path stays as
 //   planned): a body thrown up over the back of the horse that runs on from
 //   under him as it is drawn, as fast as keeps his pelvis, elbows and hands
-//   (and the procedural body's far knee) out of it; the things he let fall
-//   kept out of the horse's body as they fall with him (outOfHorse).
+//   (and the procedural body's far knee) out of it; his legs turned up out
+//   of it as they go over its back (legOutOfHorse), and level again once it
+//   is out of their reach (legReach); the things he let fall kept out of
+//   the horse's body as they fall with him (outOfHorse), the long ones'
+//   whole length out of it and its legs (itemOutOfHorse).
 //
 // Agent.die plans the fall (planSaddleFall), Agent.integrate moves his pos
 // along it (groundAt: the ground under his pelvis), the pose follows it
@@ -969,6 +972,11 @@ export const LOW_ITEM_HORSE = [
   [0.18, 1.2, 0.63, 0.18, 0.6, 0.6, 0.09],
   [-0.18, 1.2, 0.63, -0.18, 0.6, 0.6, 0.09],
 ];
+// (and, for a long thing's length, where their legs go at a gallop: a
+// capsule along the horse under its body, as wide as its legs swing out;
+// and the procedural horse's neck and head, gauge.js LOW_HORSE_PARTS)
+export const ITEM_LEGS = [[0, 0.5, -1.3, 0, 0.5, 0.9, 0.5]];
+export const LOW_ITEM_LEGS = [[0, 0.5, -1.2, 0, 0.5, 1.0, 0.5], [0, 1.42, 0.68, 0, 1.72, 0.9, 0.17], [0, 1.72, 0.9, 0, 2.02, 1.12, 0.12], [0, 2.07, 1.16, 0, 1.9, 1.58, 0.09]];
 const HV = { x: 0, y: 0, z: 0 };
 
 // Where a thing he let fall is kept, t s into his fall, out of the horse he
@@ -981,8 +989,186 @@ const HV = { x: 0, y: 0, z: 0 };
 // horse, Battle.updateHorses: never pitched; falling over at FALL_RATE a
 // second, its root down LOW_DEAD[0] m and its body [1] m in it.)
 export function outOfHorse(p, t, terrain, parts, clear, v, at0, first = false, low = false) {
-  const lx = p.fz;
-  const lz = -p.fx;
+  horseFrame(p, t, terrain, low);
+  toHorse(p, v.x, v.y, v.z, HP);
+  let x = HP.x;
+  let y = HP.y;
+  let z = HP.z;
+  let moved = false;
+  for (let j = 0; j < parts.length; j++) {
+    const c = parts[j];
+    const d = segDist(x, y, z, c);
+    if (first) at0[j] = d;
+    const r = Math.min(c[6] + clear, at0[j]);
+    if (d >= r || d < 1e-9) continue;
+    // (out along the way from its axis)
+    const k = r / d;
+    const px = x - HV.x;
+    const py = y - HV.y;
+    const pz = z - HV.z;
+    x = HV.x + px * k;
+    y = HV.y + py * k;
+    z = HV.z + pz * k;
+    moved = true;
+  }
+  if (!moved) return v;
+  return fromHorse(p, x, y, z, v);
+}
+
+// A thing he let fall, t s into his fall, its whole shape kept out of the
+// horse he fell from as horseFrame left it: its `n` segments (`pts`: each
+// one's two ends, x, y, z each, the world's: a long thing's length, a flat
+// one's edges, Agent.dropItems) moved together out of each of `parts` to
+// `clear` m off it, or no deeper in it than as he let go (`at0`: each
+// segment's distance from each part then, filled when `first`): straight
+// out from the axis of the part it is deepest in, a flat one's through its
+// middle, as outOfHorse moves the middle (the way out from its deepest edge
+// would turn over from one edge to the next), a long one's (one segment)
+// through the nearest point of its length; but at least ITEM_ROLL of the
+// way to the side his path takes him to: off the horse's back to that
+// side, as he goes, not carried along on it, and never pushed back over to
+// its far side as its middle passes over an axis; and so out of the room
+// under the horse where its legs go too (ITEM_LEGS, among `parts`:
+// Agent.dropItems; a push only to the side out of it was a shove of half a
+// metre at once for a thing coming down on it from above, behind the
+// croup).
+// Into `out` the way it was moved (the world's); whether it was.
+// (outOfHorse keeps only a thing's middle out of the horse: a lance's ends
+// would go through its legs, a shield's edge into its croup.)
+const IP = new Float64Array(6 * 4);
+export function itemOutOfHorse(p, t, terrain, parts, clear, pts, n, at0, out, first = false, low = false) {
+  horseFrame(p, t, terrain, low);
+  let x0 = Infinity;
+  let x1 = -Infinity;
+  let z0 = Infinity;
+  let z1 = -Infinity;
+  for (let i = 0; i < 2 * n; i++) {
+    toHorse(p, pts[3 * i], pts[3 * i + 1], pts[3 * i + 2], HP);
+    IP[3 * i] = HP.x;
+    IP[3 * i + 1] = HP.y;
+    IP[3 * i + 2] = HP.z;
+    x0 = Math.min(x0, HP.x);
+    x1 = Math.max(x1, HP.x);
+    z0 = Math.min(z0, HP.z);
+    z1 = Math.max(z1, HP.z);
+  }
+  const np = parts.length;
+  if (first) {
+    for (let i = 0; i < n; i++) for (let j = 0; j < np; j++) at0[np * i + j] = segSegDist(IP[6 * i], IP[6 * i + 1], IP[6 * i + 2], IP[6 * i + 3], IP[6 * i + 4], IP[6 * i + 5], parts[j]);
+    return false;
+  }
+  // (none if the whole of it is far off the horse: ITEM_FAR m to its side,
+  // behind or ahead of its middle)
+  if (x0 > ITEM_FAR[0] || x1 < -ITEM_FAR[0] || z1 < -ITEM_FAR[1] || z0 > ITEM_FAR[2]) return false;
+  // (in a few steps; its middle)
+  const side = p.side;
+  let mx = 0;
+  let my = 0;
+  let mz = 0;
+  for (let i = 0; i < 2 * n; i++) {
+    mx += IP[3 * i];
+    my += IP[3 * i + 1];
+    mz += IP[3 * i + 2];
+  }
+  mx /= 2 * n;
+  my /= 2 * n;
+  mz /= 2 * n;
+  // (how far its farthest end or corner is from its middle: a part farther
+  // than that, its radius and `clear` from the middle is off all of it)
+  let reach = 0;
+  for (let i = 0; i < 2 * n; i++) reach = Math.max(reach, Math.hypot(IP[3 * i] - mx, IP[3 * i + 1] - my, IP[3 * i + 2] - mz));
+  let sx = 0;
+  let sy = 0;
+  let sz = 0;
+  for (let it = 0; it < ITEM_STEPS; it++) {
+    let need = 0;
+    let deep = -1;
+    // (a long one's way out: from the part's axis through the nearest point
+    // of its length, not its middle, a metre or two off along it)
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    for (let j = 0; j < np; j++) {
+      const c = parts[j];
+      if (segDist(mx + sx, my + sy, mz + sz, c) >= c[6] + clear + reach) continue;
+      for (let i = 0; i < n; i++) {
+        const a = 6 * i;
+        const d = segSegDist(IP[a] + sx, IP[a + 1] + sy, IP[a + 2] + sz, IP[a + 3] + sx, IP[a + 4] + sy, IP[a + 5] + sz, c);
+        const r = Math.min(c[6] + clear, at0[np * i + j]);
+        if (r - d > need) {
+          need = r - d;
+          deep = j;
+          const e = n === 1 && d > 1e-6 ? 1 / d : 0;
+          cx = (SG.px - SG.qx) * e;
+          cy = (SG.py - SG.qy) * e;
+          cz = (SG.pz - SG.qz) * e;
+        }
+      }
+    }
+    if (need <= ITEM_DEEP) break;
+    const l = segDist(mx + sx, my + sy, mz + sz, parts[deep]);
+    let nx = 0;
+    let ny = 1;
+    let nz = 0;
+    if (cx || cy || cz) {
+      nx = cx;
+      ny = cy;
+      nz = cz;
+    } else if (l > 1e-9) {
+      nx = (mx + sx - HV.x) / l;
+      ny = (my + sy - HV.y) / l;
+      nz = (mz + sz - HV.z) / l;
+    }
+    // (at least ITEM_ROLL of it to his side, the rest as it was)
+    if (side * nx < ITEM_ROLL) {
+      const q = Math.hypot(ny, nz);
+      const w = Math.sqrt(1 - ITEM_ROLL * ITEM_ROLL);
+      nx = side * ITEM_ROLL;
+      if (q > 1e-9) {
+        ny = (ny / q) * w;
+        nz = (nz / q) * w;
+      } else {
+        ny = w;
+        nz = 0;
+      }
+    }
+    const step = Math.min(need, ITEM_STEP_MOST);
+    sx += nx * step;
+    sy += ny * step;
+    sz += nz * step;
+  }
+  if (!sx && !sy && !sz) return false;
+  fromHorse(p, sx, sy, sz, out);
+  fromHorse(p, 0, 0, 0, HP);
+  out.x -= HP.x;
+  out.y -= HP.y;
+  out.z -= HP.z;
+  return true;
+}
+// (itemOutOfHorse: moved out in up to ITEM_STEPS steps of at most
+// ITEM_STEP_MOST m, none for less than ITEM_DEEP m; at least ITEM_ROLL of
+// each step to his side (the sine of its least angle off the upright plane
+// along the horse: 30°); up to 4 segments a thing, IP)
+const ITEM_STEPS = 4;
+const ITEM_FAR = [1.2, 2.1, 1.9];
+const ITEM_STEP_MOST = 0.3;
+const ITEM_ROLL = 0.5;
+const ITEM_DEEP = 1e-4;
+
+// The horse he fell from t s into his fall, as outOfHorse has it (into HT:
+// its place, its roll onto its side as it falls dead, its pitch to the
+// ground as it runs on, how far its body has sunk).
+// (worked out once for a plan, a time and a horse: the same again at once
+// for his legs and each thing he let fall. Keyed by the plan alone, every
+// field of it a number and one to a soldier, so on one battle's ground: no
+// terrain kept here past its battle)
+const HT = { ox: 0, oy: 0, oz: 0, ca: 1, sa: 0, cp: 1, sp: 0, sunk: 0, p: null, t: NaN, low: false };
+const HP = { x: 0, y: 0, z: 0 };
+export function horseFrame(p, t, terrain, low = false) {
+  if (HT.p === p && HT.t === t && HT.low === low) return;
+  HT.p = p;
+  HT.t = t;
+  HT.low = low;
   let ox = p.hx;
   let oz = p.hz;
   let oy;
@@ -1010,54 +1196,280 @@ export function outOfHorse(p, t, terrain, parts, clear, v, at0, first = false, l
       sp = Math.sin(pitch);
     }
   }
-  // (into its frame as horseClear: its left, up and ahead)
-  const rx = v.x - ox;
-  const ry = v.y - oy;
-  const rz = v.z - oz;
-  const x1 = rx * lx + rz * lz;
+  HT.ox = ox;
+  HT.oy = oy;
+  HT.oz = oz;
+  HT.ca = ca;
+  HT.sa = sa;
+  HT.cp = cp;
+  HT.sp = sp;
+  HT.sunk = sunk;
+}
+
+// (a point of the world into the horse's frame as horseFrame left it, as
+// horseClear has it: its left, up and ahead; and back)
+function toHorse(p, vx, vy, vz, out) {
+  const rx = vx - HT.ox;
+  const ry = vy - HT.oy;
+  const rz = vz - HT.oz;
+  const x1 = rx * p.fz - rz * p.fx;
   const z1 = rx * p.fx + rz * p.fz;
-  let x = x1 * ca + ry * sa;
-  let y = -x1 * sa + ry * ca + sunk;
-  let z = z1;
+  out.x = x1 * HT.ca + ry * HT.sa;
+  out.y = -x1 * HT.sa + ry * HT.ca + HT.sunk;
+  out.z = z1;
+  if (!p.dead) {
+    const yy = out.y - HIPS[0];
+    const zz = out.z - HIPS[1];
+    out.y = HIPS[0] + yy * HT.cp + zz * HT.sp;
+    out.z = HIPS[1] - yy * HT.sp + zz * HT.cp;
+  }
+  return out;
+}
+function fromHorse(p, x, y, z, out) {
   if (!p.dead) {
     const yy = y - HIPS[0];
     const zz = z - HIPS[1];
-    y = HIPS[0] + yy * cp + zz * sp;
-    z = HIPS[1] - yy * sp + zz * cp;
+    y = HIPS[0] + yy * HT.cp - zz * HT.sp;
+    z = HIPS[1] + yy * HT.sp + zz * HT.cp;
   }
+  y -= HT.sunk;
+  const bx = x * HT.ca - y * HT.sa;
+  const by = x * HT.sa + y * HT.ca;
+  out.x = HT.ox + p.fz * bx + p.fx * z;
+  out.y = HT.oy + by;
+  out.z = HT.oz - p.fx * bx + p.fz * z;
+  return out;
+}
+
+// (the nearest points of the segment a-b (x, y, z each) and the segment c
+// ([ax, ay, az, bx, by, bz]): into SG, and their distance)
+const SG = { px: 0, py: 0, pz: 0, qx: 0, qy: 0, qz: 0 };
+function segSegDist(ax, ay, az, bx, by, bz, c) {
+  const d1x = bx - ax;
+  const d1y = by - ay;
+  const d1z = bz - az;
+  const d2x = c[3] - c[0];
+  const d2y = c[4] - c[1];
+  const d2z = c[5] - c[2];
+  const rx = ax - c[0];
+  const ry = ay - c[1];
+  const rz = az - c[2];
+  const a = d1x * d1x + d1y * d1y + d1z * d1z;
+  const e = d2x * d2x + d2y * d2y + d2z * d2z;
+  const f = d2x * rx + d2y * ry + d2z * rz;
+  let s;
+  let u;
+  if (a < 1e-12) {
+    s = 0;
+    u = e < 1e-12 ? 0 : Math.min(1, Math.max(0, f / e));
+  } else {
+    const cc = d1x * rx + d1y * ry + d1z * rz;
+    if (e < 1e-12) {
+      u = 0;
+      s = Math.min(1, Math.max(0, -cc / a));
+    } else {
+      const b = d1x * d2x + d1y * d2y + d1z * d2z;
+      const den = a * e - b * b;
+      s = den > 1e-12 ? Math.min(1, Math.max(0, (b * f - cc * e) / den)) : 0;
+      u = (b * s + f) / e;
+      if (u < 0) {
+        u = 0;
+        s = Math.min(1, Math.max(0, -cc / a));
+      } else if (u > 1) {
+        u = 1;
+        s = Math.min(1, Math.max(0, (b - cc) / a));
+      }
+    }
+  }
+  SG.px = ax + d1x * s;
+  SG.py = ay + d1y * s;
+  SG.pz = az + d1z * s;
+  SG.qx = c[0] + d2x * u;
+  SG.qy = c[1] + d2y * u;
+  SG.qz = c[2] + d2z * u;
+  const ex = SG.px - SG.qx;
+  const ey = SG.py - SG.qy;
+  const ez = SG.pz - SG.qz;
+  return Math.sqrt(ex * ex + ey * ey + ez * ez);
+}
+
+// A leg of a body falling from the saddle, t s into his fall, kept out of
+// the horse he fell from as horseFrame left it (a pose's matter: the
+// realistic body's SkinnedHuman.rideOff, the procedural one's
+// Agent.lowRideLegs): `pts` its hip, then the points along it (x, y, z each,
+// the world's: `n` of them), turned about the hip (in place) as far as
+// keeps each piece of it between them `clear` m off each of `parts`
+// (ITEM_HORSE, LOW_ITEM_HORSE), or no deeper in it than it was the first
+// time it was looked at (`at0`, NaN until then: as he left the saddle) for
+// HORSE_OUT s (by then the leg has gone round the horse as he left it),
+// that allowance gone by twice that. Whether it was turned. Only for a hip
+// within the leg's reach of the horse (legNearHorse, the caller's: never
+// off a horse killed under him, which falls away from him from under his
+// legs, and its rig jumps as it dies, horse.js fall: step 5's). (The leg
+// turns up out of the horse: he rolls over to his side with it level, not
+// straight up as it would go over the horse's back unless the horse is
+// there: Agent.rideRoot.)
+const LP = new Float64Array(3 * 4);
+export function legOutOfHorse(p, t, parts, clear, pts, n, at0) {
+  for (let i = 0; i < n; i++) {
+    toHorse(p, pts[3 * i], pts[3 * i + 1], pts[3 * i + 2], HP);
+    LP[3 * i] = HP.x;
+    LP[3 * i + 1] = HP.y;
+    LP[3 * i + 2] = HP.z;
+  }
+  const hx = LP[0];
+  const hy = LP[1];
+  const hz = LP[2];
+  // (the leg's length: a part farther from its hip than that is out of it)
+  let reach = 0;
+  for (let i = 1; i < n; i++) reach += Math.hypot(LP[3 * i] - LP[3 * i - 3], LP[3 * i + 1] - LP[3 * i - 2], LP[3 * i + 2] - LP[3 * i - 1]);
+  const grow = smooth(HORSE_OUT, 2 * HORSE_OUT, t);
   let moved = false;
-  for (let j = 0; j < parts.length; j++) {
-    const c = parts[j];
-    const d = segDist(x, y, z, c);
-    if (first) at0[j] = d;
-    const r = Math.min(c[6] + clear, at0[j]);
-    if (d >= r || d < 1e-9) continue;
-    // (out along the way from its axis)
-    const k = r / d;
-    const px = x - HV.x;
-    const py = y - HV.y;
-    const pz = z - HV.z;
-    x = HV.x + px * k;
-    y = HV.y + py * k;
-    z = HV.z + pz * k;
+  for (let it = 0; it < LEG_STEPS; it++) {
+    let worst = LEG_DEEP;
+    let wx = 0;
+    let wy = 0;
+    let wz = 0;
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    for (let j = 0; j < parts.length; j++) {
+      const c = parts[j];
+      if (it === 0 && segDist(hx, hy, hz, c) - c[6] - clear > reach) {
+        // (out of the leg's reach: as far from it as when first looked at)
+        for (let i = 1; i < n; i++) if (Number.isNaN(at0[(n - 1) * j + i - 1])) at0[(n - 1) * j + i - 1] = Infinity;
+        continue;
+      }
+      for (let i = 1; i < n; i++) {
+        const a = 3 * (i - 1);
+        const b = 3 * i;
+        const d = segSegDist(LP[a], LP[a + 1], LP[a + 2], LP[b], LP[b + 1], LP[b + 2], c);
+        const k = (n - 1) * j + i - 1;
+        if (Number.isNaN(at0[k])) at0[k] = d;
+        const full = c[6] + clear;
+        const r = at0[k] >= full ? full : at0[k] + (full - at0[k]) * grow;
+        if (r - d > worst) {
+          worst = r - d;
+          wx = SG.px;
+          wy = SG.py;
+          wz = SG.pz;
+          // (out along the way from its axis, or up)
+          const ex = SG.px - SG.qx;
+          const ey = SG.py - SG.qy;
+          const ez = SG.pz - SG.qz;
+          const l = Math.sqrt(ex * ex + ey * ey + ez * ez);
+          if (l > 1e-6) {
+            nx = ex / l;
+            ny = ey / l;
+            nz = ez / l;
+          } else {
+            nx = 0;
+            ny = 1;
+            nz = 0;
+          }
+        }
+      }
+    }
+    if (worst <= LEG_DEEP) break;
+    // (the point nearest the part moved out by turning the leg about the
+    // hip: square to the leg)
+    const vx = wx - hx;
+    const vy = wy - hy;
+    const vz = wz - hz;
+    const vl = Math.sqrt(vx * vx + vy * vy + vz * vz);
+    if (vl < LEG_NEAR_HIP) break;
+    const dot = (nx * vx + ny * vy + nz * vz) / vl;
+    let ux = nx - (dot * vx) / vl;
+    let uy = ny - (dot * vy) / vl;
+    let uz = nz - (dot * vz) / vl;
+    let ul = Math.sqrt(ux * ux + uy * uy + uz * uz);
+    // (as far as moves it that far out of the part; or, where the way out
+    // runs along the leg, its point in the part as far to the horse's side,
+    // the hip's or the side he falls to, square to the leg)
+    let angle = worst / (vl * ul);
+    if (ul < LEG_SQUARE) {
+      const sx = Math.sign(hx) || p.side;
+      const k = (sx * vx) / vl;
+      ux = sx - (k * vx) / vl;
+      uy = (-k * vy) / vl;
+      uz = (-k * vz) / vl;
+      ul = Math.sqrt(ux * ux + uy * uy + uz * uz);
+      if (ul < LEG_SQUARE) break;
+      angle = worst / vl;
+    }
+    ux /= ul;
+    uy /= ul;
+    uz /= ul;
+    angle = Math.min(LEG_STEP_MOST, angle);
+    // (about the axis v x u, by Rodrigues)
+    let ax = (vy * uz - vz * uy) / vl;
+    let ay = (vz * ux - vx * uz) / vl;
+    let az = (vx * uy - vy * ux) / vl;
+    const al = Math.sqrt(ax * ax + ay * ay + az * az);
+    ax /= al;
+    ay /= al;
+    az /= al;
+    const cs = Math.cos(angle);
+    const sn = Math.sin(angle);
+    for (let i = 1; i < n; i++) {
+      const x = LP[3 * i] - hx;
+      const y = LP[3 * i + 1] - hy;
+      const z = LP[3 * i + 2] - hz;
+      const kd = ax * x + ay * y + az * z;
+      LP[3 * i] = hx + x * cs + (ay * z - az * y) * sn + ax * kd * (1 - cs);
+      LP[3 * i + 1] = hy + y * cs + (az * x - ax * z) * sn + ay * kd * (1 - cs);
+      LP[3 * i + 2] = hz + z * cs + (ax * y - ay * x) * sn + az * kd * (1 - cs);
+    }
     moved = true;
   }
-  if (!moved) return v;
-  // (back to the world)
-  if (!p.dead) {
-    const yy = y - HIPS[0];
-    const zz = z - HIPS[1];
-    y = HIPS[0] + yy * cp - zz * sp;
-    z = HIPS[1] + yy * sp + zz * cp;
+  if (!moved) return false;
+  for (let i = 1; i < n; i++) {
+    fromHorse(p, LP[3 * i], LP[3 * i + 1], LP[3 * i + 2], HP);
+    pts[3 * i] = HP.x;
+    pts[3 * i + 1] = HP.y;
+    pts[3 * i + 2] = HP.z;
   }
-  y -= sunk;
-  const bx = x * ca - y * sa;
-  const by = x * sa + y * ca;
-  v.x = ox + lx * bx + p.fx * z;
-  v.y = oy + by;
-  v.z = oz + lz * bx + p.fz * z;
-  return v;
+  return true;
 }
+// Whether a leg whose hip is at (x, y, z) (the world's) may reach the
+// horse he fell from as horseFrame left it (legOutOfHorse: a horse killed
+// under him, never).
+export function legNearHorse(p, x, y, z) {
+  if (p.dead) return false;
+  toHorse(p, x, y, z, HP);
+  return Math.abs(HP.x) <= LEG_REACH[0] && HP.z >= -LEG_REACH[1] && HP.z <= LEG_REACH[2];
+}
+// How near (1: within a leg's reach, 0: well out of it, smoothly between)
+// the horse he fell from as horseFrame left it is to a hip at (x, y, z)
+// (the world's): a leg of his need go up over it only that much (Agent's
+// lowLevel, SkinnedHuman.keepDown). A horse killed under him none: it falls
+// away from under his legs (legNearHorse), they come down as he does.
+export function legReach(p, x, y, z) {
+  if (p.dead) return 0;
+  toHorse(p, x, y, z, HP);
+  const out = Math.hypot(Math.max(0, Math.abs(HP.x) - LEG_NEAR[0]) / LEG_NEAR[3], Math.max(0, -LEG_NEAR[1] - HP.z, HP.z - LEG_NEAR[2]) / LEG_NEAR[4]);
+  return 1 - smooth(0, 1, out);
+}
+// (legReach: a hip within [0] m to the horse's side and from [1] behind its
+// middle to [2] ahead of it is within a leg's reach of it; [3] m farther to
+// its side, or [4] m farther along it, out of it: the horse running on
+// leaves him faster than he leaves it sideways, and a leg comes down no
+// faster than he flies off it)
+const LEG_NEAR = [1, 1.9, 1.7, 0.6, 2.4];
+// (legOutOfHorse: a hip farther than [0] m to the horse's side, [1] behind
+// its middle or [2] ahead of it is out of a leg's reach of it; the turn in
+// up to LEG_STEPS steps of at most LEG_STEP_MOST rad, none for a piece less
+// than LEG_DEEP m in a part; none either where the point of the leg in it
+// is within LEG_NEAR_HIP m of the hip (turning the leg moves it hardly at
+// all); where the way out of the part runs along the leg (its sine to the
+// leg under LEG_SQUARE: a turn that way would hardly move it), to the
+// horse's side instead)
+const LEG_REACH = [1.5, 2.4, 2.3];
+const LEG_STEPS = 4;
+const LEG_STEP_MOST = 0.5;
+const LEG_DEEP = 1e-4;
+const LEG_NEAR_HIP = 0.05;
+const LEG_SQUARE = 0.2;
 
 // The fall of a rider killed in the saddle, planned (into the plan `p`):
 // `r` { x, z: his horse's place as he dies; yaw, speed: its heading and

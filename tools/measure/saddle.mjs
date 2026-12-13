@@ -39,7 +39,20 @@
 // graphics' legs per 30 Hz frame (rad); the things he let fall (how far from
 // his pelvis in the air, from his body at the end, on a dead horse, in the
 // ground, done; their middles against the horse he fell from: in it, deeper
-// than as he let go, cm); how long Agent.die took and his pose a frame (us). The
+// than as he let go, cm; the long ones', over ITEM_LONG m, whole length, and
+// every one's box, its twelve edges, against the horse's body and its legs,
+// its posed bones; how far a thing's middle moves in a frame, cm, none
+// jumping); his pelvis thrown up over its height in the saddle in the first
+// 0.2 s (cm); how upright he is
+// as he falls, until he lies (his trunk, pelvis to neck, over the level at
+// its lowest and from the upright 0.1, 0.2 and 0.3 s in, and how much of
+// that is out to the side he ends up on; his head's middle over the ground
+// before his pelvis comes down; each leg, hip to foot, over the level at its
+// highest, and the higher foot over it from his head: degrees; how long a
+// foot is more than 0.3 m over his head, in all and once his pelvis is down,
+// s, and a leg's most over the level then; the root's turn to how it lies
+// going back the other way); how long Agent.die took
+// and his pose a frame (us). The
 // horse: the realistic one's parts posed with its back, the procedural one's
 // own shapes (gauge.js horsePartsPosed, LOW_HORSE_PARTS). The gauges are
 // this tree's whatever tree runs (--root: the same instrument before and
@@ -216,6 +229,23 @@ function bone(a, name, out = v3()) {
   return out.fromArray([0, -0.9, 0]).applyMatrix4(leg.matrixWorld);
 }
 const POINTS = ['head', 'pelvis', 'hand_l', 'hand_r', 'foot_l', 'foot_r'];
+// (his trunk's top, for its long axis from the pelvis: the realistic body's
+// neck bone, the procedural rig's neck; and his head's middle: the realistic
+// body's head bone, the procedural head's skull, models.js headGeo)
+const SKULL = new THREE.Vector3(0, 0.185, 0);
+function neckOf(a, out = v3()) {
+  if (a.body) return G.boneAt(a, 'neck_01', out);
+  return out.setFromMatrixPosition(a.rig.neck.matrixWorld);
+}
+function skullOf(a, out = v3()) {
+  if (a.body) return G.boneAt(a, 'head', out);
+  return out.copy(SKULL).applyMatrix4(a.rig.neck.matrixWorld);
+}
+// (a hip: the realistic body's thigh bone, the procedural leg's root)
+function hipOf(a, i, out = v3()) {
+  if (a.body) return G.boneAt(a, i ? 'thigh_r' : 'thigh_l', out);
+  return out.setFromMatrixPosition((i ? a.rig.legR : a.rig.legL).matrixWorld);
+}
 // the bones whose turn in a frame counts (the realistic body's; the low
 // rig's parts)
 const TURNERS_MED = ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'head', 'thigh_l', 'calf_l', 'foot_l', 'thigh_r', 'calf_r', 'foot_r', 'upperarm_l', 'lowerarm_l', 'upperarm_r', 'lowerarm_r'];
@@ -250,6 +280,54 @@ const gapOf = (c, d) => G.segSeg(c.a, c.b, d.a, d.b, SS).d - c.r - d.r;
 // realistic horse's moved and turned with its back, the procedural one's on
 // its body and legs)
 const horsePartsNow = (h) => G.horsePartsPosed(h);
+// The horse's legs as they are posed now, as capsules (the realistic
+// horse's bones: each leg from its elbow or stifle to its knee or hock, and
+// on to the hoof, along the bone; the procedural horse's legs as models.js
+// horseLegGeo shapes them)
+const LEG_BONES = ['front_l', 'front_r', 'hind_l', 'hind_r'];
+const LOW_LEGS = [
+  [[0, 0.05, 0.02], [0, -0.5, 0], 0.09], [[0, -0.5, 0], [0, -1.05, 0.03], 0.05],
+  [[0, 0.05, -0.02], [0, -0.48, -0.1], 0.1], [[0, -0.48, -0.1], [0, -1.05, 0], 0.06],
+];
+function horseLegsNow(h) {
+  const rig = h.rig;
+  if (!rig) return [];
+  rig.root.updateMatrixWorld(true);
+  const out = [];
+  if (rig.skinned) {
+    for (const n of LEG_BONES) {
+      const b2 = rig.bones[`${n}_2`];
+      const b3 = rig.bones[`${n}_3`];
+      const knee = v3().setFromMatrixPosition(b3.matrixWorld);
+      out.push({ name: n, a: v3().setFromMatrixPosition(b2.matrixWorld), b: knee, r: 0.07 });
+      out.push({ name: n, a: knee, b: v3(0, 1, 0).transformDirection(b3.matrixWorld).multiplyScalar(0.48).add(knee), r: 0.06 });
+    }
+    return out;
+  }
+  rig.legs.forEach((l, i) => {
+    for (const [a, b, r] of LOW_LEGS.slice(i < 2 ? 0 : 2, i < 2 ? 2 : 4)) out.push({ name: `leg${i}`, a: v3().fromArray(a).applyMatrix4(l.matrixWorld), b: v3().fromArray(b).applyMatrix4(l.matrixWorld), r });
+  });
+  return out;
+}
+// (a thing he let fall longer than ITEM_LONG m: the segment along its box's
+// longest side through its centre, in the world, and its radius)
+const ITEM_LONG = 1;
+function itemSeg(d) {
+  const size = d.box.getSize(v3());
+  const k = size.x >= size.y && size.x >= size.z ? 'x' : size.y >= size.z ? 'y' : 'z';
+  if (size[k] <= ITEM_LONG) return null;
+  const half = v3().setComponent('xyz'.indexOf(k), size[k] / 2);
+  const c = d.centre;
+  const at = (v) => v.applyQuaternion(d.h.quaternion).add(d.h.position);
+  return { a: at(c.clone().sub(half)), b: at(c.clone().add(half)), r: 0.02 };
+}
+// (a thing he let fall: its box's twelve edges, in the world, as segments)
+const BOX_EDGES = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+function itemEdges(d) {
+  const { min, max } = d.box;
+  const c = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => v3(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).applyQuaternion(d.h.quaternion).add(d.h.position));
+  return BOX_EDGES.map(([i, j]) => ({ a: c[i], b: c[j], r: 0 }));
+}
 
 function runCase(c) {
   // (each case its own stream of Math.random: --only gives the same case)
@@ -346,13 +424,17 @@ function runCase(c) {
     const fr = { t, root: a.rig.root.position.clone(), rootQ: a.rig.root.quaternion.clone(), pos: a.pos.clone() };
     if (!a.body && TRACE) {
       // (each leg's way in the hips' frame and its twist about it)
-      fr.legs = [a.rig.legL, a.rig.legR].map((o) => {
+      fr.lowLegs = [a.rig.legL, a.rig.legR].map((o) => {
         const d = new THREE.Vector3(0, -1, 0).applyQuaternion(o.quaternion);
         const r = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), d).invert().multiply(o.quaternion);
         return [d.x, d.y, d.z, 2 * Math.atan2(r.y, r.w)].map((v) => +v.toFixed(2));
       });
     }
     for (const n of POINTS) fr[n] = bone(a, n);
+    fr.neck = neckOf(a);
+    fr.skull = skullOf(a);
+    fr.hips = [hipOf(a, 0), hipOf(a, 1)];
+    fr.settled = !!a.settled;
     fr.ground = ground.f(fr.pelvis.x, fr.pelvis.z);
     // (the horse he fell from)
     fr.limbs = G.limbsOf(a);
@@ -381,6 +463,12 @@ function runCase(c) {
     fr.stirrups = ['l', 'r'].map((s) => stirrup(h, s, a, v3()));
     // (the things he let fall: their boxes' centres)
     fr.items = a.drops ? a.drops.list.map((d) => d.centre.clone().applyQuaternion(d.h.quaternion).add(d.h.position)) : [];
+    // (the long ones, over ITEM_LONG m: their length, as a segment along
+    // their boxes' longest side through their centres)
+    fr.itemSegs = a.drops ? a.drops.list.map((d) => itemSeg(d)).filter(Boolean) : [];
+    // (and every one's box, its twelve edges, in the world)
+    fr.itemBoxes = fr.parts && a.drops ? a.drops.list.map((d) => itemEdges(d)) : [];
+    fr.legs = fr.parts ? horseLegsNow(h) : null;
     frames.push(fr);
     if (a.settled && settledAt == null) settledAt = t;
     if (settledAt != null && t > settledAt + 0.1) break;
@@ -459,6 +547,102 @@ function runCase(c) {
   out.aside = +rp[1].toFixed(3);
   out.pelvisAlong = +rv[0].toFixed(3);
   out.pelvisAside = +rv[1].toFixed(3);
+  // His body's long axis as it falls (pelvis to neck), every frame from his
+  // death until it lies: its angle to the level (degrees, < 0 with the head
+  // below the pelvis), the lowest; its tilt from the upright 0.1, 0.2 and
+  // 0.3 s in (degrees; and how much of it is out to the side he ends up on,
+  // signed: > 0 away from the horse); his head's middle over the ground at
+  // its lowest before his pelvis comes down (cm); and the root's turn to how
+  // it lies going back the other way after it had come nearer (degrees, the
+  // most: 0 if it only ever comes nearer).
+  {
+    const end = frames.findIndex((x) => x.settled);
+    const upto = end < 0 ? frames.length : end + 1;
+    const fin = frames[upto - 1];
+    const out2 = (p) => (p.x - pre.place.x) * lxs + (p.z - pre.place.z) * lzs;
+    const sideOut = Math.sign(out2(fin.pelvis)) || 1;
+    let least = Infinity;
+    let leastAt = null;
+    for (let j = 0; j < upto; j++) {
+      const fr = frames[j];
+      const d = fr.neck.clone().sub(fr.pelvis);
+      const ang = (Math.asin(Math.max(-1, Math.min(1, d.y / d.length()))) * 180) / Math.PI;
+      if (ang < least) {
+        least = ang;
+        leastAt = fr.t;
+      }
+    }
+    out.axisMinDeg = +least.toFixed(1);
+    out.axisMinAt = +leastAt.toFixed(3);
+    for (const tt of [0.1, 0.2, 0.3]) {
+      const fr = frames.reduce((x, y) => (Math.abs(y.t - tt) < Math.abs(x.t - tt) ? y : x));
+      const d = fr.neck.clone().sub(fr.pelvis).normalize();
+      out[`tilt${tt * 10}`] = +((Math.acos(Math.max(-1, Math.min(1, d.y))) * 180) / Math.PI).toFixed(1);
+      out[`leanOut${tt * 10}`] = +((Math.atan2(sideOut * (d.x * lxs + d.z * lzs), d.y) * 180) / Math.PI).toFixed(1);
+    }
+    const landK = downK > 0 ? downK : upto;
+    let headLow = Infinity;
+    for (let j = 0; j < landK; j++) headLow = Math.min(headLow, frames[j].skull.y - ground.f(frames[j].skull.x, frames[j].skull.z));
+    out.headLowCm = Number.isFinite(headLow) ? +(headLow * 100).toFixed(1) : null;
+    let near = Infinity;
+    let back = 0;
+    for (let j = 0; j < upto; j++) {
+      const ang = (frames[j].rootQ.angleTo(fin.rootQ) * 180) / Math.PI;
+      if (ang < near) near = ang;
+      else back = Math.max(back, ang - near);
+    }
+    out.rootTurnBackDeg = +back.toFixed(1);
+    // (upside down: a foot above his head, as the line from the head to
+    // the higher foot rises over the level, degrees, the most; a leg
+    // pointing up, its hip to its foot over the level, degrees, the most;
+    // and how long, s, the higher foot is more than 0.3 m over his head)
+    let hf = -90;
+    let hfAt = null;
+    let legUp = -90;
+    let legUpAt = null;
+    let feetOver = 0;
+    // (and once his pelvis is down: how long a foot is still so, s; a leg's
+    // most over the level from 0.05 s after)
+    let feetLying = 0;
+    let legUpLying = -Infinity;
+    const elev = (p, q) => (Math.asin(Math.max(-1, Math.min(1, (q.y - p.y) / Math.max(1e-6, p.distanceTo(q))))) * 180) / Math.PI;
+    for (let j = 0; j < upto; j++) {
+      const fr = frames[j];
+      const feet = [fr.foot_l, fr.foot_r];
+      for (let i = 0; i < 2; i++) {
+        const e = elev(fr.skull, feet[i]);
+        if (e > hf) {
+          hf = e;
+          hfAt = fr.t;
+        }
+        const u = elev(fr.hips[i], feet[i]);
+        if (u > legUp) {
+          legUp = u;
+          legUpAt = fr.t;
+        }
+      }
+      if (Math.max(feet[0].y, feet[1].y) - fr.skull.y > 0.3) {
+        feetOver += DT;
+        if (downK >= 0 && j >= downK) feetLying += DT;
+      }
+      if (downK >= 0 && j >= downK + 3) legUpLying = Math.max(legUpLying, elev(fr.hips[0], feet[0]), elev(fr.hips[1], feet[1]));
+    }
+    out.feetOverLying = +feetLying.toFixed(3);
+    out.legUpLyingDeg = Number.isFinite(legUpLying) ? +legUpLying.toFixed(1) : null;
+    out.headFootDeg = +hf.toFixed(1);
+    out.headFootAt = +hfAt.toFixed(3);
+    out.legUpDeg = +legUp.toFixed(1);
+    out.legUpAt = +legUpAt.toFixed(3);
+    out.feetOverHead = +feetOver.toFixed(3);
+  }
+  // his pelvis thrown up over its height in the saddle, over the ground
+  // under it, in the first 0.2 s (cm, the most)
+  {
+    const h0 = pre.pelvis.y - ground.f(pre.pelvis.x, pre.pelvis.z);
+    let rise = -Infinity;
+    for (const fr of frames) if (fr.t <= 0.2 + 1e-9) rise = Math.max(rise, fr.pelvis.y - fr.ground - h0);
+    out.riseCm = +(rise * 100).toFixed(1);
+  }
   // pos off the pelvis (on the ground under it)
   out.posOffPelvis = +Math.max(...frames.map((x) => Math.hypot(x.pos.x - x.pelvis.x, x.pos.z - x.pelvis.z))).toFixed(3);
   out.posOffPelvisEnd = +Math.hypot(last.pos.x - last.pelvis.x, last.pos.z - last.pelvis.z).toFixed(3);
@@ -594,7 +778,7 @@ function runCase(c) {
     out.obstacles = c.obstacles;
     out.start = { x: pre.place.x, z: pre.place.z, yaw: pre.yaw };
     out.path = frames.filter((_, j) => j % 6 === 0).map((fr) => [+fr.pelvis.x.toFixed(2), +fr.pelvis.z.toFixed(2), +fr.foot_l.x.toFixed(2), +fr.foot_l.z.toFixed(2), +fr.foot_r.x.toFixed(2), +fr.foot_r.z.toFixed(2), +fr.t.toFixed(2)]);
-    out.trace = frames.map((fr) => ({ t: +fr.t.toFixed(3), ...Object.fromEntries(POINTS.map((n) => [n, hOf(fr[n])])), legs: fr.legs, turns: fr.turns }));
+    out.trace = frames.map((fr) => ({ t: +fr.t.toFixed(3), ...Object.fromEntries(POINTS.map((n) => [n, hOf(fr[n])])), legs: fr.lowLegs, turns: fr.turns, items: fr.items.map((q) => [q.x, q.y, q.z].map((v) => +v.toFixed(3))) }));
   }
   // the things he let fall: in the air, how far from his pelvis (m, the
   // most); at the end, how far from his body (the nearest of his capsules'
@@ -645,6 +829,72 @@ function runCase(c) {
       });
     }
     out.itemHorseCm = Number.isFinite(gap) ? +(gap * 100).toFixed(1) : null;
+    // (how far a thing moves in a frame, the most, cm: none jumping)
+    let step = 0;
+    for (let j = 1; j < frames.length; j++) {
+      const [p0, p1] = [frames[j - 1].items, frames[j].items];
+      for (let k = 0; k < Math.min(p0.length, p1.length); k++) {
+        const m = p0[k].distanceTo(p1[k]);
+        if (m > step) {
+          step = m;
+          out.itemStepOf = `${k}@${frames[j].t.toFixed(3)}`;
+        }
+      }
+    }
+    out.itemStepCm = +(step * 100).toFixed(1);
+    // (the long ones' lengths against the horse's body and its legs, every
+    // frame after the first: the least gap, cm, and how much deeper than as
+    // he let go)
+    let lenGap = Infinity;
+    let lenDeeper = -Infinity;
+    const l0 = {};
+    for (const fr of frames) {
+      if (!fr.parts) continue;
+      const parts = fr.parts.concat(fr.legs);
+      fr.itemSegs.forEach((q, j) => {
+        parts.forEach((pp, k) => {
+          const g = gapOf(q, pp);
+          const key = `${j}/${k}`;
+          if (l0[key] === undefined) l0[key] = g;
+          else {
+            if (g < lenGap) {
+              lenGap = g;
+              out.itemLenHorseOf = `${j}/${pp.name}@${fr.t.toFixed(3)}`;
+            }
+            lenDeeper = Math.max(lenDeeper, Math.min(0, l0[key]) - g);
+          }
+        });
+      });
+    }
+    out.itemLenHorseCm = Number.isFinite(lenGap) ? +(lenGap * 100).toFixed(1) : null;
+    // (every one's whole box, its edges, against the horse's body and its
+    // legs, every frame after the first: the least gap, cm, and how much
+    // deeper than as he let go; a shield's corner as well as a lance's end)
+    let boxGap = Infinity;
+    let boxDeeper = -Infinity;
+    const b0 = {};
+    for (const fr of frames) {
+      if (!fr.parts) continue;
+      const parts = fr.parts.concat(fr.legs);
+      fr.itemBoxes.forEach((edges, j) => {
+        parts.forEach((pp, k) => {
+          let g = Infinity;
+          for (const e of edges) g = Math.min(g, gapOf(e, pp));
+          const key = `${j}/${k}`;
+          if (b0[key] === undefined) b0[key] = g;
+          else {
+            if (g < boxGap) {
+              boxGap = g;
+              out.itemBoxHorseOf = `${j}/${pp.name}@${fr.t.toFixed(3)}`;
+            }
+            boxDeeper = Math.max(boxDeeper, Math.min(0, b0[key]) - g);
+          }
+        });
+      });
+    }
+    out.itemBoxHorseCm = Number.isFinite(boxGap) ? +(boxGap * 100).toFixed(1) : null;
+    out.itemBoxDeeperCm = Number.isFinite(boxDeeper) ? +(boxDeeper * 100).toFixed(1) : null;
+    out.itemLenDeeperCm = Number.isFinite(lenDeeper) ? +(lenDeeper * 100).toFixed(1) : null;
     out.itemHorseDeeperCm = Number.isFinite(deeper) ? +(deeper * 100).toFixed(1) : null;
   }
   out.boneTurnMax = +turnMax.toFixed(3);
@@ -740,6 +990,43 @@ const summary = {
   itemInHorse: each.filter((x) => x.itemHorseCm != null && x.itemHorseCm < 0).length,
   itemHorseDeeperCm: of((x) => x.itemHorseDeeperCm),
   itemDeeperInHorse: each.filter((x) => x.itemHorseDeeperCm > 0.5).length,
+  itemLenHorseCm: of((x) => x.itemLenHorseCm),
+  itemLenInHorse: each.filter((x) => x.itemLenHorseCm != null && x.itemLenHorseCm < 0).length,
+  itemLenDeeper: each.filter((x) => x.itemLenDeeperCm > 0.5).length,
+  itemLenDeeperCm: of((x) => x.itemLenDeeperCm),
+  itemBoxHorseCm: of((x) => x.itemBoxHorseCm),
+  itemStepCm: of((x) => x.itemStepCm),
+  itemBoxInHorse: each.filter((x) => x.itemBoxHorseCm != null && x.itemBoxHorseCm < 0).length,
+  itemBoxDeeper: each.filter((x) => x.itemBoxDeeperCm > 0.5).length,
+  itemBoxDeeperCm: of((x) => x.itemBoxDeeperCm),
+  riseCm: of((x) => x.riseCm),
+  riseOver10: each.filter((x) => x.riseCm > 10).length,
+  feetOverHead03: each.filter((x) => x.feetOverHead > 0.3).length,
+  feetOverLying: of((x) => x.feetOverLying),
+  feetOverLying0: each.filter((x) => x.feetOverLying > 0).length,
+  legUpLyingDeg: of((x) => x.legUpLyingDeg),
+  axisMinDeg: byKind((x) => x.axisMinDeg),
+  axisMinAll: of((x) => x.axisMinDeg),
+  headDown30: each.filter((x) => x.axisMinDeg < -30).length,
+  headDown60: each.filter((x) => x.axisMinDeg < -60).length,
+  tilt1: of((x) => x.tilt1),
+  tilt2: of((x) => x.tilt2),
+  tilt3: of((x) => x.tilt3),
+  leanOut1: of((x) => x.leanOut1),
+  leanOut2: of((x) => x.leanOut2),
+  leanOut3: of((x) => x.leanOut3),
+  tiltFast: { tilt1: of((x) => x.tilt1, each.filter((x) => x.v >= 9)), tilt2: of((x) => x.tilt2, each.filter((x) => x.v >= 9)), tilt3: of((x) => x.tilt3, each.filter((x) => x.v >= 9)) },
+  headLowCm: of((x) => x.headLowCm),
+  headLowUnder10: each.filter((x) => x.headLowCm < 10).length,
+  rootTurnBackDeg: of((x) => x.rootTurnBackDeg),
+  headFootDeg: of((x) => x.headFootDeg),
+  headFootOver30: each.filter((x) => x.headFootDeg > 30).length,
+  headFootOver45: each.filter((x) => x.headFootDeg > 45).length,
+  legUpDeg: of((x) => x.legUpDeg),
+  legUpOver45: each.filter((x) => x.legUpDeg > 45).length,
+  legUpOver60: each.filter((x) => x.legUpDeg > 60).length,
+  feetOverHead: of((x) => x.feetOverHead),
+  rootTurnBackOver10: each.filter((x) => x.rootTurnBackDeg > 10).length,
   feetWith: of((x) => x.feetWith),
   feetPinned: each.filter((x) => x.feetWith < 0.5).length,
   feetStirrup1: of((x) => x.feetStirrup1),
