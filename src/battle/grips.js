@@ -272,8 +272,12 @@ export function layFlat(heightAt, box, matrix, body, out, faceUp = false, plane 
   // along the body: the way of its length nearer the item's
   const k = dir.x * ux + dir.z * uz >= 0 ? 1 : -1;
   // (clear of the others too, first; `all`)
+  // (and off what `others.off` says it must keep off: its ends and middle;
+  // a rider's off the dead horses, Agent.dropItems)
+  const keepOff = others && others.off;
   const fits = (cx, cz, dx, dz, all) => clearOf(body, cx, cz, dx, dz, hl, hw) && clearOfItems(items, cx, cz, dx, dz, half, hw)
     && (!all || (clearOf(others.body, cx, cz, dx, dz, hl, hw) && clearOfItems(others.items, cx, cz, dx, dz, half, hw)))
+    && (!keepOff || (!keepOff(cx, cz, hw) && !keepOff(cx + dx * half, cz + dz * half, hw) && !keepOff(cx - dx * half, cz - dz * half, hw)))
     && groundUnder(heightAt, plane, cx, cz, dx, dz, ex, ey);
   // (out to MOVE_MAX on either side of the body's length, the nearer to
   // where it was let go first; slid along the body if need be)

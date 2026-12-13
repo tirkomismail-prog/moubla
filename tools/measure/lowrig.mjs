@@ -8,7 +8,8 @@
 //   gap from the body at T.hitAt (src/battle/gauge.js);
 // - the body in a blow (src/benchmodes.js runStances: Agent.lowBody's
 //   hips, turn and legs apart, the feet);
-// - a rider killed in the saddle (standing and at 10 m/s): how far his
+// - a rider killed in the saddle (at 0, 5, 10 and 14 m/s, and by his
+//   horse's death at 12 m/s): how far his
 //   legs turn in each 30 Hz frame at the start of his fall (the largest
 //   angle either leg's rotation changes by, rad) and how far the pose rig's
 //   root jumps from his last frame in the saddle to his first falling (m,
@@ -63,6 +64,14 @@ const battle = {
     h.pos = h.pos.clone();
     h.rider = null;
   },
+  // (a horse killed under its rider: Agent.killHorse; it lies where it fell)
+  deadHorses: [],
+  addCorpseHorse(h) {
+    h.pos = h.pos.clone();
+    h.fallT = 0;
+    h.fallDir = 1;
+    this.deadHorses.push(h);
+  },
   onDeath() {},
   areEnemies: (a, b) => a.team !== b.team,
   // (whom a blow will hit: strike.js, combat.js pickMeleeTarget)
@@ -88,9 +97,10 @@ const cast = {
 };
 const duels = duelSummary(await runDuels(battle, cast));
 
-// A rider killed in the saddle at `speed` (m/s), a blow from his left: his
-// legs and root frame by frame at 30 Hz
-function saddleDeath(speed) {
+// A rider killed in the saddle at `speed` (m/s), a blow from his left (or
+// by the 5 hit points his horse's death takes: `horse`, Agent.killHorse):
+// his legs and root frame by frame at 30 Hz
+function saddleDeath(speed, horse = false) {
   const a = man(0, 'sword_fine', 'shield_heater', 'courser', 30, 30);
   const killer = { pos: new THREE.Vector3(29, 0, 30) };
   a.horse.speed = speed;
@@ -104,7 +114,10 @@ function saddleDeath(speed) {
   let last = legs();
   const root0 = a.rig.root.position.clone();
   const q0 = a.rig.root.quaternion.clone();
-  a.die(killer, 'cut');
+  if (horse) {
+    a.hp = 3;
+    a.killHorse(killer);
+  } else a.die(killer, 'cut');
   const turns = [];
   let jump = null;
   let first = null;
@@ -132,10 +145,10 @@ function saddleDeath(speed) {
       jump.atDeath = +first.clone().sub(v).distanceTo(root0).toFixed(3);
     }
   }
-  return { speed, rootJump: jump, legTurnPerFrame: turns.slice(0, 8), legTurnMax: Math.max(...turns), over03: turns.filter((t) => t > 0.3).length };
+  return { speed, horse, rootJump: jump, legTurnPerFrame: turns.slice(0, 8), legTurnMax: Math.max(...turns), over03: turns.filter((t) => t > 0.3).length };
 }
 
-const saddle = [saddleDeath(0), saddleDeath(10)];
+const saddle = [saddleDeath(0), saddleDeath(5), saddleDeath(10), saddleDeath(14), saddleDeath(12, true)];
 // the body in a blow (stage 4.6 step 3: Agent.lowBody), as ?duel's on the
 // realistic body
 const stances = stanceSummary(await runStances(battle, { foot: cast.foot, foe: cast.foe }));
@@ -156,4 +169,4 @@ if (out) fs.writeFileSync(out, text);
 else console.log(text);
 console.error(duels.summary.join('\n'));
 console.error(stances.lines.join('\n'));
-console.error(report.saddleDeath.map((s) => `rider killed at ${s.speed} m/s: root jumps ${s.rootJump.m} m (${s.rootJump.down} down, ${s.rootJump.side} aside, ${s.rootJump.deg}°; at his death ${s.rootJump.atDeath} m), legs up to ${s.legTurnMax} rad a frame`).join('\n'));
+console.error(report.saddleDeath.map((s) => `rider killed${s.horse ? ' with his horse' : ''} at ${s.speed} m/s: root jumps ${s.rootJump.m} m (${s.rootJump.down} down, ${s.rootJump.side} aside, ${s.rootJump.deg}°; at his death ${s.rootJump.atDeath} m), legs up to ${s.legTurnMax} rad a frame`).join('\n'));

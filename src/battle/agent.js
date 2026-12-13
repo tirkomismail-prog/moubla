@@ -8,11 +8,12 @@ import { SkinnedHorse, horseReady } from './horse.js';
 import { T, allowedDir } from './combat.js';
 import { strikeState, strikePoint, solveStrike, shortOf, weaponSpec, poseTier, blowBody, blowSide, BLOW, TOP_LEAST, SHIFT_TIME, FOOT_BACK } from './strike.js';
 import { stanceState, stanceUpdate, stanceKind, groundOf, footShare, footLift, STANCE, IK_DIST_LOW, SPINE_MOST } from './stance.js';
-import { SkinnedHuman, charactersReady, itemMaterial, knightArms, LIE, lieHeight, lieTarget, lieTurn, onGround, GROUND_FOLLOW } from './character.js';
+import { SkinnedHuman, charactersReady, itemMaterial, knightArms, LIE, lieHeight, lieTarget, lieTurn, onGround, GROUND_FOLLOW, RIDE_FALL } from './character.js';
 import { groundFit, fitNormal, layFlat, footprint, lowest, rigidGrip, secondFor, secondRanges, STEEPEST } from './grips.js';
 import { stature, scaledY, hitZone, NEUTRAL } from './stature.js';
 import { coatFor, ownCoat } from './coats.js';
 import { clamp, wrapAngle, approachAngle, smoothstep } from '../core/util.js';
+import { fallPlan, planSaddleFall, groundAt, pathAt, inDeadHorse, overHorse, overLift, headOf, outOfHorse, HORSE_BACK, LOW_HORSE_BACK, ITEM_HORSE, LOW_ITEM_HORSE, BALL, FALL, DEAD_REACH } from './falls.js';
 import { sideCloth } from '../data/dyes.js';
 
 // colour of the mud and dust on legs and hooves, by the ground fought on
@@ -650,6 +651,54 @@ const BACK_LIES_SKIRT = [0, 3];
 const FACE_LIES = [2, 3];
 // how far a falling body turns, at most, to fall straight away from the blow
 const FALL_TURN = 0.7;
+// A rider's fall (rideRoot): his saddle's pitch and roll gone in RIDE_LEVEL
+// s; rolled over RIDE_ROLL rad by the time he touches the ground, by the
+// power RIDE_ROLL_POW of the time; into the frame he lies in from
+// RIDE_TURN[0] s before he touches it to [1] of his time on it
+const RIDE_LEVEL = 0.15;
+const RIDE_ROLL = 1.45;
+const RIDE_ROLL_POW = 1.4;
+const RIDE_TURN = [0.05, 0.6];
+const RIDE_DOWN = 0.12;
+// (the procedural body lies as it will this long after he touches the
+// ground: lowFall)
+const RIDE_LOW = 0.15;
+// (the procedural rider's legs, lowRideLegs: the far one turned to [0]
+// forward and [1] out to its side, up over the horse's back, by [2] s, then
+// down to how it lies from [3] s before he touches the ground to [4] s
+// after; the near one to [0] forward and [1] out, down off it, by [2] s, to
+// how it lies as his frame turns to the one he lies in (RIDE_TURN_LOW); his
+// feet and hands no lower than LOW_CLEAR m over the ground (lowAbove), the
+// leg's sole and the hand this far from their roots, m)
+const LOW_FAR = [-0.5, 1.6, 0.26, 0.1, 0.3];
+const LOW_NEAR = [-0.35, 0.15, 0.25];
+const LOW_CLEAR = [0.06, 0.04];
+const LOW_SOLE = 0.9;
+const LOW_HAND = 0.6;
+// (and his frame turns to the one he lies in from RIDE_TURN_LOW[0] s before
+// he touches the ground to [1] of his time on it: the procedural body's
+// limbs are stiff)
+const RIDE_TURN_LOW = [0.35, 0.25];
+// (his head: this high up his body as he stands, and no lower than [1] over
+// the ground: m, the model's)
+const RIDE_HEAD = [1.6, 0.1];
+// (thrown up over the back of the horse that runs on from under him, as it
+// is drawn: his pelvis a ball of this radius, m: falls.js overHorse; the
+// realistic body on horse.glb, the procedural one on the procedural horse)
+const RIDE_OVER = [0.22, 0.24];
+// (and thrown up at least this fast, m/s: the procedural rider's far thigh
+// off the procedural horse's back as he leaves the saddle)
+const RIDE_OVER_LEAST = [0.6, 1.5];
+// (and his elbows and hands balls of this radius, m; the procedural body's
+// far knee as it comes over the croup [out to its side, up, ahead of his
+// pelvis, radius, m; the parts of falls.js LOW_HORSE_BACK it keeps out of:
+// the hindquarters], as LOW_FAR swings it; the realistic body's far leg
+// bends over the back: none)
+const RIDE_OVER_ARM = 0.06;
+const ALL_PARTS = 0xff;
+// (rideBalls' own)
+const RB = { a: new THREE.Vector3(), b: new THREE.Vector3(), c: new THREE.Vector3(), m: new THREE.Matrix4() };
+const RIDE_OVER_FAR = [null, [0.4, -0.05, -0.2, 0.09, 1 << 2]];
 // a hand or foot the ground under which is this much (m) farther below or
 // above the plane he lies on than his hands and feet follow it
 // (character.js GROUND_FOLLOW) is over a drop or in a bank (fallHeading)
@@ -679,6 +728,14 @@ const SKETCH = new Float64Array(2 * (SKETCH_TRUNK.length + SKETCH_LIMBS.length))
 const CORPSE_CLEAR = 0.35;
 const CORPSE_NEAR = 4;
 const CORPSE_TURN = 1.05;
+// (fallHeading: pushed off a wall by none or FALL_PUSH; a rider not; the
+// trees and rocks within LIE_LOOK m of where a rider lies, his points
+// LIE_CLEAR m off their trunks)
+const PUSHES = [0, FALL_PUSH];
+const NO_PUSH = [0];
+const NONE = [];
+const LIE_LOOK = 4;
+const LIE_CLEAR = 0.1;
 // a thing he drops falls to the ground in this long, at least and at most
 // (s); and stays this far above it while it falls (m)
 const DROP_TIME = [0.25, 0.6];
@@ -686,6 +743,14 @@ const DROP_CLEAR = 0.01;
 // (the points of the bodies by him and what they let fall that a thing he
 // drops keeps clear of: within this of the middle of his body, m)
 const DROP_REACH = 3.2;
+// (a rider's: they fall in this long at least, and no later than this long
+// after he touches the ground, s; and keep this far off the dead horses
+// lying by him, m: falls.js inDeadHorse)
+const RIDE_DROP = [0.25, 0.1, 0.05];
+// (and their middles this far off the horse he fell from as they fall with
+// him, m: its bob and pitch at a gallop, horse.js GAITS; or no deeper in it
+// than as he let go: falls.js outOfHorse)
+const RIDE_DROP_HORSE = 0.1;
 const F = {
   q: new THREE.Quaternion(),
   q2: new THREE.Quaternion(),
@@ -693,12 +758,36 @@ const F = {
   a: new THREE.Vector3(),
   b: new THREE.Vector3(),
   c: new THREE.Vector3(),
+  d: new THREE.Vector3(),
   m: new THREE.Matrix4(),
   m2: new THREE.Matrix4(),
   fit: {},
+  at: { x: 0, y: 0, z: 0 },
 };
 
 const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+// A limb's turn of the procedural rig as its way (where its -y points: d)
+// and its twist about it (tw: from the shortest turn there from straight
+// down), and back (legTurn); and a way between two, `w` of the way along
+// the arc (legBetween, into d). On scratch (LEG).
+const LEG = { d: new THREE.Vector3(), a: new THREE.Vector3(), q: new THREE.Quaternion(), s: new THREE.Quaternion() };
+const DOWN = new THREE.Vector3(0, -1, 0);
+function legWay(q, d) {
+  d.copy(DOWN).applyQuaternion(q);
+  const r = LEG.s.setFromUnitVectors(DOWN, d).invert().multiply(q);
+  return 2 * Math.atan2(r.y, r.w);
+}
+function legTurn(d, tw, out) {
+  return out.setFromUnitVectors(DOWN, d).multiply(LEG.s.set(0, Math.sin(tw / 2), 0, Math.cos(tw / 2)));
+}
+function legBetween(d0, d1, w, d) {
+  const th = Math.acos(clamp(d0.dot(d1), -1, 1));
+  if (th < 1e-6 || w <= 0 || w >= 1) return d.copy(w >= 1 ? d1 : d0);
+  const sn = Math.sin(th);
+  const a = Math.sin((1 - w) * th) / sn;
+  const b = Math.sin(w * th) / sn;
+  return d.set(d0.x * a + d1.x * b, d0.y * a + d1.y * b, d0.z * a + d1.z * b).normalize();
+}
 
 // How many of the points `pts` (x, z, ...) are within CORPSE_CLEAR of one of
 // those of the bodies `near` (each x, z, ...).
@@ -842,6 +931,18 @@ export class Agent {
     this.couchCd = 0;
     this.loaded = true;
     this.fallT = 0;
+    // his fall's own length (s; a rider's: his path's, falls.js), the time
+    // into it (s), a rider's path (falls.js fallPlan), and the horse that
+    // died under him as he dies of it (killHorse: he falls from its saddle)
+    this.fallTime = FALL_TIME;
+    this.fallS = 0;
+    this.fallPlan = fallPlan();
+    this.fellFrom = null;
+    // an archer's side-on stance as the simulation keeps it (updateAction,
+    // as drawPose keeps the drawn one): how much longer he holds it (s), and
+    // how far he has turned side-on (0..1, eased as drawPose's turn)
+    this.stanceLeft = 0;
+    this.sideTurn = 0;
     // how he lies once fallen (lieLayout), what he let fall (dropItems), and
     // whether his fall is over
     this.lie = null;
@@ -989,6 +1090,10 @@ export class Agent {
     // (arms are sewn new for the campaign)
     if (spec.arms >= 0) spec.fade = Math.min(spec.fade, 0.1);
     this.arms = spec.arms;
+    // (a long stiff skirt, the mail look's surcoat but in the Norse kit:
+    // character.js outfitOf, SkinnedHuman.longSkirt; how he may lie, lieOf,
+    // the same on every preset)
+    this.skirt = spec.look === 'mail' && spec.kit !== 'norse';
     // the worn edges of the clothes (partmat.js PART_MASKS): as worn as faded
     spec.wear = 0.5 + 2 * spec.fade;
     // realistic skinned body (medium/high graphics) or the procedural one
@@ -1429,7 +1534,11 @@ export class Agent {
     this.vel.set(0, 0, 0);
     this.stun(1.3);
     this.hp -= 5;
-    if (this.hp <= 0) this.die(attacker, 'blunt');
+    // (killed by it: he falls from its saddle, die)
+    if (this.hp <= 0) {
+      this.fellFrom = h;
+      this.die(attacker, 'blunt');
+    }
     // weapons that cannot be used on foot are fine; lance stays usable on foot
   }
 
@@ -1441,9 +1550,17 @@ export class Agent {
     this.couched = false;
     // (the string let go, the arrow on it gone)
     this.drawString(null, false);
-    // (he falls from the way his body faces: an archer's feet may be turned
-    // side-on, animateRig)
-    if (!this.horse) this.yaw = this.bodyYaw;
+    // the horse he falls from: his own, or the one killed under him
+    // (killHorse)
+    const saddle = this.horse || this.fellFrom;
+    this.fellFrom = null;
+    // (he falls from the way his body faces as the simulation has it: his
+    // horse's, or his own, an archer's feet turned side-on as he draws, aims
+    // and lets go, and between shots while he stands (sideTurn: updateAction,
+    // as drawPose turns the drawn body); the way it was last shown, bodyYaw,
+    // is where his fall begins: lieLayout)
+    if (saddle) this.yaw = saddle.yaw;
+    else if (this.sideTurn > 0) this.yaw += FEET_TURN * smoothstep(0, 1, this.sideTurn);
     // He falls away from the blow (or the last one, or one way or the other
     // by his id): on his back when it came from the front, on his face from
     // behind.
@@ -1454,29 +1571,37 @@ export class Agent {
     const hash = Math.imul(this.id, 2654435761) >>> 0;
     const fx = Math.sin(this.yaw);
     const fz = Math.cos(this.yaw);
-    const back = away ? ax * fx + az * fz < 0 : (hash & 1) === 0;
+    let back = away ? ax * fx + az * fz < 0 : (hash & 1) === 0;
     // his head goes away from the blow, the body turning a little to it
     const ahead = this.yaw + (back ? Math.PI : 0);
     let head = away ? ahead + clamp(wrapAngle(Math.atan2(ax, az) - ahead), -FALL_TURN, FALL_TURN) : ahead;
-    if (this.horse) {
-      const h = this.horse;
-      h.rider = null;
-      this.battle.releaseHorse(h);
+    let plan = null;
+    if (saddle) {
+      // A rider falls from the saddle where his horse is (falls.js): out of
+      // it and to the side, the horse running on from under him (or falling
+      // under him), his head going over to that side and on as he slides
+      // to where he lies; on his back or his face by his id.
+      const h = saddle;
+      if (h.alive) {
+        h.rider = null;
+        this.battle.releaseHorse(h);
+      }
       this.horse = null;
-      // fall off the horse on the side away from the blow
-      const side = away ? (ax * fz - az * fx >= 0 ? 1 : -1) : back ? 1 : -1;
       this.pos = this.pos.clone();
-      this.pos.x += Math.cos(this.yaw) * 0.9 * side;
-      this.pos.z -= Math.sin(this.yaw) * 0.9 * side;
-      this.pos.y = this.battle.terrain.heightAt(this.pos.x, this.pos.z);
+      plan = planSaddleFall(this.fallPlan, { x: this.pos.x, z: this.pos.z, yaw: h.yaw, speed: h.speed, id: this.id, fromX: away ? this.pos.x - ax : NaN, fromZ: away ? this.pos.z - az : NaN, dead: !h.alive, fallDir: h.fallDir, horse: h }, this.battle.terrain, this.battle);
+      back = !(hash & 0x200);
+      plan.back = back ? 1 : 0;
+      head = headOf(plan);
+      plan.head = head;
+      this.fallTime = plan.time;
     }
     // (or farther round, onto ground of his own level, off the bodies lying
     // there; on his back if his head then goes behind him), the way he lies
     // by his id (lieOf)
-    const fall = this.fallHeading(head);
+    const fall = this.fallHeading(head, plan);
     head = fall.head;
     this.fallDir = fall.back ? 1 : -1;
-    this.lie = this.lieLayout(fall.variant, fall.mirror, Math.sin(head), Math.cos(head), fall.push);
+    this.lie = this.lieLayout(fall.variant, fall.mirror, Math.sin(head), Math.cos(head), fall.push, plan);
     // (where he will lie, for those who fall by him after: fallHeading)
     this.lieAt = Float64Array.from(fall.at);
     this.battle.onDeath(this, killer, dtype);
@@ -1491,20 +1616,28 @@ export class Agent {
   // over a drop or in a bank: LIMB_SLACK), his feet pushed off a wall behind
   // them if need be (push, m); the way that comes nearest if none. Of the
   // ways no farther round than CORPSE_TURN, the one he lies over fewest of
-  // the bodies lying there in, and what they let fall (corpsesNear). With
-  // the way he lies then (variant, mirror: lieOf), whether on his back
-  // (back), and where (at: lieSketch).
-  fallHeading(head) {
+  // the bodies lying there in (corpsesNear). With the way he lies then
+  // (variant, mirror: lieOf), whether on his back (back), and where (at:
+  // lieSketch). A rider's (`plan`: falls.js) lies with his pelvis where his
+  // path ends, on his back or face as it has him, and not over a tree, a
+  // rock or a dead horse (as many of his hands and feet over one as over a
+  // drop).
+  fallHeading(head, plan = null) {
     const terrain = this.battle.terrain;
     const heightAt = (x, z) => terrain.heightAt(x, z);
-    const { x, z } = this.pos;
+    const x = plan ? plan.ex : this.pos.x;
+    const z = plan ? plan.ez : this.pos.z;
+    // (where he stood: a rider, where he lies)
+    const floor = plan ? F.d.set(x, heightAt(x, z), z) : this.pos;
     // the ground's slope where he stood (right there: he may stand by an
     // edge; level if no natural ground is so steep)
     const up = F.b.set(heightAt(x - 0.1, z) - heightAt(x + 0.1, z), 0.2, heightAt(x, z - 0.1) - heightAt(x, z + 0.1)).normalize();
     if (up.y < Math.cos(STEEPEST)) up.set(0, 1, 0);
     const best = { head, push: 0, back: false, variant: 0, mirror: 1, at: new Float64Array(SKETCH.length) };
     const tall = this.stature.height;
-    const near = this.corpsesNear();
+    const near = this.corpsesNear(x, z);
+    const obstacles = plan && this.battle.obstaclesNear ? this.battle.obstaclesNear(x, z, LIE_LOOK) : NONE;
+    const dead = plan ? (this.battle.deadHorses || []).filter((h) => Math.hypot(h.pos.x - x, h.pos.z - z) < LIE_LOOK) : null;
     const pts = SKETCH;
     const limbs = 2 * SKETCH_TRUNK.length;
     // (how far from all right: samples left out count most; any way on
@@ -1518,19 +1651,22 @@ export class Agent {
         const a = head + s * k * FALL_STEP;
         const dx = Math.sin(a);
         const dz = Math.cos(a);
-        const back = Math.cos(a - this.yaw) < 0;
-        const [variant, mirror] = this.lieOf(back);
-        const reach = LIE[variant].reach * tall;
-        for (const push of [0, FALL_PUSH]) {
-          const fit = groundFit(heightAt, x + dx * (reach + push), z + dz * (reach + push), dx, dz, this.pos, F.fit, tall);
+        const back = plan ? plan.back === 1 : Math.cos(a - this.yaw) < 0;
+        const [variant, m] = this.lieOf(back);
+        // (a rider on his side lies on the side he falls to: rideRoot rolls
+        // him onto it)
+        const mirror = plan && Array.isArray(LIE[variant].rho) ? -plan.side : m;
+        const reach = plan ? 0 : LIE[variant].reach * tall;
+        for (const push of plan ? NO_PUSH : PUSHES) {
+          const px = x + dx * (reach + push);
+          const pz = z + dz * (reach + push);
+          const fit = groundFit(heightAt, px, pz, dx, dz, floor, F.fit, tall);
           const n = fitNormal(fit, dx, dz, F.c);
           const tilt = Math.acos(clamp(n.dot(up), -1, 1));
           // (his wrists and ankles where the ground is farther from the
           // plane he lies on than they follow it, half as bad as a sample
           // left out: groundFit's u along him, v to his left)
-          this.lieSketch(variant, mirror, back, dx, dz, push, pts);
-          const px = x + dx * (reach + push);
-          const pz = z + dz * (reach + push);
+          this.lieSketch(variant, mirror, back, dx, dz, push, pts, plan);
           let off = 0;
           for (let i = limbs; i < pts.length; i += 2) {
             const u = (pts[i] - px) * dx + (pts[i + 1] - pz) * dz;
@@ -1538,6 +1674,7 @@ export class Agent {
             const d = heightAt(pts[i], pts[i + 1]) - (fit.y + fit.a * u + fit.b * v);
             if (d > GROUND_FOLLOW[1] + LIMB_SLACK || d < GROUND_FOLLOW[0] - LIMB_SLACK) off++;
           }
+          if (plan) off += this.overThings(pts, obstacles, dead);
           const bad = fit.off + 0.5 * off + Math.max(0, fit.err - FALL_BEND) + 3 * Math.max(0, tilt - FALL_TILT) + 3 * Math.max(0, Math.acos(n.y) - STEEPEST);
           const score = bad > 0 ? 1 + bad : crowded && near.length ? crowding(pts, near) / (pts.length / 2 + 1) : 0;
           if (score < worst) {
@@ -1554,28 +1691,46 @@ export class Agent {
     return best;
   }
 
+  // How many of the points `pts` (x, z, ...) are within LIE_CLEAR of a tree's
+  // or a rock's trunk (`obstacles`) or on a dead horse lying (`dead`:
+  // falls.js inDeadHorse).
+  overThings(pts, obstacles, dead) {
+    let n = 0;
+    for (let i = 0; i < pts.length; i += 2) {
+      let over = false;
+      for (let j = 0; j < obstacles.length && !over; j++) {
+        const o = obstacles[j];
+        over = Math.hypot(pts[i] - o.x, pts[i + 1] - o.z) < o.r + LIE_CLEAR;
+      }
+      for (let j = 0; j < dead.length && !over; j++) over = inDeadHorse(dead[j], pts[i], pts[i + 1], 0);
+      if (over) n++;
+    }
+    return n;
+  }
+
   // The way he lies (character.js LIE) after a fall on his back or on his
-  // face, by his id: [variant, mirror].
+  // face, by his id: [variant, mirror]. (A long skirt: skirt.)
   lieOf(back) {
     const hash = Math.imul(this.id, 2654435761) >>> 0;
-    const lies = !back ? FACE_LIES : this.body && this.body.longSkirt ? BACK_LIES_SKIRT : BACK_LIES;
+    const lies = !back ? FACE_LIES : this.skirt ? BACK_LIES_SKIRT : BACK_LIES;
     return [lies[Math.floor((hash / 4294967296) * lies.length)], hash & 0x100 ? -1 : 1];
   }
 
   // Where he would lie as LIE[variant] (mirrored by `mirror`; `back`: after
   // a fall on his back), his head along (dx, dz), his pelvis LIE's reach
-  // (and `push`) m from his feet: x, z of points along his trunk and of his
-  // wrists and ankles (SKETCH_TRUNK, SKETCH_LIMBS), into `out` (about: the
-  // ground taken as level under him).
-  lieSketch(variant, mirror, back, dx, dz, push, out) {
+  // (and `push`) m from his feet (a rider's where his path ends: `plan`,
+  // falls.js): x, z of points along his trunk and of his wrists and ankles
+  // (SKETCH_TRUNK, SKETCH_LIMBS), into `out` (about: the ground taken as
+  // level under him; his pelvis HIPS up the model, on every preset).
+  lieSketch(variant, mirror, back, dx, dz, push, out, plan = null) {
     const L = LIE[variant];
     const k = this.stature.height;
     const rho = (Array.isArray(L.rho) ? L.rho[back ? 0 : 1] : L.rho) * mirror;
     const c = Math.cos(rho);
     const sn = Math.sin(rho);
-    const pelvis = (this.body ? this.body.t.pelvisY : HIPS) * k;
-    const px = this.pos.x + dx * (L.reach * k + push);
-    const pz = this.pos.z + dz * (L.reach * k + push);
+    const pelvis = HIPS * k;
+    const px = plan ? plan.ex : this.pos.x + dx * (L.reach * k + push);
+    const pz = plan ? plan.ez : this.pos.z + dz * (L.reach * k + push);
     let i = 0;
     // (a point of his own space: up his length from the pelvis, and to his
     // left as he lies, along (-dz, dx): his own x and z rolled by rho)
@@ -1590,16 +1745,26 @@ export class Agent {
     return out;
   }
 
-  // The bodies lying near him (their feet within CORPSE_NEAR m of his): the
-  // points of each, as its bones lie (dropItems) or will (lieSketch), and of
-  // the things it let fall (dropItems: dropAt).
-  corpsesNear() {
+  // Where he lies, about, as those who fall by him ask (corpsesNear,
+  // dropItems): his feet; a rider's pelvis where his path ends (falls.js).
+  lieX() {
+    const p = this.fallPlan;
+    return p && p.kind ? p.ex : this.pos.x;
+  }
+  lieZ() {
+    const p = this.fallPlan;
+    return p && p.kind ? p.ez : this.pos.z;
+  }
+
+  // The bodies lying near (x, z) (where they lie within CORPSE_NEAR m of it:
+  // lieX, lieZ): the points of each as it will lie (lieSketch, as it was
+  // worked out as he died: the same on every preset and whatever was posed).
+  corpsesNear(x, z) {
     const out = [];
     for (const c of this.battle.corpses || []) {
       if (c === this || c.disposed || !c.lieAt) continue;
-      if (Math.hypot(c.pos.x - this.pos.x, c.pos.z - this.pos.z) > CORPSE_NEAR) continue;
-      out.push(c.lying || c.lieAt);
-      if (c.dropAt) out.push(c.dropAt);
+      if (Math.hypot(c.lieX() - x, c.lieZ() - z) > CORPSE_NEAR) continue;
+      out.push(c.lieAt);
     }
     return out;
   }
@@ -1610,17 +1775,23 @@ export class Agent {
   // groundFit). The root's rotation and place at the start of the fall and
   // at its end, and his own space's ground (sky . p = c, `sky` the side up).
   // `push`: he lands that much farther than LIE's reach. (LIE is the
-  // model's: all of it k times as far for a man k times as tall.)
-  lieLayout(variant, mirror, dx, dz, push = 0) {
+  // model's: all of it k times as far for a man k times as tall.) A rider
+  // (`plan`, falls.js) lies with his pelvis where his path ends; his fall
+  // begins where his root was in the saddle as last shown, carried on to
+  // where his horse was as he died (ride: its pelvis off his path's start,
+  // the way he rolls over: fallRoot).
+  lieLayout(variant, mirror, dx, dz, push = 0, plan = null) {
     const L = LIE[variant];
     const terrain = this.battle.terrain;
     const k = this.stature.height;
     const rho = (Array.isArray(L.rho) ? L.rho[this.fallDir > 0 ? 0 : 1] : L.rho) * mirror;
     const sky = new THREE.Vector3(Math.sin(rho), 0, Math.cos(rho));
-    // his pelvis lands `reach` m from his feet; the ground under the body
-    const x = this.pos.x + dx * (L.reach * k + push);
-    const z = this.pos.z + dz * (L.reach * k + push);
-    const fit = groundFit((px, pz) => terrain.heightAt(px, pz), x, z, dx, dz, this.pos, undefined, k);
+    // his pelvis lands `reach` m from his feet (a rider's at his path's
+    // end); the ground under the body
+    const x = plan ? plan.ex : this.pos.x + dx * (L.reach * k + push);
+    const z = plan ? plan.ez : this.pos.z + dz * (L.reach * k + push);
+    const floor = plan ? new THREE.Vector3(x, terrain.heightAt(x, z), z) : this.pos;
+    const fit = groundFit((px, pz) => terrain.heightAt(px, pz), x, z, dx, dz, floor, undefined, k);
     const n = fitNormal(fit, dx, dz);
     const along = new THREE.Vector3(dx, fit.a, dz).normalize();
     // own (up, sky, up x sky) to the world's (along, n, along x n)
@@ -1633,12 +1804,82 @@ export class Agent {
     const hp = lieHeight(rho, k * this.stature.waist);
     const g = new THREE.Vector3(x, fit.y, z);
     const r1 = F.c.copy(pelvis).addScaledVector(sky, -hp).applyQuaternion(q1).negate().add(g).clone();
-    return {
+    const lie = {
       variant, mirror, push, rho, sky, dx, dz, n, g, pelvis, q1, r1, k,
       c: sky.dot(pelvis) - hp,
-      q0: new THREE.Quaternion().setFromAxisAngle(tmpV.set(0, 1, 0), this.yaw),
+      q0: new THREE.Quaternion().setFromAxisAngle(tmpV.set(0, 1, 0), this.bodyYaw),
       r0: this.pos.clone(),
+      ride: null,
     };
+    if (plan) {
+      // (the root in the saddle as last shown: its height over the ground,
+      // its pitch, yaw and roll)
+      const root = this.rig.root;
+      lie.q0.copy(root.quaternion);
+      lie.r0.y += root.position.y - terrain.heightAt(root.position.x, root.position.z);
+      // (the realistic body's pelvis where the saddle has it in his own
+      // space: he turns about it, rideRoot)
+      const pivot = pelvis.clone();
+      if (this.body) {
+        const o = this.body.object;
+        o.updateMatrix();
+        pivot.setFromMatrixPosition(this.body.bones.pelvis.matrixWorld).applyMatrix4(o.matrix);
+      }
+      const off = F.a.copy(pivot).applyQuaternion(lie.q0).add(lie.r0);
+      off.x -= plan.x0;
+      off.y -= plan.y0;
+      off.z -= plan.z0;
+      lie.ride = {
+        pivot,
+        air: new THREE.Quaternion(),
+        lift: this.body ? Math.max(RIDE_OVER_LEAST[0], overHorse(plan, terrain, HORSE_BACK, this.rideBalls(plan), off.x, off.y, off.z)) : Math.max(RIDE_OVER_LEAST[1], overHorse(plan, terrain, LOW_HORSE_BACK, this.rideBalls(plan), off.x, off.y, off.z)),
+        off: off.clone(),
+        axis: new THREE.Vector3(plan.fx, 0, plan.fz),
+        level: new THREE.Quaternion().setFromAxisAngle(tmpV.set(0, 1, 0), Math.atan2(plan.fx, plan.fz)),
+        p1: F.b.copy(pelvis).applyQuaternion(q1).add(r1).clone(),
+      };
+    }
+    return lie;
+  }
+
+  // The balls of him kept out of the back of the horse that runs on from
+  // under him as he falls from its saddle (falls.js overHorse): his pelvis
+  // (RIDE_OVER), his elbows and hands as they were last shown (RIDE_OVER_ARM:
+  // off his pelvis in the horse's frame), the procedural body's far knee as
+  // it comes over its croup (RIDE_OVER_FAR, to the side away from the one he
+  // falls to: the stiff leg goes over it as the croup comes up a slope).
+  rideBalls(plan) {
+    const low = this.body ? 0 : 1;
+    const out = new Float64Array(BALL * 6);
+    out[3] = RIDE_OVER[low];
+    out[4] = ALL_PARTS;
+    const far = RIDE_OVER_FAR[low];
+    if (far) {
+      out[5] = -plan.side * far[0];
+      out[6] = far[1];
+      out[7] = far[2];
+      out[8] = far[3];
+      out[9] = far[4];
+    }
+    this.rig.root.updateMatrixWorld(true);
+    const at = (o, v) => (this.body ? v.setFromMatrixPosition(RB.m.multiplyMatrices(this.body.object.matrixWorld, o.matrixWorld)) : o.getWorldPosition(v));
+    const r = this.rig;
+    const B = this.body && this.body.bones;
+    const pelvis = at(this.body ? B.pelvis : r.hips, RB.a);
+    const pts = this.body ? [B.lowerarm_l, B.hand_l, B.lowerarm_r, B.hand_r] : [r.armL, r.handL, r.armR, r.handR];
+    for (let k = 0; k < 4; k++) {
+      const v = at(pts[k], RB.b);
+      // (the procedural arm from its shoulder: its elbow half way to the hand)
+      if (!this.body && k % 2 === 0) v.lerp(at(pts[k + 1], RB.c), 0.5);
+      v.sub(pelvis);
+      const i = BALL * (2 + k);
+      out[i] = v.x * plan.fz - v.z * plan.fx;
+      out[i + 1] = v.y;
+      out[i + 2] = v.x * plan.fx + v.z * plan.fz;
+      out[i + 3] = RIDE_OVER_ARM;
+      out[i + 4] = ALL_PARTS;
+    }
+    return out;
   }
 
   // ---- per-frame update ------------------------------------------------------------------------
@@ -1694,6 +1935,17 @@ export class Agent {
     }
     // crossbows reload automatically
     if (this.action.s === 'idle' && this.weapon.cls === 'crossbow' && !this.loaded && (this.ammo[this.weapons[this.wi]] || 0) > 0) this.startReload();
+    // an archer's side-on stance, held between shots while he stands, as
+    // drawPose has the drawn body (for where he falls: die)
+    if (this.weapon.cls === 'bow') {
+      const s = this.action.s;
+      if (s === 'draw' || s === 'aim' || s === 'recover') this.stanceLeft = STANCE_HOLD;
+      else this.stanceLeft = this.horse || this.vel.lengthSq() < 1 ? Math.max(0, this.stanceLeft - dt) : 0;
+      this.sideTurn = clamp(this.sideTurn + (this.stanceLeft > 0 ? dt : -dt) * SIDE_RATE, 0, 1);
+    } else if (this.sideTurn > 0) {
+      this.stanceLeft = 0;
+      this.sideTurn = Math.max(0, this.sideTurn - dt * SIDE_RATE);
+    }
     // couched lance
     const w = this.weapon;
     if (this.horse && w.lance && this.action.s === 'idle' && this.horse.speed > 7 && this.couchCd <= 0) this.couched = true;
@@ -1720,7 +1972,24 @@ export class Agent {
   integrate(dt) {
     const terrain = this.battle.terrain;
     if (!this.alive) {
-      this.fallT = Math.min(1, this.fallT + dt / FALL_TIME);
+      this.fallS += dt;
+      const p = this.fallPlan;
+      if (!p.on) {
+        this.fallT = Math.min(1, this.fallT + dt / this.fallTime);
+        return;
+      }
+      // a rider's pos on the ground under his pelvis as it goes (falls.js),
+      // where he lies once his fall is over
+      if (this.fallS >= p.time) {
+        p.on = false;
+        this.fallT = 1;
+        this.pos.x = p.ex;
+        this.pos.z = p.ez;
+      } else {
+        this.fallT = this.fallS / p.time;
+        groundAt(p, this.fallS, this.pos);
+      }
+      this.pos.y = terrain.heightAt(this.pos.x, this.pos.z);
       return;
     }
     if (this.horse) {
@@ -2865,6 +3134,10 @@ export class Agent {
   // first to his knees, and along the ground to where it lies.
   fallRoot(root, g) {
     const lie = this.lie;
+    if (lie.ride) {
+      this.rideRoot(root);
+      return;
+    }
     const back = this.fallDir > 0;
     const tip = back ? Math.pow(g, 2.2) : g * g;
     const drop = back ? Math.min(1, (g / 0.6) ** 2) : 0.45 * Math.min(1, (g / 0.4) ** 2) + 0.55 * smoothstep(0.4, 1, g);
@@ -2876,12 +3149,65 @@ export class Agent {
     root.position.copy(lie.pelvis).applyQuaternion(root.quaternion).negate().add(p);
   }
 
+  // A rider's root as he falls from the saddle (falls.js; fallS s in): his
+  // pelvis on his path, off it as it was in the saddle (lieLayout: ride.off)
+  // up and down until he touches the ground and to the side until he has
+  // slid half way, then down to where it lies; his frame from the saddle's
+  // (its pitch and roll gone by RIDE_LEVEL s) rolled over to the side he
+  // falls to, RIDE_ROLL rad as he touches the ground (faster and faster, by
+  // the power RIDE_ROLL_POW of the time), then turning to the frame he lies
+  // in as he slides. At once as he dies, the root in the saddle.
+  rideRoot(root) {
+    const lie = this.lie;
+    const R = lie.ride;
+    const p = this.fallPlan;
+    const t = Math.min(this.fallS, p.time);
+    const air = p.air;
+    const q = root.quaternion.slerpQuaternions(lie.q0, R.level, smoothstep(0, RIDE_LEVEL, t));
+    const roll = RIDE_ROLL * Math.pow(Math.min(1, t / air), RIDE_ROLL_POW);
+    q.premultiply(F.q.setFromAxisAngle(R.axis, -p.side * roll));
+    const ground = p.time - air;
+    const turn = this.body ? RIDE_TURN : RIDE_TURN_LOW;
+    // (the frame he falls in before he turns to lie: the procedural body's
+    // far leg is held in it, lowRideLegs)
+    R.air.copy(q);
+    q.slerp(lie.q1, smoothstep(air - turn[0], air + turn[1] * ground, t));
+    const terrain = this.battle.terrain;
+    const at = pathAt(p, t, terrain, F.at);
+    const off = R.off;
+    const keep = 1 - smoothstep(air, air + 0.5 * ground, t);
+    const down = 1 - smoothstep(0, air, t);
+    // (on the ground: down to as high over it as it lies by RIDE_DOWN s, and
+    // over by as much as where it lies is off his path's end)
+    const lying = smoothstep(air, p.time, t);
+    const P = F.c.set(at.x + off.x * keep + (R.p1.x - p.ex) * lying, at.y + off.y * down + overLift(p, R.lift, t), at.z + off.z * keep + (R.p1.z - p.ez) * lying);
+    if (t > air) P.y += (R.p1.y - terrain.heightAt(p.ex, p.ez) - FALL.touch) * smoothstep(air, air + RIDE_DOWN, t);
+    // (about his pelvis as it goes from the saddle's to its rest: the
+    // realistic body's, SkinnedHuman.fall)
+    const pivot = F.d.lerpVectors(R.pivot, lie.pelvis, this.body ? smoothstep(0, air + RIDE_FALL.trunk, t) : 1);
+    // (his head no lower than RIDE_HEAD over the ground: the body up by as
+    // much as it would be in it, as he lands on his shoulder)
+    const head = F.a.set(0, RIDE_HEAD[0] * lie.k, 0).sub(pivot).applyQuaternion(q).add(P);
+    const low = terrain.heightAt(head.x, head.z) + RIDE_HEAD[1] * lie.k - head.y;
+    if (low > 0) P.y += low;
+    root.position.copy(pivot).applyQuaternion(q).negate().add(P);
+  }
+
+  // How far the procedural body is on its way to lying (lieRig): eased by the
+  // share of his fall; a rider's by the time he touches the ground and a
+  // moment more (RIDE_LOW s: falls.js).
+  lowFall() {
+    const p = this.fallPlan;
+    if (this.lie && this.lie.ride) return smoothstep(0, p.air + RIDE_LOW, Math.min(this.fallS, p.time));
+    return ease(this.fallT);
+  }
+
   // The procedural body lying (the low graphics), `w` of the way there from
   // how he stood as he died: its torso and head turned as LIE's spine and
   // head, its straight limbs pointed at where LIE puts the wrists and
   // ankles, their ends on the ground (an arm drawn shorter or longer, to a
   // bowstring or a haft, back to its length).
-  lieRig(w) {
+  lieRig(w, s = Infinity) {
     const r = this.rig;
     const lie = this.lie;
     const L = LIE[lie.variant];
@@ -2891,6 +3217,9 @@ export class Agent {
       const torso = F.q.setFromEuler(lieTurn(L.spine, lie.mirror, F.e));
       // (the torso, neck and arms from where they were as he died)
       lie.rig = {
+        // (a rider's legs from the saddle's turn of them; a man's on foot
+        // from straight down)
+        legs: lie.ride ? [r.legL.rotation.x, r.legL.rotation.z, r.legR.rotation.x, r.legR.rotation.z] : [0, 0, 0, 0],
         from_t: r.torso.quaternion.clone(),
         from_n: r.neck.quaternion.clone(),
         from_l: r.armL.quaternion.clone(),
@@ -2899,7 +3228,7 @@ export class Agent {
         scale_r: r.armR.scale.y,
         scale_h: r.handR.scale.y,
       };
-      for (const [limb, from, len, clear] of [['arm_l', r.armL, 0.6, 0.04], ['arm_r', r.armR, 0.6, 0.04], ['leg_l', r.legL, 0.9, 0.06], ['leg_r', r.legR, 0.9, 0.06]]) {
+      for (const [limb, from, len, clear] of [['arm_l', r.armL, LOW_HAND, LOW_CLEAR[1]], ['arm_r', r.armR, LOW_HAND, LOW_CLEAR[1]], ['leg_l', r.legL, LOW_SOLE, LOW_CLEAR[0]], ['leg_r', r.legR, LOW_SOLE, LOW_CLEAR[0]]]) {
         const leg = limb[0] === 'l';
         // its root in his own space (the rig's, his height times larger)
         const root = F.a.copy(from.position);
@@ -2912,17 +3241,122 @@ export class Agent {
         if (leg) lie.rig[limb] = [Math.atan2(-d.z, -d.y), Math.asin(clamp(d.x, -1, 1))];
         else lie.rig[limb] = armQuat([d.x, d.y, d.z], [0, 0, 1], new THREE.Quaternion()).premultiply(F.q2.copy(torso).invert());
       }
+      // (a rider's legs: their turns in the saddle, at their keys and lying,
+      // each as its way and its twist about it: lowRideLegs)
+      if (lie.ride) {
+        const p = this.fallPlan;
+        const g = lie.rig.legs;
+        const turn = (x, z) => {
+          const d = new THREE.Vector3();
+          return { d, tw: legWay(F.q.setFromEuler(F.e.set(x, 0, z)), d), q: F.q.clone() };
+        };
+        lie.rig.turns = [0, 1].map((i) => {
+          const side = i ? -1 : 1;
+          const key = side === p.side ? LOW_NEAR : LOW_FAR;
+          const lying = i ? lie.rig.leg_r : lie.rig.leg_l;
+          const t = [turn(g[2 * i], g[2 * i + 1]), turn(key[0], side * key[1]), turn(lying[0], lying[1])];
+          // (the twists the nearer way round from the one before: kept so)
+          t[1].tw = t[0].tw + wrapAngle(t[1].tw - t[0].tw);
+          t[2].tw = t[1].tw + wrapAngle(t[2].tw - t[1].tw);
+          return t;
+        });
+      }
     }
     const k = lie.rig;
     r.torso.quaternion.slerpQuaternions(k.from_t, F.q.setFromEuler(lieTurn(L.spine, lie.mirror * w, F.e)), w);
     r.neck.quaternion.slerpQuaternions(k.from_n, F.q.setFromEuler(lieTurn(L.head, lie.mirror * w, F.e)), w);
-    r.legL.rotation.set(k.leg_l[0] * w, 0, k.leg_l[1] * w);
-    r.legR.rotation.set(k.leg_r[0] * w, 0, k.leg_r[1] * w);
+    const g = k.legs;
+    if (lie.ride) this.lowRideLegs(k, s);
+    else {
+      r.legL.rotation.set(g[0] + (k.leg_l[0] - g[0]) * w, 0, g[1] + (k.leg_l[1] - g[1]) * w);
+      r.legR.rotation.set(g[2] + (k.leg_r[0] - g[2]) * w, 0, g[3] + (k.leg_r[1] - g[3]) * w);
+    }
     r.armL.quaternion.slerpQuaternions(k.from_l, k.arm_l, w);
     r.armR.quaternion.slerpQuaternions(k.from_r, k.arm_r, w);
     r.armL.scale.y = k.scale_l + (1 - k.scale_l) * w;
     r.armR.scale.y = k.scale_r + (1 - k.scale_r) * w;
     r.handR.scale.y = k.scale_h + (1 - k.scale_h) * w;
+    // (a rider's hands kept out of the ground: each arm turned up about its
+    // shoulder as far as that takes)
+    if (lie.ride) {
+      this.lowAbove(r.armL, r.torso, LOW_HAND * r.armL.scale.y, LOW_CLEAR[1]);
+      this.lowAbove(r.armR, r.torso, LOW_HAND * r.armR.scale.y, LOW_CLEAR[1]);
+    }
+  }
+
+  // The procedural rider's legs `s` s into his fall from the saddle (lieRig;
+  // Infinity: as he lies), each as its way and its twist (legBetween,
+  // legTurn: no flip as they swing round): from the saddle's turn of them,
+  // the near one (on the side he falls to) down and out, the far one out and
+  // up over the horse's back (LOW_NEAR, LOW_FAR); then to how they lie, the
+  // near one as his frame turns to the one he lies in, the far one, held up
+  // meanwhile, as he comes to the ground; never into it (lowAbove).
+  lowRideLegs(k, s) {
+    const r = this.rig;
+    const p = this.fallPlan;
+    const t = Math.min(s, p.time);
+    for (let i = 0; i < 2; i++) {
+      const leg = i ? r.legR : r.legL;
+      const turns = k.turns[i];
+      const saddle = turns[0];
+      const key = turns[1];
+      const lying = turns[2];
+      const d = LEG.d;
+      let e;
+      let down;
+      if ((i ? -1 : 1) === p.side) {
+        // the near one to how it lies as his frame turns to the one he lies
+        // in (rideRoot)
+        e = smoothstep(0, LOW_NEAR[2], t);
+        legBetween(saddle.d, key.d, e, d);
+        down = smoothstep(p.air - RIDE_TURN_LOW[0], p.air + RIDE_TURN_LOW[1] * (p.time - p.air), t);
+      } else {
+        // the far one at once as fast as his body leaves it (it is on the
+        // horse's far side), held up as it is in the frame he falls in
+        // (rideRoot: ride.air) while he turns to lie, down to how it lies
+        // as he comes to the ground
+        e = Math.sin(HALF_PI * Math.min(1, t / LOW_FAR[2]));
+        legBetween(saddle.d, key.d, e, d);
+        d.applyQuaternion(r.hips.quaternion).applyQuaternion(this.lie.ride.air).applyQuaternion(F.q.copy(r.root.quaternion).invert()).applyQuaternion(F.q2.copy(r.hips.quaternion).invert());
+        down = smoothstep(p.air - LOW_FAR[3], Math.min(p.time, p.air + LOW_FAR[4]), t);
+      }
+      legBetween(d, lying.d, down, d);
+      const tw = saddle.tw + (key.tw - saddle.tw) * e;
+      legTurn(d, tw + (lying.tw - tw) * down, leg.quaternion);
+      this.lowAbove(leg, r.hips, LOW_SOLE, LOW_CLEAR[0]);
+    }
+  }
+
+  // A limb of the procedural rig (`o`, on `parent`: the hips or the torso;
+  // its end `len` m down its y, the model's) with its end no lower than
+  // `clear` m (the model's) over the ground: turned up about its root as far
+  // as that takes (in the world, about the level line across its way).
+  lowAbove(o, parent, len, clear) {
+    const r = this.rig;
+    const root = r.root;
+    const k = root.scale.x;
+    // (its parent's turn in the world, and its root's place: on the hips or
+    // on the torso on them)
+    const pq = F.q2.copy(root.quaternion).multiply(r.hips.quaternion);
+    const at = F.a.copy(o.position);
+    if (parent !== r.hips) {
+      at.applyQuaternion(parent.quaternion).add(parent.position).applyQuaternion(r.hips.quaternion);
+      pq.multiply(parent.quaternion);
+    } else at.applyQuaternion(r.hips.quaternion);
+    at.add(r.hips.position).multiplyScalar(k).applyQuaternion(root.quaternion).add(root.position);
+    // (its end)
+    const v = F.b.set(0, -len * k, 0).applyQuaternion(o.quaternion).applyQuaternion(pq);
+    const ex = at.x + v.x;
+    const ez = at.z + v.z;
+    const low = this.battle.terrain.heightAt(ex, ez) + clear * k - (at.y + v.y);
+    if (!(low > 0)) return;
+    const l = v.length();
+    const turn = Math.asin(clamp((v.y + low) / l, -1, 1)) - Math.asin(clamp(v.y / l, -1, 1));
+    const axis = F.c.set(-v.z, 0, v.x);
+    if (!(turn > 0) || axis.lengthSq() < 1e-10) return;
+    // (the turn in its parent's frame)
+    axis.normalize().applyQuaternion(F.q.copy(pq).invert());
+    o.quaternion.premultiply(F.q.setFromAxisAngle(axis, turn));
   }
 
   // As his fall begins, the weapon he held and his shield (and what he
@@ -2955,13 +3389,23 @@ export class Agent {
       for (let i = 0; i < pts.length; i += 2) if (Math.hypot(pts[i] - mid.x, pts[i + 1] - mid.z) < DROP_REACH) list.push(pts[i], pts[i + 1]);
     };
     for (const c of this.battle.corpses || []) {
-      if (c === this || c.disposed || !c.lieAt || Math.hypot(c.pos.x - this.pos.x, c.pos.z - this.pos.z) > CORPSE_NEAR) continue;
+      if (c === this || c.disposed || !c.lieAt || Math.hypot(c.lieX() - this.lieX(), c.lieZ() - this.lieZ()) > CORPSE_NEAR) continue;
       keep(others.body, c.lying || c.lieAt);
       if (c.dropFoot) keep(others.items, c.dropFoot);
     }
+    // (a rider's off the dead horses lying by him: falls.js inDeadHorse)
+    const ride = this.lie.ride ? this.fallPlan : null;
+    if (ride) {
+      const dead = (this.battle.deadHorses || []).filter((h) => Math.hypot(h.pos.x - mid.x, h.pos.z - mid.z) < DROP_REACH + DEAD_REACH);
+      if (dead.length) others.off = (x, z, r) => dead.some((h) => inDeadHorse(h, x, z, r + RIDE_DROP[2]));
+    }
+    // (a rider's laid as if carried along his path to its end: as near his
+    // body as they were as he let go)
+    if (ride) groundAt(ride, Math.min(this.fallS, ride.time), F.at);
     const list = held.map(([h, box, from]) => {
       const to = new THREE.Matrix4();
-      const clear = layFlat(heightAt, box, from, body, to, h === this.shieldMesh, this.lie, items, others);
+      const carried = ride ? F.m.copy(from).premultiply(F.m2.makeTranslation(ride.ex - F.at.x, 0, ride.ez - F.at.z)) : from;
+      const clear = layFlat(heightAt, box, carried, body, to, h === this.shieldMesh, this.lie, items, others);
       footprint(box, to, items);
       this.battle.props.toWorld(h, from);
       // its box's centre and its turn, where it was let go and where it lies
@@ -2971,8 +3415,22 @@ export class Agent {
       d.c1 = centre.clone().applyMatrix4(to);
       d.q0 = h.quaternion.clone();
       d.q1 = new THREE.Quaternion().setFromRotationMatrix(to);
-      // (as long as it takes to fall that far, over before his fall is)
-      d.time = clamp(Math.sqrt((2 * Math.max(0, d.c0.y - d.c1.y)) / 9.8), DROP_TIME[0], Math.min(DROP_TIME[1], (1 - d.g0) * FALL_TIME));
+      // (as long as it takes to fall that far, over before his fall is; a
+      // rider's by a moment after he touches the ground, and carried along
+      // his path: from where his pelvis was as he let go, s0, x0, z0;
+      // high over the ground as it will lie, up)
+      d.time = clamp(Math.sqrt((2 * Math.max(0, d.c0.y - d.c1.y)) / 9.8), DROP_TIME[0], Math.min(DROP_TIME[1], (1 - d.g0) * this.fallTime));
+      if (ride) {
+        d.s0 = this.fallS;
+        d.x0 = F.at.x;
+        d.z0 = F.at.z;
+        d.up = d.c1.y - terrain.heightAt(d.c1.x, d.c1.z);
+        d.time = clamp(Math.sqrt((2 * Math.max(0, d.c0.y - d.c1.y)) / 9.8), RIDE_DROP[0], Math.max(RIDE_DROP[0], ride.air + RIDE_DROP[1] - d.s0));
+        // (how near the horse's body it is as he lets go)
+        d.horse = this.body ? ITEM_HORSE : LOW_ITEM_HORSE;
+        d.near = new Float64Array(d.horse.length);
+        outOfHorse(ride, d.s0, terrain, d.horse, RIDE_DROP_HORSE, F.b.copy(d.c0), d.near, true, !this.body);
+      }
       return d;
     });
     this.drops = { list, heightAt };
@@ -3003,7 +3461,7 @@ export class Agent {
     for (const o of [r.neck, r.hips, r.torso, r.armL, r.armR, r.handL, r.handR]) add(o.getWorldPosition(tmpV));
     for (const leg of [r.legL, r.legR]) for (const y of [-0.45, -0.9]) add(leg.localToWorld(tmpV.set(0, y, 0)));
     this.fallRoot(r.root, this.fallT);
-    this.lieRig(ease(this.fallT));
+    this.lieRig(this.lowFall(), this.fallS);
     return pts;
   }
 
@@ -3012,9 +3470,13 @@ export class Agent {
   // never into the ground; by the time into his fall (paused, they stay).
   fallItems() {
     const { list, heightAt } = this.drops;
+    if (this.lie.ride) {
+      this.rideItems(list, heightAt);
+      return;
+    }
     for (const d of list) {
       if (d.t >= 1) continue;
-      const t = clamp(((this.fallT - d.g0) * FALL_TIME) / d.time, 0, 1);
+      const t = clamp(((this.fallT - d.g0) * this.fallTime) / d.time, 0, 1);
       d.t = t;
       const h = d.h;
       h.quaternion.slerpQuaternions(d.q0, d.q1, t);
@@ -3028,6 +3490,36 @@ export class Agent {
     }
   }
 
+  // A rider's things falling with him (falls.js: his path): carried along
+  // with his pelvis from where he let go of them (until he touches the
+  // ground, eased), and along his slide to where they lie by him; down
+  // faster and faster to as high over the ground as they will lie, turning
+  // over as they go, never into the ground nor into the horse he fell from
+  // (falls.js outOfHorse); by the time into his fall.
+  rideItems(list, heightAt) {
+    const p = this.fallPlan;
+    const s = Math.min(this.fallS, p.time);
+    const at = groundAt(p, s, F.at);
+    const w = smoothstep(0, p.air, s);
+    for (const d of list) {
+      if (d.end) continue;
+      const t = clamp((s - d.s0) / d.time, 0, 1);
+      d.t = t;
+      d.end = s >= p.time;
+      const h = d.h;
+      h.quaternion.slerpQuaternions(d.q0, d.q1, t);
+      const c = F.a.set(d.c0.x + (at.x - d.x0) + (d.c1.x - p.ex - d.c0.x + d.x0) * w, 0, d.c0.z + (at.z - d.z0) + (d.c1.z - p.ez - d.c0.z + d.z0) * w);
+      const y1 = heightAt(c.x, c.z) + d.up;
+      c.y = d.c0.y + (y1 - d.c0.y) * t * t;
+      if (!d.end) outOfHorse(p, s, this.battle.terrain, d.horse, RIDE_DROP_HORSE, c, d.near, false, !this.body);
+      h.position.copy(d.centre).applyQuaternion(h.quaternion).negate().add(c);
+      if (!d.end) {
+        h.updateMatrix();
+        h.position.y += Math.max(0, DROP_CLEAR - lowest(heightAt, d.box, h.matrix));
+      }
+    }
+  }
+
   // Pose the (procedural) rig; a skinned body then follows it.
   animateRig(dt, arm = true) {
     const r = this.rig;
@@ -3035,7 +3527,7 @@ export class Agent {
     if (!this.alive) {
       this.fallRoot(root, this.fallT);
       // (the realistic body bends itself: SkinnedHuman.fall)
-      if (!this.body) this.lieRig(ease(this.fallT));
+      if (!this.body) this.lieRig(this.lowFall(), this.fallS);
       return;
     }
     const w = this.weapon;

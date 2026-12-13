@@ -227,6 +227,90 @@ export function horseParts(h) {
   return HORSE_PARTS.map((c) => horseCapsule(h, c, c.name));
 }
 
+// The procedural horse (the lowest preset's: models.js horseBodyGeo, its
+// shapes as capsules, each as wide as the shape is across): in its body's
+// frame (the barrel, the chest and hindquarters, the withers, the neck in
+// two, the head), and the hind and fore thighs in their legs' (`leg`:
+// models.js buildHorse's legs, hind 2 and 3). (The first four are
+// falls.js LOW_HORSE_BACK, kept here on their own: the instrument measures
+// the pose that uses those; change them together.)
+export const LOW_HORSE_PARTS = [
+  { name: 'barrel', a: [0, 1.3, -0.5], b: [0, 1.3, 0.46], r: 0.29 },
+  { name: 'barrel', a: [0, 1.32, 0.56], b: [0, 1.32, 0.64], r: 0.3 },
+  { name: 'croup', a: [0, 1.38, -0.54], b: [0, 1.38, -0.58], r: 0.33 },
+  { name: 'barrel', a: [0, 1.5, 0.44], b: [0, 1.5, 0.56], r: 0.18 },
+  { name: 'neck', a: [0, 1.42, 0.68], b: [0, 1.72, 0.9], r: 0.17 },
+  { name: 'neck', a: [0, 1.72, 0.9], b: [0, 2.02, 1.12], r: 0.12 },
+  { name: 'head', a: [0, 2.07, 1.16], b: [0, 1.9, 1.58], r: 0.09 },
+  { name: 'thigh', a: [0, 0.1, -0.02], b: [0, -0.48, -0.1], r: 0.11, leg: 2 },
+  { name: 'thigh', a: [0, 0.1, -0.02], b: [0, -0.48, -0.1], r: 0.11, leg: 3 },
+  { name: 'thigh', a: [0, 0.1, 0.03], b: [0, -0.5, 0], r: 0.09, leg: 0 },
+  { name: 'thigh', a: [0, 0.1, 0.03], b: [0, -0.5, 0], r: 0.09, leg: 1 },
+];
+
+// The whole horse as it is posed now (a fall's measure, stage 4.6 step 4):
+// the realistic horse's parts moved and turned with its back (its bob, its
+// pitch and roll: SkinnedHorse.bodyPoint) on its root (where it is and its
+// heading, a dead one's as it lies); the procedural one's on its body and
+// legs as they are posed (LOW_HORSE_PARTS).
+export function horsePartsPosed(h) {
+  const rig = h.rig;
+  if (!rig) return horseParts(h);
+  if (!rig.skinned) {
+    rig.root.updateMatrixWorld(true);
+    return LOW_HORSE_PARTS.map((c) => {
+      const m = c.leg === undefined ? rig.body.matrixWorld : rig.legs[c.leg].matrixWorld;
+      return { name: c.name, a: new THREE.Vector3().fromArray(c.a).applyMatrix4(m), b: new THREE.Vector3().fromArray(c.b).applyMatrix4(m), r: c.r };
+    });
+  }
+  rig.root.updateMatrixWorld(true);
+  const m = rig.root.matrixWorld;
+  return HORSE_PARTS.map((c) => ({
+    name: c.name,
+    a: rig.bodyPoint(new THREE.Vector3().fromArray(c.a), new THREE.Vector3()).applyMatrix4(m),
+    b: rig.bodyPoint(new THREE.Vector3().fromArray(c.b), new THREE.Vector3()).applyMatrix4(m),
+    r: c.r,
+  }));
+}
+
+// The gap (m; <= 0: in each other) of every capsule of `x` against every one
+// of `y`: [i][j]
+export function pairGaps(x, y) {
+  return x.map((c) => y.map((d) => segSeg(c.a, c.b, d.a, d.b, SS).d - c.r - d.r));
+}
+
+// How far a fallen rider's body broke the rule against the horse he fell
+// from (m; > 0: broken), pair by pair (a capsule of his against a part of
+// the horse) against the pairs' gaps in the saddle (`saddle`, pairGaps):
+// apart then, closer than -HORSE_TOUCH; in each other then, deeper than
+// then (+HORSE_DEEPER), or after HORSE_OUT s still in each other. `gapsNow`
+// the pairs' gaps `t` s into the fall. Returns the worst of the three
+// { into, deeper, late }, and which pair broke `into` most (intoOf: [his,
+// the horse's]).
+// (the plan's numbers, kept here apart from falls.js' own: the instrument
+// stands on its own)
+export const HORSE_TOUCH = 0.01;
+export const HORSE_DEEPER = 0.005;
+export const HORSE_OUT = 0.15;
+export function horseRule(saddle, gapsNow, t, out = { into: -Infinity, deeper: -Infinity, late: -Infinity }) {
+  for (let i = 0; i < saddle.length; i++) {
+    for (let j = 0; j < saddle[i].length; j++) {
+      const g0 = saddle[i][j];
+      const g = gapsNow[i][j];
+      if (g0 >= 0) {
+        if (-HORSE_TOUCH - g > out.into) {
+          out.into = -HORSE_TOUCH - g;
+          out.intoOf = [i, j];
+        }
+      } else {
+        out.deeper = Math.max(out.deeper, g0 - HORSE_DEEPER - g);
+        if (t >= HORSE_OUT) out.late = Math.max(out.late, -g);
+      }
+    }
+  }
+  return out;
+}
+
 // The capsules of `a`'s whole body as he is posed now, { name, a, b, r } in
 // the world: the realistic body's bones (LIMBS; its world matrices as its
 // last pose left them), or the procedural one's: the trunk from the hips to
