@@ -20,7 +20,7 @@ import { AutoResolution } from './autores.js';
 import { flushBones, SHADOW_LAYER } from './partmat.js';
 import { T, findMeleeTarget, isBlocked, attackDamage, computeDamage, speedBonus, requiredBlock } from './combat.js';
 import { trackStrike, strikeHit } from './strike.js';
-import { DEAD, THROW, planHorseSlide, slideAt, deadPitch, lowDeadLift, warmThrow } from './falls.js';
+import { DEAD, THROW, planHorseSlide, slideAt, slideTurn, deadPitch, deadSettledAt, lowDeadLift, warmThrow } from './falls.js';
 import { autoResolve } from '../world/autoresolve.js';
 import { h } from '../ui/dom.js';
 
@@ -910,8 +910,9 @@ export class Battle {
   }
 
   // A horse killed (under a living rider, Agent.killHorse): the side it
-  // falls to drawn; its slide on along its way as it falls, and where it
-  // lies from now on (falls.js planHorseSlide: h.pos).
+  // falls to drawn; its slide on along its way as it falls, and where and
+  // which way it lies from now on (falls.js planHorseSlide: h.pos, h.yaw;
+  // h.slideYaw its way as it died).
   addCorpseHorse(h) {
     h.pos = h.pos.clone();
     h.fallT = 0;
@@ -920,6 +921,7 @@ export class Battle {
     h.x0 = h.pos.x;
     h.z0 = h.pos.z;
     h.speed0 = h.speed;
+    h.slideYaw = h.yaw;
     planHorseSlide(h, this.terrain, this);
     this.deadHorses.push(h);
     const i = this.looseHorses.indexOf(h);
@@ -1340,20 +1342,20 @@ export class Battle {
         h.rig.update(h, dt, this);
         continue;
       }
-      // (its head dropped as it slides at speed: falls.js deadPitch)
-      const dropped = Math.abs(h.speed0) > DEAD.pitchSpeed[0];
-      if (!h.rig.body || (h.fallT >= 1 && was >= Math.max(h.slideT, DEAD.blend, dropped ? DEAD.pitchAt[3] : 0))) continue;
+      if (!h.rig.body || (h.fallT >= 1 && was >= deadSettledAt(h))) continue;
       if (!h.from) h.from = [h.rig.body.position.y, h.rig.body.rotation.x, ...h.rig.legs.map((l) => l.rotation.x)];
       h.fallT = Math.min(1, h.fallT + dt * DEAD.rate);
       const f = h.fallT;
       const w = slideAt(h.slideD, h.slideT, h.deadT);
       const r = h.rig.root;
-      const fx = Math.sin(h.yaw);
-      const fz = Math.cos(h.yaw);
-      const x = h.x0 + fx * w;
-      const z = h.z0 + fz * w;
+      // (along the way it slides, its body swung round as it falls)
+      const x = h.x0 + Math.sin(h.slideYaw) * w;
+      const z = h.z0 + Math.cos(h.slideYaw) * w;
+      const yaw = h.slideYaw + slideTurn(h.slideTurn, h.deadT);
+      const fx = Math.sin(yaw);
+      const fz = Math.cos(yaw);
       r.position.set(x, this.terrain.heightAt(x, z) + DEAD.lowUp * f + lowDeadLift(this.terrain, x, z, fx, fz, h.fallDir, f), z);
-      r.rotation.set(0, h.yaw, h.fallDir * (Math.PI / 2) * f);
+      r.rotation.set(0, yaw, h.fallDir * (Math.PI / 2) * f);
       const k = 1 - smoothstep(0, DEAD.blend, h.deadT);
       // (nose down about its hind hips, its forelegs folded back)
       const pitch = deadPitch(h.speed0, h.deadT);

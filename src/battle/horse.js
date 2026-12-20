@@ -9,7 +9,7 @@ import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { bytesOf, decodeLayers, lodMesh, ownSpaceSkeleton, partLook, poolBones, posed, shadowStandIn, simplified, surface, tiled } from './partmat.js';
 import { clamp, smoothstep, wrapAngle } from '../core/util.js';
-import { DEAD, slideAt, deadPitch } from './falls.js';
+import { DEAD, slideAt, slideTurn, deadPitch, deadSettledAt } from './falls.js';
 
 let T = null;
 
@@ -387,7 +387,7 @@ export class SkinnedHorse {
     if (h.alive) this.stride(h, dt, battle.terrain);
     else if (!this.lain) {
       this.fall(h);
-      this.lain = h.fallT >= 1 && h.deadT >= Math.max(h.slideT, DEAD.blend, Math.abs(h.speed0) > DEAD.pitchSpeed[0] ? DEAD.pitchAt[3] : 0);
+      this.lain = h.fallT >= 1 && h.deadT >= deadSettledAt(h);
     }
   }
 
@@ -541,16 +541,16 @@ export class SkinnedHorse {
   // ---- falling dead ------------------------------------------------------------------------
 
   // Where a dead horse is (h: its slide, falls.js planHorseSlide; deadT,
-  // fallT: Battle.updateHorses): on along its way, rolled onto its side,
-  // up on the side of its barrel, not in the ground (falls.js horseFrame
-  // has it so).
+  // fallT: Battle.updateHorses): on along its way, swung round as it falls
+  // (slideTurn), rolled onto its side, up on the side of its barrel, not in
+  // the ground (falls.js horseFrame has it so).
   place(h, terrain) {
     const f = h.fallT || 0;
     const e = f * f * (3 - 2 * f);
     const w = slideAt(h.slideD, h.slideT, h.deadT);
-    const x = h.x0 + Math.sin(h.yaw) * w;
-    const z = h.z0 + Math.cos(h.yaw) * w;
-    this.root.rotation.set(0, h.yaw, 0);
+    const x = h.x0 + Math.sin(h.slideYaw) * w;
+    const z = h.z0 + Math.cos(h.slideYaw) * w;
+    this.root.rotation.set(0, h.slideYaw + slideTurn(h.slideTurn, h.deadT), 0);
     this.root.rotateZ((h.fallDir || 1) * (Math.PI / 2) * e);
     this.root.position.set(x, (terrain ? terrain.heightAt(x, z) : h.pos.y) + DEAD.up * e, z);
   }

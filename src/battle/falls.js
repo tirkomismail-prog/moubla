@@ -278,7 +278,8 @@ export function fallPlan() {
     // when he leaves the saddle, lands (slow: on his knee), is on his hands
     // and knees (slow: begins to rise) (ts, tl, te, s); the horse's slide
     // along its way (hd m, signed: back for a horse backing) and its time
-    // (ht s), its nose down (pitch, 0..1); where he leaves the saddle (px,
+    // (ht s), its swing round as it falls (hturn rad: slideTurn), its nose
+    // down (pitch, 0..1); where he leaves the saddle (px,
     // pz), his launch up (vy, from ys over the ground there, to yl at the
     // landing), his slide's speed at the landing and its braking (w0, wd,
     // along vx, vz: hv), the way he faces and goes on as he rises (gx, gz,
@@ -296,6 +297,7 @@ export function fallPlan() {
     te: 0,
     hd: 0,
     ht: 0,
+    hturn: 0,
     pitch: 0,
     px: 0,
     pz: 0,
@@ -463,11 +465,20 @@ export function inDeadHorse(h, x, z, pad) {
 
 // How far (x, z) is within `pad` m of where the dead horse `h` lies (m; <= 0:
 // not: inDeadHorse)
+// (its yaw's sine and cosine kept for the next asking of the same horse
+// lying the same way: DD)
+const DD = { h: null, yaw: NaN, s: 0, c: 1 };
 export function deadDepth(h, x, z, pad) {
   const rx = x - h.pos.x;
   const rz = z - h.pos.z;
-  const s = Math.sin(h.yaw);
-  const c = Math.cos(h.yaw);
+  if (DD.h !== h || DD.yaw !== h.yaw) {
+    DD.h = h;
+    DD.yaw = h.yaw;
+    DD.s = Math.sin(h.yaw);
+    DD.c = Math.cos(h.yaw);
+  }
+  const s = DD.s;
+  const c = DD.c;
   const dx = Math.max(0, Math.abs(rx * c - rz * s - (h.fallDir || 1) * DEAD_ACROSS[0]) - DEAD_ACROSS[1]);
   const dz = Math.max(0, Math.abs(rx * s + rz * c - DEAD_ALONG[0]) - DEAD_ALONG[1]);
   if (dx > 0 || dz > 0) return pad - Math.hypot(dx, dz);
@@ -671,8 +682,6 @@ function bodyRoom(p, than, hd = headOf(p), bodies = NEAR.bodies) {
 export function horseClear(p, terrain, need = false) {
   let worst = -Infinity;
   let start = 0;
-  const lx = p.fz;
-  const lz = -p.fx;
   const H = HF.f;
   const lift = p.dead ? 0 : PLAN_LIFT;
   let seatY = 0;
@@ -687,8 +696,10 @@ export function horseClear(p, terrain, need = false) {
     const rx = AT.x - H[k + 1];
     const ry = AT.y + (lift > 0 && t > 0 ? overLift(p, lift, t) : 0) - H[k + 2];
     const rz = AT.z - H[k + 3];
-    const x1 = rx * lx + rz * lz;
-    let z = rx * p.fx + rz * p.fz;
+    const bx = H[k + 8];
+    const bz = H[k + 9];
+    const x1 = rx * bz - rz * bx;
+    let z = rx * bx + rz * bz;
     const ca = H[k + 4];
     const sa = H[k + 5];
     const x = x1 * ca + ry * sa;
@@ -731,8 +742,9 @@ export function horseClear(p, terrain, need = false) {
 // The horse's frame every FALL.horseStep s while he may be in the air (the
 // same for every path tried: once a death; up to `most` s): its place (x,
 // y, z), its turn about its way as it falls (cos, sin), its pitch (cos,
-// sin).
-const HF_STRIDE = 8;
+// sin), the way its body points (x, z: its way, a dead one's swung round as
+// it falls, slideTurn).
+const HF_STRIDE = 10;
 const HF_MOST = 0.8;
 const HF = { n: 0, f: new Float64Array(HF_STRIDE * (Math.ceil(HF_MOST / FALL.horseStep) + 1)) };
 function horseFrames(p, terrain, most = HF_MOST) {
@@ -748,13 +760,27 @@ function horseFrames(p, terrain, most = HF_MOST) {
     let sa = 0;
     let cp = 1;
     let sp = 0;
+    let bx = p.fx;
+    let bz = p.fz;
     if (p.dead) {
       // (sliding on along its way as it falls, a horse killed at speed under
-      // a living rider: planHorseSlide)
+      // a living rider: planHorseSlide; swung round as it falls)
       if (p.hd) {
         const w = slideAt(p.hd, p.ht, t);
         ox += p.fx * w;
         oz += p.fz * w;
+      }
+      if (p.hturn) {
+        const g = slideTurn(p.hturn, t);
+        if (g !== 0) {
+          if (g !== OWN_TURN.g) {
+            OWN_TURN.g = g;
+            OWN_TURN.c = Math.cos(g);
+            OWN_TURN.s = Math.sin(g);
+          }
+          bx = p.fx * OWN_TURN.c + p.fz * OWN_TURN.s;
+          bz = p.fz * OWN_TURN.c - p.fx * OWN_TURN.s;
+        }
       }
       const e = smooth(0, 1, Math.min(1, FALL_RATE * t));
       const a = (p.fallDir * Math.PI * e) / 2;
@@ -784,6 +810,8 @@ function horseFrames(p, terrain, most = HF_MOST) {
     H[k + 5] = sa;
     H[k + 6] = cp;
     H[k + 7] = sp;
+    H[k + 8] = bx;
+    H[k + 9] = bz;
   }
 }
 
@@ -1239,7 +1267,7 @@ const ITEM_DEEP = 1e-4;
 // for his legs and each thing he let fall. Keyed by the plan alone, every
 // field of it a number and one to a soldier, so on one battle's ground: no
 // terrain kept here past its battle)
-const HT = { ox: 0, oy: 0, oz: 0, ca: 1, sa: 0, cp: 1, sp: 0, hy: 0, hz: 0, sunk: 0, p: null, t: NaN, low: false };
+const HT = { ox: 0, oy: 0, oz: 0, ca: 1, sa: 0, cp: 1, sp: 0, fx: 0, fz: 1, hy: 0, hz: 0, sunk: 0, p: null, t: NaN, low: false };
 const HP = { x: 0, y: 0, z: 0 };
 export function horseFrame(p, t, terrain, low = false) {
   if (HT.p === p && HT.t === t && HT.low === low) return;
@@ -1254,14 +1282,24 @@ export function horseFrame(p, t, terrain, low = false) {
   let cp = 1;
   let sp = 0;
   let sunk = 0;
+  let bx = p.fx;
+  let bz = p.fz;
   if (p.dead) {
     // (a thrown rider's dead in his throw: the horse's time from its death,
-    // its slide along its way: planThrownFall, planHorseSlide)
+    // its slide along its way, swung round as it falls: planThrownFall,
+    // planHorseSlide)
     const th = p.thrown ? p.t0 + t : t;
     if (p.hd) {
       const w = slideAt(p.hd, p.ht, th);
       ox += p.fx * w;
       oz += p.fz * w;
+    }
+    if (p.hturn) {
+      const g = slideTurn(p.hturn, th);
+      const c = Math.cos(g);
+      const sn = Math.sin(g);
+      bx = p.fx * c + p.fz * sn;
+      bz = p.fz * c - p.fx * sn;
     }
     const f = Math.min(1, FALL_RATE * th);
     const e = low ? f : smooth(0, 1, f);
@@ -1276,7 +1314,7 @@ export function horseFrame(p, t, terrain, low = false) {
       const pitch = deadPitch(p.hv0, th);
       cp = Math.cos(pitch);
       sp = Math.sin(pitch);
-      oy += lowDeadLift(terrain, ox, oz, p.fx, p.fz, p.fallDir, e);
+      oy += lowDeadLift(terrain, ox, oz, bx, bz, p.fallDir, e);
     }
   } else {
     const w = horseWay(p, t);
@@ -1296,6 +1334,8 @@ export function horseFrame(p, t, terrain, low = false) {
   HT.sa = sa;
   HT.cp = cp;
   HT.sp = sp;
+  HT.fx = bx;
+  HT.fz = bz;
   HT.hy = p.dead ? DEAD.lowHips[0] : HIPS[0];
   HT.hz = p.dead ? DEAD.lowHips[1] : HIPS[1];
   HT.sunk = sunk;
@@ -1307,8 +1347,8 @@ function toHorse(p, vx, vy, vz, out) {
   const rx = vx - HT.ox;
   const ry = vy - HT.oy;
   const rz = vz - HT.oz;
-  const x1 = rx * p.fz - rz * p.fx;
-  const z1 = rx * p.fx + rz * p.fz;
+  const x1 = rx * HT.fz - rz * HT.fx;
+  const z1 = rx * HT.fx + rz * HT.fz;
   out.x = x1 * HT.ca + ry * HT.sa;
   out.y = -x1 * HT.sa + ry * HT.ca + HT.sunk;
   out.z = z1;
@@ -1330,9 +1370,9 @@ function fromHorse(p, x, y, z, out) {
   y -= HT.sunk;
   const bx = x * HT.ca - y * HT.sa;
   const by = x * HT.sa + y * HT.ca;
-  out.x = HT.ox + p.fz * bx + p.fx * z;
+  out.x = HT.ox + HT.fz * bx + HT.fx * z;
   out.y = HT.oy + by;
-  out.z = HT.oz - p.fx * bx + p.fz * z;
+  out.z = HT.oz - HT.fx * bx + HT.fz * z;
   return out;
 }
 
@@ -1602,6 +1642,7 @@ export function planSaddleFall(p, r, terrain, battle) {
   p.t0 = 0;
   p.hd = 0;
   p.ht = 0;
+  p.hturn = 0;
   p.n = n;
   p.f = f;
   p.u0 = FALL.across[0] + (((hash >>> 16) & 255) / 255) * (FALL.across[1] - FALL.across[0]);
@@ -1666,7 +1707,14 @@ export function planSaddleFall(p, r, terrain, battle) {
 // (|v| DEAD.least / 2 m), on as far as that over ground it could walk on
 // even where a trunk is in its way (it runs into the tree and lies against
 // it: a horse at speed is not stopped by a tree in a frame, and he is
-// thrown on at its speed then). It lies where its slide ends from
+// thrown on at its speed then). Where that leaves its body as it will lie in
+// less room among the trunks than where it died (in a trunk where it died
+// clear of them; corners over ground it could not walk on), it swings round
+// as it falls onto its side, from DEAD.turnAt[0] s (he has left its saddle)
+// to [1] s (it is down), eased (slideTurn): by the least turn of turnStep
+// rad at a time, up to turnMost, that lies it in as much room as where it
+// died, or else in the most room (h.slideTurn; h.yaw is then the way it
+// lies, h.slideYaw the way it slides). It lies where its slide ends from
 // its death on (h.pos: the place the falls of others look at). Its rig eased
 // from as it was last shown over DEAD.blend s (horse.js fall,
 // Battle.updateHorses: the procedural one up DEAD.lowUp m on its barrel as
@@ -1680,7 +1728,29 @@ export function planSaddleFall(p, r, terrain, battle) {
 // (lowFold of it): Battle.updateHorses). The procedural one is up on the
 // ground under its barrel (its middle lowBarrel m out from its root as it
 // lies: lowDeadLift).
-export const DEAD = { per: 0.4, most: 6, step: 0.25, least: 0.25, clear: 0.1, blend: 0.2, rate: FALL_RATE, up: DEAD_UP, lowUp: -LOW_DEAD[0], pitch: 0.25, pitchSpeed: [2, 8], pitchAt: [0.12, 0.4, 0.5, 0.9], lowHips: [1.1, -0.58], lowFold: 2.2, lowBarrel: 1.3 };
+export const DEAD = { per: 0.4, most: 6, step: 0.25, least: 0.25, clear: 0.1, turnAt: [0.15, 0.55], turnStep: 0.1, turnMost: 1.4, blend: 0.2, rate: FALL_RATE, up: DEAD_UP, lowUp: -LOW_DEAD[0], pitch: 0.25, pitchSpeed: [2, 8], pitchAt: [0.12, 0.4, 0.5, 0.9], lowHips: [1.1, -0.58], lowFold: 2.2, lowBarrel: 1.3 };
+
+// (the turns tried, turnStep at a time up to turnMost: their size, cos, sin)
+const TURNS = (() => {
+  const th = [];
+  for (let a = DEAD.turnStep; a <= DEAD.turnMost + 1e-9; a += DEAD.turnStep) th.push(a);
+  return { n: th.length, th, c: th.map(Math.cos), s: th.map(Math.sin) };
+})();
+
+// How far (rad) a horse killed under a living rider has swung round from
+// the way it slides (`turn`: its h.slideTurn) `t` s after it died.
+export function slideTurn(turn, t) {
+  return turn ? turn * smooth(DEAD.turnAt[0], DEAD.turnAt[1], t) : 0;
+}
+
+// How long after it died a horse killed under a living rider (`h`) has
+// done all it does as it falls (s): its slide, its rig eased from its last
+// living pose (DEAD.blend), its head up again (dropped at speed:
+// DEAD.pitchAt[3]) and its swing round (DEAD.turnAt[1]): Battle.updateHorses,
+// horse.js poses it no more after.
+export function deadSettledAt(h) {
+  return Math.max(h.slideT, DEAD.blend, Math.abs(h.speed0) > DEAD.pitchSpeed[0] ? DEAD.pitchAt[3] : 0, h.slideTurn ? DEAD.turnAt[1] : 0);
+}
 
 // How far (rad) a horse killed at `v` m/s has its head dropped `t` s after
 // (DEAD.pitch: the pose's; horseFrame's for the procedural one).
@@ -1712,29 +1782,97 @@ export function slideAt(d, T, t) {
 const SLIDE_NEAR = DEAD_REACH + 3;
 
 // Where a horse killed under a living rider slides to and lies (into it:
-// h.x0, h.z0 where it died, h.speed0 its speed then, both set by the
-// caller; its yaw and fallDir): h.slideD (m along its way, signed), h.slideT
-// (s), h.slideCrush (m of it past where it would stop clear of the trunks:
-// into a tree, DEAD.least), h.pos (where it lies, y on the ground), h.speed
-// 0. The same again with its fallDir flipped (planThrow).
-export function planHorseSlide(h, terrain, battle) {
+// h.x0, h.z0 where it died, h.speed0 its speed then, h.slideYaw its way
+// then, all set by the caller; its fallDir): h.slideD (m along its way,
+// signed), h.slideT (s), h.slideCrush (m of it past where it would stop
+// clear of the trunks: into a tree, DEAD.least), h.slideTurn (rad: swung
+// round as it falls, slideTurn), h.slideShort (m of room it lies in less
+// than where it died, the turn taken: 0 none), h.yaw (the way it lies),
+// h.pos (where it lies, y on the ground), h.speed 0. The same again with
+// its fallDir flipped (planThrow): it reads nothing it writes.
+export function planHorseSlide(h, terrain, battle, walked = false) {
   const v = h.speed0;
-  const fx = Math.sin(h.yaw);
-  const fz = Math.cos(h.yaw);
+  const W = walked ? SLIDE_WALK : slideWalk(h, h.fallDir || 1, terrain, battle);
+  const { fx, fz, dir, least, obs } = W;
+  const fd = h.fallDir || 1;
+  const d = W.d;
+  const clear = W.clear;
+  const px = W.px;
+  const pz = W.pz;
+  let turn = 0;
+  let short = 0;
+  // driven on past where it stops clear: swung round as it falls, by the
+  // least turn that lies it in as much room as where it died (the side
+  // with more room first), else the one with the most room
+  if (d > clear + 1e-9) {
+    let best = deadRoom(px, pz, fx, fz, fd, terrain, obs);
+    if (!(best >= least - 1e-9)) {
+      const best0 = best;
+      let most = 0;
+      const n = turnNear(px, pz, obs);
+      for (let k = 0; k < TURNS.n && !(best >= least - 1e-9); k++) {
+        const th = TURNS.th[k];
+        const c = TURNS.c[k];
+        const sn = TURNS.s[k];
+        for (let sg = -1; sg <= 1; sg += 2) {
+          // (its room from the trunks first, as far as it could be more
+          // than the best yet: its corners looked at only where it is)
+          const tx = fx * c + sg * fz * sn;
+          const tz = fz * c - sg * fx * sn;
+          const r = turnRoom(px, pz, tx, tz, fd, n, best + 1e-9);
+          if (r > best + 1e-9 && deadCorners(px, pz, tx, tz, fd, terrain)) {
+            best = r;
+            most = sg * th;
+          }
+        }
+      }
+      // (no turn for no more room)
+      if (best > best0 + 1e-9) turn = most;
+      else best = best0;
+    }
+    short = best >= least - 1e-9 ? 0 : best === -Infinity ? Infinity : least - best;
+  }
+  W.obs = NONE;
+  h.slideD = dir * d;
+  h.slideT = d > 0 ? (2 * d) / Math.abs(v) : 0;
+  h.slideCrush = d - clear;
+  h.slideTurn = turn;
+  h.slideShort = short;
+  h.yaw = h.slideYaw + turn;
+  h.pos.x = h.x0 + fx * h.slideD;
+  h.pos.z = h.z0 + fz * h.slideD;
+  h.pos.y = terrain.heightAt(h.pos.x, h.pos.z);
+  h.speed = 0;
+  return h;
+}
+
+// (how far that slide falling to `fd` goes, into SLIDE_WALK (nothing of
+// `h` written): as far along its way as leaves its body in as much room
+// among the trunks as where it died (least: no more than 0) and on ground
+// it could walk on (clear, m), then on to its least braking over ground it
+// could walk on (d, m; px, pz where it ends); its way (fx, fz, dir), the
+// trunks near (obs))
+const SLIDE_WALK = { d: 0, clear: 0, px: 0, pz: 0, least: 0, fx: 0, fz: 0, dir: 1, obs: NONE };
+function slideWalk(h, fd, terrain, battle) {
+  const W = SLIDE_WALK;
+  const v = h.speed0;
+  const fx = Math.sin(h.slideYaw);
+  const fz = Math.cos(h.slideYaw);
   const dir = v < 0 ? -1 : 1;
   const want = Math.min(DEAD.per * Math.abs(v), DEAD.most);
   let d = 0;
   let clear = 0;
+  let least = 0;
+  let obs = NONE;
+  let px = h.x0;
+  let pz = h.z0;
   if (want > 0) {
     const cx = h.x0 + (fx * dir * want) / 2;
     const cz = h.z0 + (fz * dir * want) / 2;
-    const obs = battle && battle.obstaclesNear ? battle.obstaclesNear(cx, cz, want / 2 + SLIDE_NEAR) : NONE;
-    const fd = h.fallDir || 1;
+    obs = battle && battle.obstaclesNear ? battle.obstaclesNear(cx, cz, want / 2 + SLIDE_NEAR) : NONE;
     // (no nearer a trunk than where it died, if that is too near already)
-    const least = Math.min(0, deadRoom(h.x0, h.z0, fx, fz, fd, terrain, obs));
+    least = Math.min(0, deadRoom(h.x0, h.z0, fx, fz, fd, terrain, obs));
     const n = Math.ceil(want / DEAD.step - 1e-9);
-    let px = h.x0;
-    let pz = h.z0;
     for (let i = 1; i <= n; i++) {
       const dd = Math.min(want, i * DEAD.step);
       const x = h.x0 + fx * dir * dd;
@@ -1758,14 +1896,24 @@ export function planHorseSlide(h, terrain, battle) {
       pz = z;
     }
   }
-  h.slideD = dir * d;
-  h.slideT = d > 0 ? (2 * d) / Math.abs(v) : 0;
-  h.slideCrush = d - clear;
-  h.pos.x = h.x0 + fx * h.slideD;
-  h.pos.z = h.z0 + fz * h.slideD;
-  h.pos.y = terrain.heightAt(h.pos.x, h.pos.z);
-  h.speed = 0;
-  return h;
+  W.d = d;
+  W.clear = clear;
+  W.px = px;
+  W.pz = pz;
+  W.least = least;
+  W.fx = fx;
+  W.fz = fz;
+  W.dir = dir;
+  W.obs = obs;
+  return W;
+}
+
+// (how far past where it stops clear that slide falling to `fd` is driven
+// into a tree (m: planHorseSlide's slideCrush), nothing of `h` written; its
+// walk kept in SLIDE_WALK for planHorseSlide `walked`)
+function slideCrushOf(h, fd, terrain, battle) {
+  const W = slideWalk(h, fd, terrain, battle);
+  return W.d - W.clear;
 }
 
 // (the room a dead horse lying at (x, z), its way (fx, fz), on its fallDir
@@ -1773,24 +1921,85 @@ export function planHorseSlide(h, terrain, battle) {
 // less their radius and DEAD.clear (m); -Infinity: a corner of it not on
 // ground he could walk on from its middle)
 function deadRoom(x, z, fx, fz, fd, terrain, obs) {
+  return deadCorners(x, z, fx, fz, fd, terrain) ? trunkRoom(x, z, fx, fz, fd, obs) : -Infinity;
+}
+// (whether all four corners of that body are on ground he could walk on from
+// its middle)
+function deadCorners(x, z, fx, fz, fd, terrain) {
   const ca = fd * DEAD_ACROSS[0];
   for (let k = 0; k < 4; k++) {
     const lat = ca + (k & 1 ? DEAD_ACROSS[1] : -DEAD_ACROSS[1]);
     const alg = DEAD_ALONG[0] + (k & 2 ? DEAD_ALONG[1] : -DEAD_ALONG[1]);
-    if (!terrain.walkable(x, z, x + lat * fz + alg * fx, z - lat * fx + alg * fz)) return -Infinity;
+    if (!terrain.walkable(x, z, x + lat * fz + alg * fx, z - lat * fx + alg * fz)) return false;
   }
+  return true;
+}
+// (the trunks `obs` by the least room each could leave that body lying at
+// (x, z) whichever way it points (its box reaches DEAD_REACH m from its
+// place at most, and a trunk inside it is no deeper than DEAD_ACROSS[1]),
+// nearest first: into TURN_OBS, TURN_LB; how many. As last time where
+// that was the same place among the same trunks (TURN_AT, TURN_SRC: the
+// other side of the same slide, planThrow))
+const TURN_OBS = [];
+const TURN_SRC = [];
+const TURN_AT = { x: NaN, z: NaN };
+let TURN_LB = new Float64Array(16);
+function turnNear(x, z, obs) {
+  const n = obs.length;
+  if (x === TURN_AT.x && z === TURN_AT.z && n === TURN_SRC.length) {
+    let same = true;
+    for (let i = 0; i < n && same; i++) same = obs[i] === TURN_SRC[i];
+    if (same) return n;
+  }
+  TURN_AT.x = x;
+  TURN_AT.z = z;
+  TURN_SRC.length = n;
+  for (let i = 0; i < n; i++) TURN_SRC[i] = obs[i];
+  if (TURN_LB.length < n) TURN_LB = new Float64Array(2 * n);
+  TURN_OBS.length = n;
+  for (let i = 0; i < n; i++) {
+    const o = obs[i];
+    const lb = Math.max(Math.hypot(o.x - x, o.z - z) - DEAD_REACH, -DEAD_ACROSS[1]) - o.r - DEAD.clear - 1e-9;
+    let j = i;
+    while (j > 0 && TURN_LB[j - 1] > lb) {
+      TURN_LB[j] = TURN_LB[j - 1];
+      TURN_OBS[j] = TURN_OBS[j - 1];
+      j--;
+    }
+    TURN_LB[j] = lb;
+    TURN_OBS[j] = o;
+  }
+  return n;
+}
+// (trunkRoom over those, nearest first: done once the rest could leave no
+// less, or once it is no more than `floor`, when it is no matter how much
+// less)
+function turnRoom(x, z, fx, fz, fd, n, floor) {
+  const ca = fd * DEAD_ACROSS[0];
   let room = Infinity;
-  for (let j = 0; j < obs.length; j++) {
-    const o = obs[j];
-    const rx = o.x - x;
-    const rz = o.z - z;
-    const lat = Math.abs(rx * fz - rz * fx - ca) - DEAD_ACROSS[1];
-    const alg = Math.abs(rx * fx + rz * fz - DEAD_ALONG[0]) - DEAD_ALONG[1];
-    // (inside it: as deep as to its nearer edge)
-    const d = lat > 0 || alg > 0 ? Math.hypot(Math.max(0, lat), Math.max(0, alg)) : Math.max(lat, alg);
-    room = Math.min(room, d - o.r - DEAD.clear);
+  for (let j = 0; j < n && TURN_LB[j] < room; j++) {
+    room = Math.min(room, trunkGap(TURN_OBS[j], x, z, fx, fz, ca));
+    if (room <= floor) return room;
   }
   return room;
+}
+// (and its room from the trunks alone)
+function trunkRoom(x, z, fx, fz, fd, obs) {
+  const ca = fd * DEAD_ACROSS[0];
+  let room = Infinity;
+  for (let j = 0; j < obs.length; j++) room = Math.min(room, trunkGap(obs[j], x, z, fx, fz, ca));
+  return room;
+}
+// (the room the trunk `o` leaves that body (its middle `ca` m across from
+// its place): from it to the body's box less its radius and DEAD.clear;
+// inside it, as deep as to its nearer edge)
+function trunkGap(o, x, z, fx, fz, ca) {
+  const rx = o.x - x;
+  const rz = o.z - z;
+  const lat = Math.abs(rx * fz - rz * fx - ca) - DEAD_ACROSS[1];
+  const alg = Math.abs(rx * fx + rz * fz - DEAD_ALONG[0]) - DEAD_ALONG[1];
+  const d = lat > 0 || alg > 0 ? Math.hypot(Math.max(0, lat), Math.max(0, alg)) : Math.max(lat, alg);
+  return d - o.r - DEAD.clear;
 }
 
 // A rider whose horse dies under him (Agent.killHorse; the plan's rule,
@@ -2015,13 +2224,28 @@ const TA = { x: 0, z: 0 };
 
 // (how far a point is from the own horse's body as it lies, sliding to its
 // place: its depth with `pad` (m; <= 0 not in it) t s after it died)
+const OWN_TURN = { g: 0, c: 1, s: 0 };
 function ownDepth(p, x, z, pad, t) {
   const w = slideAt(p.hd, p.ht, t);
   const rx = x - (p.hx + p.fx * w);
   const rz = z - (p.hz + p.fz * w);
+  let bx = p.fx;
+  let bz = p.fz;
+  if (p.hturn) {
+    // (its swing's cos and sin kept from the last: the same once it is
+    // down, DEAD.turnAt[1])
+    const g = slideTurn(p.hturn, t);
+    if (g !== OWN_TURN.g) {
+      OWN_TURN.g = g;
+      OWN_TURN.c = Math.cos(g);
+      OWN_TURN.s = Math.sin(g);
+    }
+    bx = p.fx * OWN_TURN.c + p.fz * OWN_TURN.s;
+    bz = p.fz * OWN_TURN.c - p.fx * OWN_TURN.s;
+  }
   const ca = p.fallDir * DEAD_ACROSS[0];
-  const lat = rx * p.fz - rz * p.fx - ca;
-  const alg = rx * p.fx + rz * p.fz - DEAD_ALONG[0];
+  const lat = rx * bz - rz * bx - ca;
+  const alg = rx * bx + rz * bz - DEAD_ALONG[0];
   const dx = Math.max(0, Math.abs(lat) - DEAD_ACROSS[1]);
   const dz = Math.max(0, Math.abs(alg) - DEAD_ALONG[1]);
   if (dx > 0 || dz > 0) return pad - Math.hypot(dx, dz);
@@ -2033,8 +2257,6 @@ function ownDepth(p, x, z, pad, t) {
 // deeper in it than as he left (by HORSE_DEEPER), out of it by HORSE_OUT s
 // after. Returns the worst depth that breaks it (m; 0: clear).
 function throwClear(p, terrain) {
-  const lx = p.fz;
-  const lz = -p.fx;
   const H = HF.f;
   let start = -Infinity;
   for (let i = 0; i < HF.n; i++) {
@@ -2046,8 +2268,10 @@ function throwClear(p, terrain) {
     const ry = throwY(p, t, terrain, AT.x, AT.z) - H[k + 2];
     const rx = AT.x - H[k + 1];
     const rz = AT.z - H[k + 3];
-    const x1 = rx * lx + rz * lz;
-    const z = rx * p.fx + rz * p.fz;
+    const bx = H[k + 8];
+    const bz = H[k + 9];
+    const x1 = rx * bz - rz * bx;
+    const z = rx * bx + rz * bz;
     const ca = H[k + 4];
     const sa = H[k + 5];
     const x = x1 * ca + ry * sa;
@@ -2203,11 +2427,24 @@ const TW = { found: 0, side: 0, slow: 0, vf: 0, uo: 0, vo: 0, kind: 0, living: 0
 const TW_FIRST = { found: 0, side: 0, slow: 0, vf: 0, uo: 0, vo: 0, kind: 0 };
 
 // (the horse he is thrown from into the plan: its slide and side)
+// (each side's frames worked out once in a planThrow and kept: SLIDES.h
+// the horse they are for, HF_SIDE[0] fallDir 1, [1] -1)
+const HF_SIDE = [{ on: false, f: new Float64Array(HF.f.length) }, { on: false, f: new Float64Array(HF.f.length) }];
 function horseOf(p, h, terrain) {
   p.hd = h.slideD;
   p.ht = h.slideT;
+  p.hturn = h.slideTurn || 0;
   p.fallDir = h.fallDir || 1;
+  const S = HF_SIDE[p.fallDir > 0 ? 0 : 1];
+  if (SLIDES.h === h && S.on) {
+    HF.n = Math.ceil(THROW_AIR_MOST / FALL.horseStep) + 1;
+    HF.f.set(S.f);
+    return;
+  }
   horseFrames(p, terrain, THROW_AIR_MOST);
+  if (SLIDES.h !== h) return;
+  S.f.set(HF.f);
+  S.on = true;
 }
 // The search (planHorseSlide, planThrow) run WARM_TIMES times as a battle
 // begins (Battle's constructor, once its ground and its trees' grid are
@@ -2246,18 +2483,27 @@ export function warmThrow(battle, times = WARM_TIMES) {
     return out;
   };
   const p = fallPlan();
-  const h = { pos: { x: cx, y: 0, z: cz }, yaw: 0, speed: 0, fallDir: 1, x0: cx, z0: cz, speed0: 0, slideD: 0, slideT: 0, slideCrush: 0 };
+  const h = { pos: { x: cx, y: 0, z: cz }, yaw: 0, speed: 0, fallDir: 1, x0: cx, z0: cz, speed0: 0, slideYaw: 0, slideD: 0, slideT: 0, slideCrush: 0, slideTurn: 0, slideShort: 0 };
   for (let i = 0; i < times; i++) {
     const v = WARM_SPEEDS[i % WARM_SPEEDS.length];
-    h.yaw = 0.3 * (i % 7) - 0.9;
+    h.slideYaw = 0.3 * (i % 7) - 0.9;
+    h.yaw = h.slideYaw;
     h.fallDir = i & 1 ? 1 : -1;
     h.speed0 = v;
-    h.x0 = cx;
-    h.z0 = cz;
+    // (every third one dying WARM_AHEAD m short of the tree, its slide
+    // driven into it: the swing round looked for too)
+    const near = i % 3 === 0 && obs && obs.length;
+    const x = near ? obs[0].x - Math.sin(h.slideYaw) * WARM_AHEAD : cx;
+    const z = near ? obs[0].z - Math.cos(h.slideYaw) * WARM_AHEAD : cz;
+    h.x0 = x;
+    h.z0 = z;
+    h.pos.x = x;
+    h.pos.z = z;
     planHorseSlide(h, terrain, view);
-    planThrow(p, { x: cx, z: cz, yaw: h.yaw, speed: v, id: -1 - i, horse: h, at: 0 }, terrain, view);
+    planThrow(p, { x, z, yaw: h.slideYaw, speed: v, id: -1 - i, horse: h, at: 0 }, terrain, view);
   }
 }
+const WARM_AHEAD = 2.4;
 const WARM_SPEEDS = [12, 6, 3, 14, 9, 0];
 
 // (the latest a thrown rider lands, s: throwClear looks no further)
@@ -2384,25 +2630,28 @@ export function planThrow(p, r, terrain, battle) {
   TW.found = 0;
   TW.rise = THROW.rise;
   TW_FIRST.found = 0;
-  // (the side drawn first; the other first where the horse is driven less
-  // far into a tree there (DEAD.least))
+  // (the side drawn first; the other first where the horse lies in more
+  // room there, or as much and is driven less far into a tree (DEAD.least);
+  // each side's slide planned once: slideFor)
   const drawn = h.fallDir || 1;
+  slideKeep(h, drawn);
   let n0 = drawn;
+  // (the other side's swing looked for only where it could win: with its
+  // drawn side lying in as much room as where it died already, only by
+  // being driven less far)
   if (h.slideCrush > 0) {
     const crush = h.slideCrush;
-    h.fallDir = -drawn;
-    planHorseSlide(h, terrain, battle);
-    if (h.slideCrush < crush - 1e-9) n0 = -drawn;
-    else {
-      h.fallDir = drawn;
-      planHorseSlide(h, terrain, battle);
+    const short = h.slideShort;
+    const other = slideCrushOf(h, -drawn, terrain, battle);
+    if (short > 0 || other < crush - 1e-9) {
+      slideFor(h, -drawn, terrain, battle, true);
+      if (h.slideShort < short - 1e-9 || (!(h.slideShort > short + 1e-9) && h.slideCrush < crush - 1e-9)) n0 = -drawn;
+      else slideFor(h, drawn, terrain, battle);
     }
+    SLIDE_WALK.obs = NONE;
   }
   for (let side = 0; side < 2 && !TW.found && p.tries < THROW_TRIES; side++) {
-    if (side) {
-      h.fallDir = -n0;
-      planHorseSlide(h, terrain, battle);
-    }
+    if (side) slideFor(h, -n0, terrain, battle);
     horseOf(p, h, terrain);
     const vh = horseSpeedAt(p, v0, THROW.saddle);
     if (Math.abs(v0) >= THROW.least && vh >= THROW.slowLeast) {
@@ -2437,8 +2686,7 @@ export function planThrow(p, r, terrain, battle) {
     W = TW;
     W.best = -Infinity;
     for (let side = 0; side < 2; side++) {
-      h.fallDir = side ? -n0 : n0;
-      planHorseSlide(h, terrain, battle);
+      slideFor(h, side ? -n0 : n0, terrain, battle);
       horseOf(p, h, terrain);
       const vs = horseSpeedAt(p, v0, THROW.slow[0]);
       for (let k = 0; k < THROW.slideOff.length; k++) {
@@ -2463,10 +2711,7 @@ export function planThrow(p, r, terrain, battle) {
   }
   // the way taken, the horse on its side for it
   const fd = W.side ? -n0 : n0;
-  if ((h.fallDir || 1) !== fd) {
-    h.fallDir = fd;
-    planHorseSlide(h, terrain, battle);
-  }
+  if ((h.fallDir || 1) !== fd) slideFor(h, fd, terrain, battle);
   horseOf(p, h, terrain);
   p.rise = W === TW ? TW.rise : THROW.rise;
   shapeThrow(p, terrain, W.slow, fd, W.vf, u, W.uo, W.vo);
@@ -2478,7 +2723,64 @@ export function planThrow(p, r, terrain, battle) {
   bodies.length = 0;
   L.length = 0;
   NEAR.own = null;
+  SLIDES.h = null;
   return p;
+}
+
+// (a horse's slide planned for each side it may fall to, once in a
+// planThrow (planHorseSlide reads nothing it writes, so a slide kept is the
+// one it would plan again): SLIDES[0] fallDir 1, [1] -1)
+const SLIDES = { h: null, side: [slideSlot(), slideSlot()] };
+function slideSlot() {
+  return { on: false, d: 0, t: 0, crush: 0, turn: 0, short: 0, yaw: 0, x: 0, y: 0, z: 0 };
+}
+// (the slide `h` has, planned for its fallDir `fd`, kept: the first of a
+// planThrow)
+function slideKeep(h, fd) {
+  SLIDES.h = h;
+  SLIDES.side[0].on = false;
+  SLIDES.side[1].on = false;
+  HF_SIDE[0].on = false;
+  HF_SIDE[1].on = false;
+  slideStore(SLIDES.side[fd > 0 ? 0 : 1], h);
+}
+// (the horse `h` falling to `fd`: its slide as kept, or planned and kept;
+// `walked`: its walk in SLIDE_WALK already, slideCrushOf)
+function slideFor(h, fd, terrain, battle, walked = false) {
+  h.fallDir = fd;
+  const S = SLIDES.side[fd > 0 ? 0 : 1];
+  if (SLIDES.h === h && S.on) {
+    slideLoad(h, S);
+    return;
+  }
+  planHorseSlide(h, terrain, battle, walked);
+  if (SLIDES.h === h) slideStore(S, h);
+}
+// (every field of `h` planHorseSlide writes, into a slide's slot `S` and
+// back: the slot then is the slide it would plan again)
+function slideStore(S, h) {
+  S.on = true;
+  S.d = h.slideD;
+  S.t = h.slideT;
+  S.crush = h.slideCrush;
+  S.turn = h.slideTurn;
+  S.short = h.slideShort;
+  S.yaw = h.yaw;
+  S.x = h.pos.x;
+  S.y = h.pos.y;
+  S.z = h.pos.z;
+}
+function slideLoad(h, S) {
+  h.slideD = S.d;
+  h.slideT = S.t;
+  h.slideCrush = S.crush;
+  h.slideTurn = S.turn;
+  h.slideShort = S.short;
+  h.yaw = S.yaw;
+  h.pos.x = S.x;
+  h.pos.y = S.y;
+  h.pos.z = S.z;
+  h.speed = 0;
 }
 
 // A rider dead in his throw, tt s into it (Agent.die): his fall planned

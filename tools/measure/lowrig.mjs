@@ -78,6 +78,7 @@ const battle = {
     h.x0 = h.pos.x;
     h.z0 = h.pos.z;
     h.speed0 = h.speed;
+    h.slideYaw = h.yaw;
     planHorseSlide(h, this.terrain, this);
     this.deadHorses.push(h);
   },

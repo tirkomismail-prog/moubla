@@ -823,7 +823,11 @@ function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = 
     a.animate(DT);
     a.rig.root.updateMatrixWorld(true);
     const fr = { t: p.now, alive: a.alive, root: a.rig.root.position.clone(), limbs: limbsOf(a), parts: horsePartsPosed(horse) };
-    for (const name of ['pelvis', 'head', 'hand_l', 'hand_r', 'foot_l', 'foot_r', 'calf_l', 'calf_r', 'ball_l', 'ball_r', 'lowerarm_l', 'lowerarm_r']) fr[name] = at(name);
+    for (const name of ['pelvis', 'head', 'hand_l', 'hand_r', 'foot_l', 'foot_r', 'calf_l', 'calf_r', 'ball_l', 'ball_r', 'lowerarm_l', 'lowerarm_r', 'neck_01', 'upperarm_l', 'upperarm_r', 'thigh_l', 'thigh_r', 'middle_01_l', 'middle_01_r']) fr[name] = at(name);
+    // (the way his face looks: his head's rest forward turned as it is)
+    const hq = new THREE.Quaternion();
+    new THREE.Matrix4().multiplyMatrices(a.body.object.matrixWorld, a.body.bones.head.matrixWorld).decompose(new THREE.Vector3(), hq, new THREE.Vector3());
+    fr.face = new THREE.Vector3(0, 0, 1).applyQuaternion(a.body.t.headRestQ.clone().invert()).applyQuaternion(hq);
     // (his bones' turns, what he holds (its turn in the world, its box's
     // lowest corner over the ground), the dead horse's root, head and bones)
     fr.q = TURNERS.map((n) => a.body.bones[n].quaternion.clone());
@@ -985,6 +989,8 @@ function lowThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = n
       root: r.root.position.clone(),
       q: r.root.quaternion.clone(),
       pelvis: pt(r.hips, 0, 0, 0),
+      neck: pt(r.neck, 0, 0, 0),
+      skull: pt(r.neck, 0, 0.185, 0),
       legs: [r.legL.quaternion.clone(), r.legR.quaternion.clone()],
       limbs: limbsOf(a),
       barrel: pt(horse.rig.body, 0, 1.3, 0),
@@ -1258,4 +1264,428 @@ test('what a thrown rider holds kept out of the ground (character.js liftItem): 
     liftItem(M, box, new THREE.Vector3(0, 0.3, 0), terrain, 0.01, qi, zero, null, keep, DT, out, 0, left);
   }
   assert.ok(keep.q.angleTo(qi) < 1e-6, `${keep.q.angleTo(qi)} rad of its turn left at the end`);
+});
+
+// (part 2 of step 5: the thrown body's pose. A joint's bend, rad, 0
+// straight; the trunk's up from the hips' middle to the neck, its front and
+// its roll about its length, deg: 0 his front down, 90 a side)
+const bend = (p, q, r) => Math.acos(Math.max(-1, Math.min(1, q.clone().sub(p).normalize().dot(r.clone().sub(q).normalize()))));
+function trunkRoll(fr) {
+  const up = fr.neck_01.clone().sub(fr.thigh_l.clone().add(fr.thigh_r).multiplyScalar(0.5)).normalize();
+  if (Math.abs(up.y) > 0.85) return null;
+  const s = fr.upperarm_r.clone().sub(fr.upperarm_l);
+  s.addScaledVector(up, -s.dot(up)).normalize();
+  const front = new THREE.Vector3().crossVectors(up, s).normalize();
+  const down = new THREE.Vector3(0, -1, 0).addScaledVector(up, up.y).normalize();
+  return (Math.atan2(new THREE.Vector3().crossVectors(front, down).dot(up), front.dot(down)) * 180) / Math.PI;
+}
+
+test('the realistic body dead in its throw goes limp and lies: a blow killing him in the air, as he lands, in the slide, on his hands and knees or getting up, or the 5 hit points of his fall: his feet never more than 5 cm higher over the ground than as he died and not rising again (1 cm, but out of the ground) once he is down, his knees bent no more than as he died or as he lies (0.3 rad), his legs turning no more than 0.3 rad a frame; flat ground and a 13° slope', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46543, () => {
+    for (const ground of ['flat', 'across']) {
+      for (const [blowAt, hp] of [[0.3, null], [0.45, null], [0.6, null], [0.65, null], [0.75, null], [0.95, null], [1.2, null], [null, 3]]) {
+        const h = GROUNDS[ground];
+        const { a, frames } = poseThrow(12, { h, blowAt, hp, id: 4 });
+        const name = `${ground} ${blowAt != null ? `blow at ${blowAt}` : '5 hit points'}`;
+        assert.ok(!a.alive, `${name}: dead`);
+        const d = frames.findIndex((fr) => !fr.alive);
+        const over = (v) => v.y - h(v.x, v.z);
+        const ref = frames[d - 1];
+        const last = frames[frames.length - 1];
+        const h0 = [over(ref.foot_l), over(ref.foot_r)];
+        const lie = over(last.pelvis);
+        const low = [Infinity, Infinity];
+        let down = false;
+        for (let j = d; j < frames.length; j++) {
+          const fr = frames[j];
+          down = down || over(fr.pelvis) <= lie + 0.03;
+          ['foot_l', 'foot_r'].forEach((n, i) => {
+            const y = over(fr[n]);
+            assert.ok(y <= h0[i] + 0.05, `${name}: ${n} ${y} m over the ground at ${fr.t} (${h0[i]} as he died)`);
+            // (but out of the ground: an ankle under RIDE_FALL.foot)
+            if (down) {
+              low[i] = Math.min(low[i], y);
+              assert.ok(y <= Math.max(low[i], 0.06) + 0.01, `${name}: ${n} rose again to ${y} m (from ${low[i]}) at ${fr.t}`);
+            }
+            const k = n === 'foot_l' ? ['thigh_l', 'calf_l'] : ['thigh_r', 'calf_r'];
+            const b = bend(fr[k[0]], fr[k[1]], fr[n]);
+            const most = Math.max(bend(ref[k[0]], ref[k[1]], ref[n]), bend(last[k[0]], last[k[1]], last[n]));
+            assert.ok(b <= most + 0.3, `${name}: ${k[1]} bent ${b} rad at ${fr.t} (as he died or lies ${most})`);
+          });
+          if (j > d) for (const i of [9, 10, 11, 12]) assert.ok(fr.q[i].angleTo(frames[j - 1].q[i]) <= 0.3, `${name}: dead, ${TURNERS[i]} turned ${fr.q[i].angleTo(frames[j - 1].q[i])} rad at ${fr.t}`);
+        }
+      }
+    }
+  });
+});
+
+test('the procedural body dead in its throw: his feet never more than 5 cm higher over the ground than as he died (but from standing as he gets up, where lying they are LOW_CLEAR over it) and not rising again (1 cm) once he is down; no leg turning more than 0.3 rad in a 30 Hz frame', () => {
+  seeded(46544, () => {
+    for (const ground of ['flat', 'across']) {
+      for (const [blowAt, hp] of [[0.3, null], [0.45, null], [0.6, null], [0.75, null], [0.95, null], [null, 3]]) {
+        const h = GROUNDS[ground];
+        const { a, frames } = lowThrow(12, { h, blowAt, hp, id: 4, n: 150 });
+        const name = `${ground} ${blowAt != null ? `blow at ${blowAt}` : '5 hit points'}`;
+        assert.ok(!a.alive, `${name}: dead`);
+        const d = frames.findIndex((fr) => !fr.alive);
+        for (let j = 2; j < frames.length; j += 2) for (let i = 0; i < 2; i++) assert.ok(frames[j].legs[i].angleTo(frames[j - 2].legs[i]) <= 0.3, `${name}: leg ${i} turned ${frames[j].legs[i].angleTo(frames[j - 2].legs[i])} at ${frames[j].t}`);
+        // (his soles: the shin capsules' far ends)
+        const soles = (fr) => fr.limbs.filter((l) => l.name === 'shin').map((l) => l.b.y - h(l.b.x, l.b.z));
+        const h0 = soles(frames[d - 1]);
+        const lie = frames[frames.length - 1].pelvis.y - h(frames[frames.length - 1].pelvis.x, frames[frames.length - 1].pelvis.z);
+        const low = [Infinity, Infinity];
+        let down = false;
+        for (let j = d; j < frames.length; j++) {
+          const fr = frames[j];
+          down = down || fr.pelvis.y - h(fr.pelvis.x, fr.pelvis.z) <= lie + 0.03;
+          soles(fr).forEach((y, i) => {
+            assert.ok(y <= h0[i] + 0.05, `${name}: foot ${i} ${y} m over the ground at ${fr.t} (${h0[i]} as he died)`);
+            if (down) {
+              low[i] = Math.min(low[i], y);
+              assert.ok(y <= low[i] + 0.01, `${name}: foot ${i} rose again to ${y} m at ${fr.t}`);
+            }
+          });
+        }
+      }
+    }
+  });
+});
+
+test('the realistic body thrown at speed, in the air: over the horse\'s shoulder, his legs trailing (his feet no more than 20 cm over his pelvis in the last 0.15 s before he lands, his head to his feet never more than 40° feet up, a foot more than 0.3 m higher over the ground than his head no longer than 0.1 s), landing on his near shoulder and side (the shoulder the first of his head, shoulders and chest to touch the ground, within 0.05 s of the landing, his head 5 cm higher then)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46545, () => {
+    for (const speed of [12, 8]) {
+      for (const id of [2, 3, 5]) {
+        const { p, frames, h } = poseThrow(speed, { id });
+        const name = `${speed} m/s ${id}`;
+        assert.ok(!p.slow, `${name}: thrown fast`);
+        let over = 0;
+        let touched = null;
+        for (const fr of frames) {
+          if (fr.t < p.ts - 1e-9 || fr.t > p.tl + 0.2) continue;
+          const g = (v) => v.y - h(v.x, v.z);
+          for (const n of ['foot_l', 'foot_r']) {
+            const e = (Math.asin(Math.max(-1, Math.min(1, (fr[n].y - fr.head.y) / fr[n].distanceTo(fr.head)))) * 180) / Math.PI;
+            assert.ok(e <= 40, `${name}: head to ${n} ${e}° feet up at ${fr.t}`);
+          }
+          if (fr.t <= p.tl + 0.1 && Math.max(g(fr.foot_l), g(fr.foot_r)) - g(fr.head) > 0.3) over += DT;
+          if (fr.t >= p.tl - 0.15 - 1e-9 && fr.t <= p.tl + 1e-9) assert.ok(Math.max(fr.foot_l.y, fr.foot_r.y) - fr.pelvis.y <= 0.2, `${name}: feet ${Math.max(fr.foot_l.y, fr.foot_r.y) - fr.pelvis.y} m over his pelvis at ${fr.t}`);
+          // (the capsules: the head's, the upper arms' shoulder ends, the chest's)
+          const cap = (n) => fr.limbs.find((l) => l.name === n);
+          const head = Math.min(g(cap('head').a), g(cap('head').b)) - cap('head').r;
+          const shoulder = Math.min(...['upperarm_l', 'upperarm_r'].map((n) => g(cap(n).a) - cap(n).r));
+          const chest = Math.min(g(cap('spine_03').a), g(cap('spine_03').b)) - cap('spine_03').r;
+          if (touched == null && Math.min(head, shoulder, chest) <= 0.02) {
+            touched = fr.t;
+            assert.ok(shoulder <= 0.02 && head >= shoulder + 0.05, `${name}: first to the ground at ${fr.t}: head ${head}, shoulder ${shoulder}, chest ${chest}`);
+            assert.ok(Math.abs(fr.t - p.tl) <= 0.05 + 1e-9, `${name}: the shoulder down at ${fr.t}, the landing ${p.tl}`);
+          }
+        }
+        assert.ok(touched != null, `${name}: down`);
+        assert.ok(over <= 0.1 + 1e-9, `${name}: a foot over his head ${over} s`);
+      }
+    }
+  });
+});
+
+// (a hip's flexion: its thigh, hip to knee, forward of the line down his
+// trunk, in the plane of the trunk's up and front, degrees)
+function hipFlexOf(fr, i) {
+  const hip = i ? fr.thigh_r : fr.thigh_l;
+  const up = fr.neck_01.clone().sub(fr.thigh_l.clone().add(fr.thigh_r).multiplyScalar(0.5)).normalize();
+  const s = fr.upperarm_r.clone().sub(fr.upperarm_l);
+  s.addScaledVector(up, -s.dot(up)).normalize();
+  const front = new THREE.Vector3().crossVectors(up, s).normalize();
+  const th = (i ? fr.calf_r : fr.calf_l).clone().sub(hip);
+  return (Math.atan2(th.dot(front), -th.dot(up)) * 180) / Math.PI;
+}
+
+test('the realistic body thrown at speed, sliding: rolled from his side (60° and more) onto his front (20° or less 0.05 s before he is on his hands and knees), by 70° at least, never back the other way (3°), smoothly (0.2 rad a frame at most), his knees bent (20° and more) most of the way and moving (30° at least) as he goes, a leg drawn up under him by then (its hip bent 45° and more 0.1 s before he is on his hands and knees: THROWN_POSE.crawl)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46546, () => {
+    for (const speed of [12, 8]) {
+      for (const id of [2, 3, 5]) {
+        const { p, frames } = poseThrow(speed, { id });
+        const name = `${speed} m/s ${id}`;
+        const rolls = [];
+        const knees = [[], []];
+        for (const fr of frames) {
+          if (fr.t < p.tl - 1e-9 || fr.t > p.te + 1e-9) continue;
+          rolls.push({ t: fr.t, r: Math.abs(trunkRoll(fr)) });
+          knees[0].push(bend(fr.thigh_l, fr.calf_l, fr.foot_l));
+          knees[1].push(bend(fr.thigh_r, fr.calf_r, fr.foot_r));
+        }
+        assert.ok(rolls[0].r >= 60, `${name}: rolled ${rolls[0].r}° as he lands`);
+        const end = rolls.find((x) => x.t >= p.te - 0.05 - 1e-9);
+        assert.ok(end.r <= 20, `${name}: rolled ${end.r}° at ${end.t}`);
+        assert.ok(rolls[0].r - rolls[rolls.length - 1].r >= 70, `${name}: rolled by ${rolls[0].r - rolls[rolls.length - 1].r}°`);
+        let least = Infinity;
+        for (let j = 1; j < rolls.length; j++) {
+          assert.ok(Math.abs(rolls[j].r - rolls[j - 1].r) <= (0.2 * 180) / Math.PI, `${name}: rolled ${rolls[j].r - rolls[j - 1].r}° in a frame at ${rolls[j].t}`);
+          if (rolls[j].t < p.tl + 0.03) continue;
+          least = Math.min(least, rolls[j].r);
+          assert.ok(rolls[j].r <= least + 3, `${name}: rolled back to ${rolls[j].r}° at ${rolls[j].t}`);
+        }
+        const bent = knees[0].filter((b, j) => Math.min(b, knees[1][j]) >= (20 * Math.PI) / 180).length;
+        assert.ok(bent >= 0.6 * knees[0].length, `${name}: knees bent in ${bent} of ${knees[0].length} frames`);
+        const moved = Math.max(...knees.map((k) => Math.max(...k) - Math.min(...k)));
+        assert.ok(moved >= (30 * Math.PI) / 180, `${name}: knees moved ${moved} rad`);
+        const drawn = frames.reduce((x, y) => (Math.abs(y.t - (p.te - 0.1)) < Math.abs(x.t - (p.te - 0.1)) ? y : x));
+        const flex = Math.max(hipFlexOf(drawn, 0), hipFlexOf(drawn, 1));
+        assert.ok(flex >= 45, `${name}: his hips bent ${flex}° at ${drawn.t}`);
+      }
+    }
+  });
+});
+
+test('the realistic body thrown at speed, on his hands and knees: there THROWN_HOLD s at least, his head up (its bone 0.45 m and more over the ground times his height until he is up, his face no more than 30° under the level), his hands under his shoulders with his arms near straight (the elbows open 140° and more) and his knees on the ground (0 to 4 cm over it, sliding no more than 2 cm), his back near level (±30°)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46547, () => {
+    for (const speed of [12, 8]) {
+      for (const id of [2, 3, 5]) {
+        const { a, p, frames, h } = poseThrow(speed, { id });
+        const name = `${speed} m/s ${id}`;
+        const k = a.stature.height;
+        const g = (v) => v.y - h(v.x, v.z);
+        const j0 = frames.findIndex((fr) => fr.t >= p.te - 1e-9);
+        const f0 = frames[j0];
+        const w0 = [g(f0.hand_l), g(f0.hand_r)];
+        let j1 = j0;
+        while (frames[j1 + 1].t <= p.te + 0.25 && [frames[j1 + 1].hand_l, frames[j1 + 1].hand_r].every((w, i) => g(w) < w0[i] + 0.03)) j1++;
+        assert.ok(frames[j1].t - p.te >= 0.06 - 1e-9, `${name}: on his hands ${frames[j1].t - p.te} s`);
+        const rise = (Math.asin((f0.neck_01.y - f0.pelvis.y) / f0.neck_01.distanceTo(f0.pelvis)) * 180) / Math.PI;
+        assert.ok(Math.abs(rise) <= 30, `${name}: his back ${rise}° at te`);
+        for (let j = j0; j < frames.length && frames[j].t <= falls.THROW.time + 1e-9; j++) assert.ok(g(frames[j].head) / k >= 0.45, `${name}: head ${g(frames[j].head)} m up at ${frames[j].t}`);
+        for (let j = j0; j <= j1; j++) {
+          const fr = frames[j];
+          const face = (Math.asin(Math.max(-1, Math.min(1, fr.face.y))) * 180) / Math.PI;
+          assert.ok(face >= -30, `${name}: looking ${face}° down at ${fr.t}`);
+          for (const s of ['l', 'r']) {
+            const e = 180 - (bend(fr[`upperarm_${s}`], fr[`lowerarm_${s}`], fr[`hand_${s}`]) * 180) / Math.PI;
+            assert.ok(e >= 140, `${name}: elbow ${s} open ${e}° at ${fr.t}`);
+            const kn = g(fr[`calf_${s}`]) - 0.065 * k;
+            assert.ok(kn >= -0.005 && kn <= 0.04, `${name}: knee ${s} ${kn} m over the ground at ${fr.t}`);
+            const hand = g(fr[`middle_01_${s}`]) - 0.015;
+            assert.ok(hand >= -0.005 && hand <= 0.04, `${name}: hand ${s} ${hand} m over the ground at ${fr.t}`);
+            for (const n of [`calf_${s}`, `hand_${s}`]) assert.ok(Math.hypot(fr[n].x - f0[n].x, fr[n].z - f0[n].z) <= 0.02, `${name}: ${n} slid ${Math.hypot(fr[n].x - f0[n].x, fr[n].z - f0[n].z)} m at ${fr.t}`);
+          }
+        }
+      }
+    }
+  });
+});
+
+// (the room the dead horse's body as it lies at (x, z), its way `yaw`, on
+// its side fd, has from the trunks: the box's gap less their radius and
+// 0.1 m, falls.js deadRoom's)
+function deadBoxRoom(x, z, yaw, fd, trunks) {
+  const s = Math.sin(yaw);
+  const c = Math.cos(yaw);
+  let room = Infinity;
+  for (const o of trunks) {
+    const rx = o.x - x;
+    const rz = o.z - z;
+    const lat = Math.abs(rx * c - rz * s + fd * 0.65) - 0.95;
+    const alg = Math.abs(rx * s + rz * c + 0.1) - 1.4;
+    const d = lat > 0 || alg > 0 ? Math.hypot(Math.max(0, lat), Math.max(0, alg)) : Math.max(lat, alg);
+    room = Math.min(room, d - o.r - 0.1);
+  }
+  return room;
+}
+
+test('a horse killed at 12 m/s by a tree ahead, driven on past where it would stop clear of it: it swings round as it falls onto its side (from 0.15 s, once he has left its saddle, to 0.55 s, eased, no more than 0.1 rad a frame) and lies in as much room as where it died, its root on its slide along the way it died without a jump; on open ground no swing; its slide planned again the same (falls.js planHorseSlide reads nothing it writes)', () => {
+  seeded(46548, () => {
+    for (const [ahead, yaw, aside] of [[2.5, 0.4, 0], [2.5, -1.1, 0.3], [2.2, 2.2, -0.3]]) {
+      const battle = stubBattle();
+      const a = mount(battle, 0, 0, yaw);
+      a.id = 7;
+      ride(battle, a, 12);
+      const place = a.pos.clone();
+      const tree = { x: place.x + Math.sin(yaw) * ahead + Math.cos(yaw) * aside, z: place.z + Math.cos(yaw) * ahead - Math.sin(yaw) * aside, r: 0.3 };
+      battle.terrain.obstacles.push(tree);
+      battle.buildObstacleGrid();
+      battle.rebuildGrid();
+      const h = a.horse;
+      a.killHorse(null);
+      const name = `tree ${ahead} m ahead, ${aside} aside, way ${yaw}`;
+      const way = h.slideYaw ?? yaw;
+      const fd = h.fallDir || 1;
+      const r0 = deadBoxRoom(place.x, place.z, way, fd, [tree]);
+      const r1 = deadBoxRoom(h.pos.x, h.pos.z, h.yaw, fd, [tree]);
+      assert.ok(r1 >= Math.min(0, r0) - 1e-9, `${name}: lies in ${r1} m of room, ${r0} where it died`);
+      // (planned again: the same)
+      const was = [h.slideD, h.slideT, h.slideCrush, h.slideTurn, h.yaw, h.pos.x, h.pos.z].join(',');
+      falls.planHorseSlide(h, battle.terrain, battle);
+      assert.equal([h.slideD, h.slideT, h.slideCrush, h.slideTurn, h.yaw, h.pos.x, h.pos.z].join(','), was, `${name}: planned again otherwise`);
+      // (drawn: the procedural horse's root on its slide, turning no more
+      // than 0.1 rad a frame, its way until he has left the saddle, lying
+      // turned as planned by 0.55 s)
+      const r = h.rig.root;
+      let yawPrev = yaw;
+      let prev = place.clone();
+      let stepPrev = 12 * DT;
+      for (let n = 0; n < 45; n++) {
+        step(battle, DT);
+        const t = h.deadT;
+        const w = falls.slideAt(h.slideD, h.slideT, t);
+        assert.ok(Math.abs(r.position.x - (h.x0 + Math.sin(way) * w)) < 1e-9 && Math.abs(r.position.z - (h.z0 + Math.cos(way) * w)) < 1e-9, `${name}: off its slide at ${t}`);
+        const turn = Math.abs(Math.atan2(Math.sin(r.rotation.y - yawPrev), Math.cos(r.rotation.y - yawPrev)));
+        assert.ok(turn <= 0.1 + 1e-9, `${name}: turned ${turn} rad at ${t}`);
+        if (t <= 0.15 + 1e-9) assert.ok(Math.abs(Math.atan2(Math.sin(r.rotation.y - way), Math.cos(r.rotation.y - way))) < 1e-9, `${name}: swung round at ${t}, before he left it`);
+        if (t >= 0.55 - 1e-9) assert.ok(Math.abs(Math.atan2(Math.sin(r.rotation.y - h.yaw), Math.cos(r.rotation.y - h.yaw))) < 1e-9, `${name}: not yet as it lies at ${t}`);
+        const stepLen = Math.hypot(r.position.x - prev.x, r.position.z - prev.z);
+        assert.ok(stepPrev - stepLen <= 0.03 + 1e-9, `${name}: its step ${stepLen} after ${stepPrev} at ${t}`);
+        stepPrev = stepLen;
+        prev = r.position.clone();
+        yawPrev = r.rotation.y;
+      }
+    }
+    // (on open ground: no swing, it lies the way it went)
+    const { h } = thrown(12);
+    assert.ok(!h.slideTurn, 'swung round on open ground');
+    assert.equal(h.yaw, h.slideYaw ?? h.yaw);
+  });
+});
+
+test('his root as he is thrown, against his last frames in the saddle carried on: on 13° slopes up and down and on flat ground at 8 to 14 m/s, whatever the horse\'s stride, no break of more than 3 cm (his root\'s own bob and the horse\'s pitch kept on as they ease out), on both presets', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46549, () => {
+    for (const standard of [true, false]) {
+      let most = 0;
+      let at = '';
+      for (const ground of ['down', 'up', 'flat']) {
+        for (const speed of [8, 10, 12, 14]) {
+          for (const frames of [12, 15, 18, 21]) {
+            const h = GROUNDS[ground];
+            const battle = stubBattle(standard, h);
+            const a = mount(battle, 0, 0, 0.4);
+            a.id = 7;
+            const roots = [];
+            for (let i = 0; i < frames; i++) {
+              a.horse.speed = speed;
+              battle.time += DT;
+              a.integrate(DT);
+              a.horse.speed = speed;
+              if (a.body) a.body.frameNo = 0;
+              if (a.horse.rig.skinned) a.horse.rig.frameNo = 0;
+              a.animate(DT);
+              roots.push(a.rig.root.position.clone());
+            }
+            const k = footman(battle, 3 * Math.cos(0.4), -3 * Math.sin(0.4), 1);
+            battle.rebuildGrid();
+            a.killHorse(k);
+            step(battle, DT);
+            if (a.body) a.body.frameNo = 0;
+            a.animate(DT);
+            const [p2, p1] = roots.slice(-2);
+            const jump = a.rig.root.position.distanceTo(p1.clone().multiplyScalar(2).sub(p2));
+            if (jump > most) {
+              most = jump;
+              at = `${ground} ${speed} m/s ${frames}`;
+            }
+          }
+        }
+      }
+      assert.ok(most <= 0.03, `${standard ? 'medium' : 'lowest'}: his root broke ${most} m (${at})`);
+    }
+  });
+});
+
+test('the procedural body dead in its throw as he slides (a blow at 0.6 s, 12 m/s, flat and across a 13° slope): his root on from the throw without a kink (its step no more than 3 cm off the one before as he dies)', () => {
+  seeded(46550, () => {
+    for (const ground of ['flat', 'across', 'up']) {
+      for (const id of [4, 5, 6]) {
+        const { a, frames } = lowThrow(12, { h: GROUNDS[ground], blowAt: 0.6, id, n: 60 });
+        assert.ok(!a.alive, `${ground} ${id}: dead`);
+        const d = frames.findIndex((fr) => !fr.alive);
+        const [f0, f1, f2] = [frames[d - 2], frames[d - 1], frames[d]];
+        const kink = f2.root.distanceTo(f1.root.clone().multiplyScalar(2).sub(f0.root));
+        assert.ok(kink <= 0.03, `${ground} ${id}: his root kinked ${kink} m as he died`);
+      }
+    }
+  });
+});
+
+test('what he holds out of the ground as he is thrown fast, on flat ground and slopes: his shield on his arm as he lands on that side and rolls over it (thrown to his left) and his weapon as he gets up and it comes to be held as he stands, their boxes no deeper than 10 cm', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46551, () => {
+    for (const ground of ['flat', 'down', 'across']) {
+      for (const id of [2, 3, 5, 6, 9]) {
+        const h = GROUNDS[ground];
+        const { p, frames } = poseThrow(12, { h, id });
+        const name = `${ground} ${id} (side ${p.n})`;
+        for (const fr of frames) {
+          if (!fr.alive || fr.t < p.ts || fr.t > 1.3 + 1e-9) continue;
+          for (let i = 0; i < 2; i++) if (fr.items[i] && (i === 0 || p.n === 1)) assert.ok(fr.items[i].low >= -0.1, `${name}: ${i ? 'shield' : 'weapon'} ${fr.items[i].low} m in the ground at ${fr.t}`);
+        }
+      }
+    }
+  });
+});
+
+// (his trunk's pitch over the level, from his hips' middle to his neck, rad)
+const pitchOf = (hip, neck) => Math.asin(Math.max(-1, Math.min(1, (neck.y - hip.y) / neck.distanceTo(hip))));
+
+test('dead in his throw he does not sit up: a blow killing him as he slides, on his hands and knees or kneeling up from them (12 m/s, flat ground and a 13° slope): his head no more than 17 cm higher over the ground than as he died (his kneeling up carried on no more than THROWN_RISE_ON s), his trunk (hips to neck) pitching up no more than 0.28 rad, on both presets; his root on without a kink (3 cm)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46552, () => {
+    for (const ground of ['flat', 'across']) {
+      const h = GROUNDS[ground];
+      const over = (v) => v.y - h(v.x, v.z);
+      for (const blowAt of [0.7, 0.75, 0.95, 1.0, 1.05, 1.1, 1.15]) {
+        for (const preset of ['medium', 'lowest']) {
+          const name = `${preset} ${ground} blow at ${blowAt}`;
+          const { a, frames } = preset === 'medium' ? poseThrow(12, { h, blowAt, id: 4 }) : lowThrow(12, { h, blowAt, id: 4, n: 96 });
+          assert.ok(!a.alive, `${name}: dead`);
+          const d = frames.findIndex((fr) => !fr.alive);
+          const head = (fr) => (preset === 'medium' ? fr.head : fr.skull);
+          const hips = (fr) => (preset === 'medium' ? fr.thigh_l.clone().add(fr.thigh_r).multiplyScalar(0.5) : fr.pelvis);
+          const neck = (fr) => (preset === 'medium' ? fr.neck_01 : fr.neck);
+          const ref = frames[d - 1];
+          const h0 = over(head(ref));
+          const p0 = pitchOf(hips(ref), neck(ref));
+          let up = -Infinity;
+          let pitch = -Infinity;
+          for (let j = d; j < frames.length; j++) {
+            up = Math.max(up, over(head(frames[j])) - h0);
+            pitch = Math.max(pitch, pitchOf(hips(frames[j]), neck(frames[j])) - p0);
+          }
+          assert.ok(up <= 0.17, `${name}: his head rose ${up} m after he died`);
+          assert.ok(pitch <= 0.28, `${name}: his trunk pitched up ${pitch} rad after he died`);
+          // (the step against the one before, about the last frame alive and
+          // the first dead)
+          for (const c of [d - 1, d]) {
+            const kink = frames[c + 1].root.distanceTo(frames[c].root.clone().multiplyScalar(2).sub(frames[c - 1].root));
+            assert.ok(kink <= 0.03, `${name}: his root kinked ${kink} m as he died`);
+          }
+        }
+      }
+    }
+  });
+});
+
+test('the realistic body dead in its throw: none of its bones turning faster than THROWN_DEAD_RATE (14 rad/s: 0.23 rad a 60 Hz frame; 0.01 more where it takes that to keep a hand or foot no deeper than 4.5 cm), its hands and feet no deeper than 5 cm; a blow killing him in the saddle, as he lands, in the slide, on his hands and knees or kneeling up, flat ground and a 13° slope', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46553, () => {
+    for (const ground of ['flat', 'across']) {
+      const h = GROUNDS[ground];
+      for (const blowAt of [0.05, 0.5, 0.7, 0.9, 0.95, 1.1, 1.15, 1.2]) {
+        for (const id of [4, 5, 6]) {
+          const name = `${ground} ${id} blow at ${blowAt}`;
+          const { a, frames } = poseThrow(12, { h, blowAt, id });
+          assert.ok(!a.alive, `${name}: dead`);
+          const d = frames.findIndex((fr) => !fr.alive);
+          for (let j = d + 1; j < frames.length; j++) {
+            for (let i = 0; i < TURNERS.length; i++) {
+              const turn = frames[j].q[i].angleTo(frames[j - 1].q[i]);
+              // (a hair over it where the ground's last say, 4.5 cm, needs it)
+              assert.ok(turn <= 14 / 60 + 0.01, `${name}: dead, ${TURNERS[i]} turned ${turn} rad at ${frames[j].t}`);
+            }
+            for (const n of ['hand_l', 'hand_r', 'foot_l', 'foot_r']) assert.ok(frames[j][n].y - h(frames[j][n].x, frames[j][n].z) >= -0.05, `${name}: ${n} in the ground at ${frames[j].t}`);
+          }
+        }
+      }
+    }
+  });
 });

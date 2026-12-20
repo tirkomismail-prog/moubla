@@ -88,6 +88,8 @@ const ROOT = path.resolve(arg('root') || path.join(HERE, '../..'));
 const LOW = process.argv.includes('--low');
 const seed = Number(arg('seed')) || 46501;
 const ONLY = arg('only') ? new Set(arg('only').split(',').map(Number)) : null;
+const DUMP = arg('dump') ? new Set(arg('dump').split(',').map(Number)) : null;
+const DUMP_DIR = process.argv[process.argv.indexOf('--dump') + 2] || '.';
 
 if (!LOW) {
   const ctx = { window: {} };
@@ -103,6 +105,7 @@ const { Battle } = await import(`${ROOT}/src/battle/battle.js`);
 const G = await import(path.join(HERE, '../../src/battle/gauge.js'));
 const { lowest } = await import(path.join(HERE, '../../src/battle/grips.js'));
 const { mulberry32 } = await import(`${ROOT}/src/core/rng.js`);
+const { stature: statureOf } = await import(`${ROOT}/src/battle/stature.js`);
 const falls = await import(`${ROOT}/src/battle/falls.js`);
 const STEP5 = !!falls.THROW;
 Math.random = mulberry32(seed);
@@ -246,6 +249,26 @@ for (let k = 0; k < 8; k++) {
   cases.push(c);
 }
 
+// (--grid: in place of these, deaths at every moment of the throw for the
+// dead body's gauges: a blow killing him every 0.05 s from 0.05 to 1.25 s,
+// on flat ground and the 13° slope, at 12 and 6 m/s (100); the 5 hit points
+// of his landing killing him, the same four (4))
+if (process.argv.includes('--grid')) {
+  cases.length = 0;
+  for (const kind of ['flat', 'slope']) {
+    for (const v of [12, 6]) {
+      for (let n = 1; n <= 25; n++) {
+        const c = base(cases.length, 'grid', kind, v);
+        c.blows.push({ at: n * 0.05, dmg: 1000 });
+        cases.push(c);
+      }
+      const c = base(cases.length, 'grid', kind, v);
+      c.hp = 3;
+      cases.push(c);
+    }
+  }
+}
+
 function setGround(c) {
   if (c.kind === 'slope') {
     const g = Math.tan((13 * Math.PI) / 180);
@@ -282,12 +305,19 @@ const DT = 1 / 60;
 const FRAMES = 132;
 const mean = (xs) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null);
 const r3 = (x) => (x == null || !Number.isFinite(x) ? x ?? null : +x.toFixed(3));
+// (the way a horse's root points about the upright: its forward along the
+// ground, whatever its roll onto its side)
+const HY = new THREE.Vector3();
+const hyawOf = (h) => {
+  HY.set(0, 0, 1).applyQuaternion(h.rig.root.quaternion);
+  return Math.atan2(HY.x, HY.z);
+};
 // (the dead horse's body lying, in its frame: falls.js DEAD_ACROSS, DEAD_ALONG)
 const DEAD_ACROSS = [-0.65, 0.95];
 const DEAD_ALONG = [-0.1, 1.4];
-function boxGap(h, cx, cz, x, z, fd) {
-  const s = Math.sin(h.yaw);
-  const c = Math.cos(h.yaw);
+function boxGap(h, cx, cz, x, z, fd, yaw = h.yaw) {
+  const s = Math.sin(yaw);
+  const c = Math.cos(yaw);
   const rx = x - cx;
   const rz = z - cz;
   const lat = rx * c - rz * s - fd * DEAD_ACROSS[0];
@@ -301,6 +331,420 @@ function slideAt(d, T, t) {
   if (!d || !(T > 0)) return 0;
   const x = t >= T ? 1 : t <= 0 ? 0 : t / T;
   return d * x * (2 - x);
+}
+// (a dead horse's way as it died and its swing round as it falls at t s,
+// falls.js slideTurn; trees before part 2 of step 5: its yaw, none)
+const wayOf = (h) => h.slideYaw ?? h.yaw;
+const turnOf = (h, t) => (falls.slideTurn ? falls.slideTurn(h.slideTurn || 0, t) : 0);
+// (a plan's numbers for the digest: its horse's swing round left out where
+// there is none, so that a throw with none has the digest it had before)
+const planVals = (q) => Object.entries(q).filter(([k, v]) => k !== 'hturn' || v !== 0).map(([, v]) => v).join(',');
+
+// ---- step 5 part 2: the thrown body's pose, point by point --------------------------------------
+// (each frame: his neck, head, chest, shoulders, hips, knees, elbows, wrists
+// and ankles in the world; the realistic head's forward and up (its rest
+// pose's, character.js t.headRestQ, turned as it is turned); the head's and
+// the upper arms' capsules (gauge.js limbsOf) at their lowest over the
+// ground. The procedural body's: its rig's joints, its knee and ankle half
+// and all of its leg's length down, its head 0.185 m up its neck)
+const LOW_LEG = [new THREE.Vector3(0, -0.45, 0), new THREE.Vector3(0, -0.9, 0)];
+const SKULL = new THREE.Vector3(0, 0.185, 0);
+const HM = new THREE.Matrix4();
+const HQ = new THREE.Quaternion();
+const HV = new THREE.Vector3();
+const HS = new THREE.Vector3();
+let headAxes = null;
+const gy = (p) => p.y - ground.f(p.x, p.z);
+function bodyPoints(a, fr) {
+  if (a.body) {
+    const at = (n) => G.boneAt(a, n, v3());
+    fr.neck = at('neck_01');
+    fr.skull = fr.head;
+    fr.chest = at('spine_03');
+    fr.sh = [at('upperarm_l'), at('upperarm_r')];
+    fr.hip = [at('thigh_l'), at('thigh_r')];
+    fr.knee = [fr.calf_l, fr.calf_r];
+    fr.elbow = [fr.lowerarm_l, fr.lowerarm_r];
+    fr.wrist = [fr.hand_l, fr.hand_r];
+    fr.ankle = [fr.foot_l, fr.foot_r];
+    fr.knuck = [at('middle_01_l'), at('middle_01_r')];
+    if (!headAxes) {
+      const inv = a.body.t.headRestQ.clone().invert();
+      headAxes = { f: new THREE.Vector3(0, 0, 1).applyQuaternion(inv), u: new THREE.Vector3(0, 1, 0).applyQuaternion(inv) };
+    }
+    HM.multiplyMatrices(a.body.object.matrixWorld, a.body.bones.head.matrixWorld).decompose(HV, HQ, HS);
+    fr.headF = headAxes.f.clone().applyQuaternion(HQ);
+    fr.headU = headAxes.u.clone().applyQuaternion(HQ);
+  } else {
+    const r = a.rig;
+    const w = (o, p) => (p ? p.clone().applyMatrix4(o.matrixWorld) : v3().setFromMatrixPosition(o.matrixWorld));
+    fr.neck = w(r.neck);
+    fr.skull = w(r.neck, SKULL);
+    fr.chest = fr.neck;
+    fr.sh = [w(r.armL), w(r.armR)];
+    fr.hip = [w(r.legL), w(r.legR)];
+    fr.knee = [w(r.legL, LOW_LEG[0]), w(r.legR, LOW_LEG[0])];
+    fr.elbow = null;
+    fr.wrist = [fr.hand_l, fr.hand_r];
+    fr.ankle = [fr.foot_l, fr.foot_r];
+  }
+  const low = (l, end) => (end ? gy(l.b) : Math.min(gy(l.a), gy(l.b))) - l.r;
+  let head = Infinity;
+  let shoulder = Infinity;
+  let chest = Infinity;
+  for (const l of fr.limbs) {
+    if (l.name === 'head') head = Math.min(head, low(l));
+    else if (l.name === 'upperarm_l' || l.name === 'upperarm_r') shoulder = Math.min(shoulder, gy(l.a) - l.r);
+    else if (l.name === 'arm') shoulder = Math.min(shoulder, gy(l.a) - l.r);
+    else if (l.name === 'spine_03' || l.name === 'trunk') chest = Math.min(chest, l.name === 'trunk' ? low(l, true) : low(l));
+  }
+  fr.headLow = head;
+  fr.shoulderLow = shoulder;
+  fr.chestLow = chest;
+}
+// (the bend of the joint at b, a to b to c: 0 straight, rad)
+function bendOf(p, q, r) {
+  const u = q.clone().sub(p).normalize();
+  const w = r.clone().sub(q).normalize();
+  return Math.acos(Math.max(-1, Math.min(1, u.dot(w))));
+}
+// (the line from p to q over the level, degrees)
+function elev(p, q) {
+  return (Math.asin(Math.max(-1, Math.min(1, (q.y - p.y) / Math.max(1e-6, p.distanceTo(q))))) * 180) / Math.PI;
+}
+const mid = (fr, k) => fr[k][0].clone().add(fr[k][1]).multiplyScalar(0.5);
+// (his trunk's up (from the hips' middle to the neck), its front and its
+// roll about its length: 0 his front facing down, +-90 on a side, +-180 on
+// his back; null with the trunk nearly upright)
+function trunkOf(fr) {
+  const up = fr.neck.clone().sub(mid(fr, 'hip')).normalize();
+  const s = fr.sh[1].clone().sub(fr.sh[0]);
+  s.addScaledVector(up, -s.dot(up)).normalize();
+  const front = new THREE.Vector3().crossVectors(up, s).normalize();
+  let roll = null;
+  if (Math.abs(up.y) <= 0.85) {
+    const down = new THREE.Vector3(0, -1, 0);
+    down.addScaledVector(up, -down.dot(up)).normalize();
+    roll = (Math.atan2(new THREE.Vector3().crossVectors(front, down).dot(up), front.dot(down)) * 180) / Math.PI;
+  }
+  return { up, front, roll };
+}
+// (the hip's flexion: the thigh from the hip to the knee forward of the
+// line down the trunk, in the plane of the trunk's up and front, degrees)
+function hipFlex(fr, i, T) {
+  const th = fr.knee[i].clone().sub(fr.hip[i]);
+  return (Math.atan2(th.dot(T.front), -th.dot(T.up)) * 180) / Math.PI;
+}
+const unwrap = (xs) => {
+  const u = [xs[0]];
+  for (let j = 1; j < xs.length; j++) {
+    let x = xs[j];
+    while (x - u[j - 1] > 180) x -= 360;
+    while (x - u[j - 1] < -180) x += 360;
+    u.push(x);
+  }
+  return u;
+};
+
+// The part-2 gauges of a case (out.x): the body dead in his throw (its
+// feet over the ground and over his pelvis against as they were as he died,
+// their rise after touchdown, the knees' bend, the bones' turn and the
+// root's second difference in a frame); in the air (head to feet, a foot
+// over the head, the feet over the pelvis, the first of the head, the
+// shoulders and the chest to touch the ground); the slide (the trunk's roll
+// about its length, the knees, the hips' flexion); on his hands and knees
+// (the head, the hands and the knees, the elbows, the trunk); the dead horse
+// against the trunks and the ground's edge.
+function partTwo(a, c, tp, frames, out, h, place, deadTurn) {
+  const X = {};
+  out.x = X;
+  // (--dump i,j DIR: every frame's points of those cases, over the ground,
+  // into DIR/dump_<preset>_<i>.json)
+  if (DUMP && DUMP.has(c.i)) {
+    const P = (v) => (v ? [r3(v.x), r3(gy(v)), r3(v.z)] : null);
+    const rows = frames.map((f) => {
+      const T = trunkOf(f);
+      return { t: r3(f.t), alive: f.alive, roll: r3(T.roll), pelvis: P(f.pelvis), skull: P(f.skull), neck: P(f.neck), sh: f.sh.map(P), hip: f.hip.map(P), knee: f.knee.map(P), ankle: f.ankle.map(P), elbow: f.elbow ? f.elbow.map(P) : null, wrist: f.wrist.map(P), knuck: f.knuck ? f.knuck.map(P) : null, headLow: r3(f.headLow), shoulderLow: r3(f.shoulderLow), gaze: f.headF ? r3((Math.asin(f.headF.y) * 180) / Math.PI) : null };
+    });
+    fs.writeFileSync(path.join(DUMP_DIR, `dump_${LOW ? 'low' : 'med'}_${c.i}.json`), JSON.stringify({ i: c.i, v: c.v, kind: c.kind, plan: tp, rows }));
+  }
+  const k = a.stature.height;
+  const D2R = Math.PI / 180;
+  const at = (t) => frames.reduce((x, y) => (Math.abs(y.t - t) < Math.abs(x.t - t) ? y : x));
+  // ---- dead in the throw: every death
+  const d = frames.findIndex((f) => !f.alive);
+  if (d >= 1 && tp) {
+    const ref = frames[d - 1];
+    X.diedT = r3(ref.t);
+    X.diedPhase = ref.t < tp.ts ? 'saddle' : ref.t < tp.tl - 1e-9 ? 'air' : ref.t < tp.te - 1e-9 ? 'slide' : ref.t < 1.3 ? 'rise' : 'up';
+    const h0 = ref.ankle.map(gy);
+    const r0 = ref.ankle.map((p) => p.y - ref.pelvis.y);
+    const last = frames[frames.length - 1];
+    const lieY = gy(last.pelvis);
+    let td = frames.findIndex((f, j) => j >= d && gy(f.pelvis) <= lieY + 0.03);
+    if (td < 0) td = frames.length - 1;
+    let rise = -Infinity;
+    let over = -Infinity;
+    let rebound = 0;
+    let reboundP = 0;
+    const lo = [Infinity, Infinity];
+    const loP = [Infinity, Infinity];
+    const b0 = a.body ? [0, 1].map((i) => bendOf(ref.hip[i], ref.knee[i], ref.ankle[i])) : null;
+    const b1 = a.body ? [0, 1].map((i) => bendOf(last.hip[i], last.knee[i], last.ankle[i])) : null;
+    let knee = -Infinity;
+    let kneeLie = -Infinity;
+    let turn2 = 0;
+    let kink2 = 0;
+    // (his skull and neck over the ground and his trunk's pitch (hips to
+    // neck over the level) against as they were as he died: a dead body
+    // does not sit up)
+    const sk0 = gy(ref.skull);
+    const nk0 = gy(ref.neck);
+    const pt0 = elev(mid(ref, 'hip'), ref.neck);
+    let headUp = -Infinity;
+    let neckUp = -Infinity;
+    let pitchUp = -Infinity;
+    for (let j = d; j < frames.length; j++) {
+      const f = frames[j];
+      headUp = Math.max(headUp, gy(f.skull) - sk0);
+      neckUp = Math.max(neckUp, gy(f.neck) - nk0);
+      pitchUp = Math.max(pitchUp, elev(mid(f, 'hip'), f.neck) - pt0);
+      for (let i = 0; i < 2; i++) {
+        const g = gy(f.ankle[i]);
+        const p = f.ankle[i].y - f.pelvis.y;
+        rise = Math.max(rise, g - h0[i]);
+        over = Math.max(over, p - Math.max(r0[i], 0));
+        // (rising again once down, but out of the ground: an ankle under
+        // 0.06 m, character.js RIDE_FALL.foot)
+        if (j >= td) {
+          lo[i] = Math.min(lo[i], g);
+          loP[i] = Math.min(loP[i], p);
+          rebound = Math.max(rebound, g - Math.max(lo[i], 0.06));
+          reboundP = Math.max(reboundP, p - loP[i]);
+        }
+        if (b0) {
+          const bb = bendOf(f.hip[i], f.knee[i], f.ankle[i]);
+          knee = Math.max(knee, bb - b0[i]);
+          kneeLie = Math.max(kneeLie, bb - Math.max(b0[i], b1[i]));
+        }
+      }
+      if (j >= d + 2) {
+        const [f0, f1] = [frames[j - 2], frames[j - 1]];
+        const spun = f1.q.clone().multiply(f0.q.clone().invert()).multiply(f1.q);
+        turn2 = Math.max(turn2, (f.q.angleTo(spun) * 180) / Math.PI);
+        kink2 = Math.max(kink2, f.pelvis.distanceTo(f1.pelvis.clone().multiplyScalar(2).sub(f0.pelvis)));
+      }
+    }
+    X.deadFootRiseCm = r3(rise * 100);
+    X.deadFootReboundCm = r3(rebound * 100);
+    X.deadFootOverPelvisCm = r3(over * 100);
+    X.deadFootOverPelvisReboundCm = r3(reboundP * 100);
+    X.deadFootAtDeathCm = r3(Math.max(...h0) * 100);
+    X.deadHeadRiseCm = r3(headUp * 100);
+    X.deadNeckRiseCm = r3(neckUp * 100);
+    X.deadPitchUpDeg = r3(pitchUp);
+    X.deadTouchT = r3(frames[td].t);
+    if (b0) {
+      X.deadKneeBendRad = r3(knee);
+      X.deadKneeOverLieRad = r3(kneeLie);
+    }
+    X.deadTurnMax = r3(deadTurn);
+    X.deadRootTurn2Deg = r3(turn2);
+    X.deadPelvisKink2Cm = r3(kink2 * 100);
+  }
+  if (!tp) return;
+  const fast = !tp.slow;
+  const { ts, tl, te } = tp;
+  // ---- the throw: head to feet, a foot over the head, the trunk head down
+  let hf = -90;
+  let overW = 0;
+  let overG = 0;
+  let down = -90;
+  let feetUp = -Infinity;
+  let feetLate = -Infinity;
+  for (const f of frames) {
+    if (!f.alive || f.t < ts - 1e-9 || f.t > 1.3 + 1e-9) continue;
+    for (let i = 0; i < 2; i++) hf = Math.max(hf, elev(f.skull, f.ankle[i]));
+    if (Math.max(f.ankle[0].y, f.ankle[1].y) - f.skull.y > 0.3) overW += DT;
+    if (f.t <= tl + 0.1 + 1e-9 && Math.max(gy(f.ankle[0]), gy(f.ankle[1])) - gy(f.skull) > 0.3) overG += DT;
+    down = Math.max(down, -elev(mid(f, 'hip'), f.neck));
+    if (f.t >= ts + 0.1 - 1e-9 && f.t <= tl + 1e-9) feetUp = Math.max(feetUp, Math.max(f.ankle[0].y, f.ankle[1].y) - f.pelvis.y);
+    if (f.t >= tl - 0.15 - 1e-9 && f.t <= tl + 1e-9) feetLate = Math.max(feetLate, Math.max(f.ankle[0].y, f.ankle[1].y) - f.pelvis.y);
+  }
+  // (alive, from leaving the saddle until up: the pelvis' second difference
+  // in a frame, the most, cm (the landing's own frames apart: the plan's
+  // break of speed there))
+  let kink = 0;
+  let kinkAt = null;
+  for (let j = 2; j < frames.length; j++) {
+    const [f0, f1, f] = [frames[j - 2], frames[j - 1], frames[j]];
+    if (!f.alive || f0.t < ts - 1e-9 || f.t > 1.3 + 1e-9 || Math.abs(f1.t - tl) <= DT + 1e-9) continue;
+    const kk = f.pelvis.distanceTo(f1.pelvis.clone().multiplyScalar(2).sub(f0.pelvis));
+    if (kk > kink) {
+      kink = kk;
+      kinkAt = f1.t;
+    }
+  }
+  X.alivePelvisKinkCm = r3(kink * 100);
+  X.alivePelvisKinkAt = r3(kinkAt);
+  X.headFeetDeg = r3(hf);
+  X.footOverHeadS = r3(overW);
+  X.footOverHeadGndS = r3(overG);
+  X.headDownDeg = r3(down);
+  if (fast) {
+    X.airFeetOverPelvisCm = r3(feetUp * 100);
+    X.airFeetLateCm = r3(feetLate * 100);
+  }
+  // ---- the first of the head, the shoulders and the chest to touch the
+  // ground (within 2 cm), from ts to 0.2 s after the landing; alive (and
+  // dead if he died at the landing); the shoulder's touch against the
+  // landing's moment, the head over the shoulder then
+  const landDeath = out.diedAt != null && out.diedAt >= tl - 0.02 && out.diedAt <= tl + 0.2;
+  if (fast && (a.alive || out.diedAt > tl + 0.2 || landDeath)) {
+    let first = null;
+    let shoulderT = null;
+    let headOver = null;
+    for (const f of frames) {
+      if ((!f.alive && !landDeath) || f.t < ts - 1e-9 || f.t > tl + 0.2 + 1e-9) continue;
+      const parts = { head: f.headLow, shoulder: f.shoulderLow, chest: f.chestLow };
+      if (!first) {
+        const hit = Object.entries(parts).filter(([, v]) => v <= 0.02);
+        if (hit.length) first = hit.sort((x, y) => x[1] - y[1]).map((x) => x[0]).join('+');
+      }
+      if (shoulderT == null && f.shoulderLow <= 0.02) {
+        shoulderT = f.t - tl;
+        headOver = f.headLow - f.shoulderLow;
+      }
+    }
+    X.firstUpper = first;
+    X.shoulderTouchDt = r3(shoulderT);
+    X.headOverShoulderCm = headOver == null ? null : r3(headOver * 100);
+  }
+  // ---- the slide (tl..te, alive through te): the trunk's roll about its
+  // length (its size, the ends, a move back away from the front, the most in
+  // a frame), the knees (bent 20 degrees, both; their range; the least), the
+  // upper thigh drawn forward by te - 0.1
+  if (fast && frames.every((f) => f.alive || f.t > te + 1e-9)) {
+    const rolls = [];
+    const kb = [[], []];
+    let bent = 0;
+    let n = 0;
+    for (const f of frames) {
+      if (f.t < tl - 1e-9 || f.t > te + 1e-9) continue;
+      const T = trunkOf(f);
+      if (T.roll != null) rolls.push({ t: f.t, r: T.roll });
+      if (a.body) {
+        const b = [0, 1].map((i) => bendOf(f.hip[i], f.knee[i], f.ankle[i]));
+        kb[0].push(b[0]);
+        kb[1].push(b[1]);
+        if (Math.min(b[0], b[1]) >= 20 * D2R) bent++;
+        n++;
+      }
+    }
+    if (rolls.length > 1) {
+      const u = unwrap(rolls.map((x) => x.r));
+      X.slideRoll0 = r3(Math.abs(u[0]));
+      const ie = rolls.findIndex((x) => x.t >= te - 0.05 - 1e-9);
+      X.slideRollEnd = r3(Math.abs(u[ie < 0 ? u.length - 1 : ie]));
+      X.slideRollDeg = r3(Math.abs(u[u.length - 1] - u[0]));
+      let step = 0;
+      let back = 0;
+      let low = Infinity;
+      for (let j = 0; j < u.length; j++) {
+        if (j) step = Math.max(step, Math.abs(u[j] - u[j - 1]));
+        if (rolls[j].t < tl + 0.03 - 1e-9) continue;
+        low = Math.min(low, Math.abs(u[j]));
+        back = Math.max(back, Math.abs(u[j]) - low);
+      }
+      X.slideRollStepDeg = r3(step);
+      X.slideRollBackDeg = r3(back);
+    }
+    if (a.body && n) {
+      X.slideKneeBentShare = r3(bent / n);
+      X.slideKneeMinDeg = r3(Math.min(...kb[0], ...kb[1]) / D2R);
+      const range = kb.map((b) => (Math.max(...b) - Math.min(...b)) / D2R);
+      X.slideKneeRangeDeg = [r3(Math.min(...range)), r3(Math.max(...range))];
+      const f = at(te - 0.1);
+      const T = trunkOf(f);
+      X.slideHipFlexDeg = r3(Math.max(hipFlex(f, 0, T), hipFlex(f, 1, T)));
+    }
+  }
+  // ---- on his hands and knees: from te until a hand leaves the ground (its
+  // wrist 3 cm over its height at te; at most 0.25 s); the head until 1.3
+  if (fast) {
+    const j0 = frames.findIndex((f) => f.t >= te - 1e-9);
+    const f0 = frames[j0];
+    if (f0 && f0.alive) {
+      const w0 = f0.wrist.map(gy);
+      let j1 = j0;
+      while (j1 + 1 < frames.length && frames[j1 + 1].alive && frames[j1 + 1].t <= te + 0.25 && frames[j1 + 1].wrist.every((w, i) => gy(w) < w0[i] + 0.03)) j1++;
+      X.quadHoldS = r3(frames[j1].t - te);
+      let head = Infinity;
+      for (let j = j0; j < frames.length && frames[j].t <= 1.3 + 1e-9; j++) if (frames[j].alive) head = Math.min(head, gy(frames[j].skull) / k);
+      X.quadHeadM = r3(head);
+      const fm = at(te - 0.1);
+      X.headTe01M = fm.alive ? r3(gy(fm.skull) / k) : null;
+      // (the hand over the ground: the realistic body's knuckles (the middle
+      // finger's root, 1.5 cm over what touches, flat or on its knuckles),
+      // the procedural one's wrist less 0.06 k; the knee's contact height by
+      // design, 0.065 k)
+      const handAt = (f, i) => (f.knuck ? gy(f.knuck[i]) - 0.015 : gy(f.wrist[i]) - 0.06 * k);
+      let hsl = 0;
+      let ksl = 0;
+      let el = Infinity;
+      let gaze = Infinity;
+      let headLow = Infinity;
+      const gap = { hand: [Infinity, -Infinity], knee: [Infinity, -Infinity] };
+      for (let j = j0; j <= j1; j++) {
+        const f = frames[j];
+        for (let i = 0; i < 2; i++) {
+          hsl = Math.max(hsl, Math.hypot(f.wrist[i].x - f0.wrist[i].x, f.wrist[i].z - f0.wrist[i].z));
+          ksl = Math.max(ksl, Math.hypot(f.knee[i].x - f0.knee[i].x, f.knee[i].z - f0.knee[i].z));
+          if (f.elbow) el = Math.min(el, 180 - bendOf(f.sh[i], f.elbow[i], f.wrist[i]) / D2R);
+          const gh = handAt(f, i);
+          const gk = gy(f.knee[i]) - 0.065 * k;
+          gap.hand = [Math.min(gap.hand[0], gh), Math.max(gap.hand[1], gh)];
+          gap.knee = [Math.min(gap.knee[0], gk), Math.max(gap.knee[1], gk)];
+        }
+        headLow = Math.min(headLow, f.headLow / k);
+        if (f.headF) gaze = Math.min(gaze, (Math.asin(Math.max(-1, Math.min(1, f.headF.y))) * 180) / Math.PI);
+      }
+      X.quadHandGapCm = gap.hand.map((x) => r3(x * 100));
+      X.quadKneeGapCm = a.body ? gap.knee.map((x) => r3(x * 100)) : null;
+      X.quadHandSlideCm = r3(hsl * 100);
+      X.quadKneeSlideCm = r3(ksl * 100);
+      X.quadElbowDeg = el === Infinity ? null : r3(el);
+      X.quadHeadLowK = r3(headLow);
+      X.quadGazeDeg = gaze === Infinity ? null : r3(gaze);
+      X.quadTrunkDeg = r3(elev(f0.pelvis, f0.neck));
+      const fb = at(te - 0.1);
+      if (fb.alive) X.preHandSlideCm = r3(Math.max(...[0, 1].map((i) => Math.hypot(f0.wrist[i].x - fb.wrist[i].x, f0.wrist[i].z - fb.wrist[i].z))) * 100);
+    }
+  }
+  // ---- the dead horse: its room among the trunks where it died and where
+  // it lies (falls.js deadRoom's: its box's gap less the trunk's radius less
+  // 0.1), and its box's four corners on ground walkable from its middle
+  if (h && h.pos) {
+    const fd = h.fallDir || 1;
+    // (where it died: its box as it would lie there the way it went)
+    const room = (x, z, y) => Math.min(Infinity, ...c.obstacles.map((o) => boxGap(h, x, z, o.x, o.z, fd, y) - o.r - 0.1));
+    X.horseRoom0 = c.obstacles.length ? r3(room(place.x, place.z, wayOf(h))) : null;
+    X.horseRoom1 = c.obstacles.length ? r3(room(h.pos.x, h.pos.z, h.yaw)) : null;
+    const corners = (x, z, y) => {
+      const fx = Math.sin(y);
+      const fz = Math.cos(y);
+      for (let q = 0; q < 4; q++) {
+        const lat = fd * DEAD_ACROSS[0] + (q & 1 ? DEAD_ACROSS[1] : -DEAD_ACROSS[1]);
+        const alg = DEAD_ALONG[0] + (q & 2 ? DEAD_ALONG[1] : -DEAD_ALONG[1]);
+        if (!terrain.walkable(x, z, x + lat * fz + alg * fx, z - lat * fx + alg * fz)) return false;
+      }
+      return true;
+    };
+    X.horseCorners0 = corners(place.x, place.z, wayOf(h));
+    X.horseCorners1 = corners(h.pos.x, h.pos.z, h.yaw);
+    X.horseCrush = r3(h.slideCrush ?? null);
+    X.horseTurnRad = r3(h.slideTurn || 0);
+  }
 }
 
 // (the lowest corner of the boxes of the things in his hands over the
@@ -327,8 +771,34 @@ function itemLow(a, only = -1) {
   return low === Infinity ? null : low;
 }
 
+// (a case the same whatever ran before it: each man's id and build its own,
+// not the next of the module's count, and Math.random drawn afresh for him
+// as he is made; and for the case where it matters, as the first dead horse
+// is killed, as his ride starts and as his horse is killed. What the men,
+// their horses and their things are made of draws it once for each new
+// kind (three.js ids; a horse's coat by the module's count): all of those
+// made before the first case, warmUp)
+const caseRandom = (c, n) => (Math.random = mulberry32(((seed * 1000 + c.i) * 4 + n) >>> 0));
+function man(opts, id) {
+  Math.random = mulberry32((seed * 7919 + id) >>> 0);
+  const x = new Agent(battle, { ...opts, stature: statureOf(id) });
+  x.id = id;
+  return x;
+}
+function warmUp() {
+  const kinds = [{ weapons: ['sword_fine'], shield: 'shield_heater', armor: 'mail', helmet: null, horse: 'courser' }, { weapons: ['sword_fine'], shield: 'shield_heater', armor: 'padded', helmet: null, horse: 'courser' }, ...ARMED, { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null, horse: 'courser' }, { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null }];
+  for (const loadout of kinds) {
+    for (let n = 0; n < 40; n++) {
+      const x = new Agent(battle, { team: 0, x: 0, z: 0, loadout });
+      if (x.rig && x.rig.root.parent) x.rig.root.parent.remove(x.rig.root);
+    }
+  }
+  battle.agents.length = 0;
+}
+warmUp();
+
 function runCase(c) {
-  Math.random = mulberry32(seed * 1000 + c.i);
+  caseRandom(c, 0);
   setGround(c);
   battle.corpses.length = 0;
   battle.looseHorses.length = 0;
@@ -336,21 +806,21 @@ function runCase(c) {
   battle.agents.length = 0;
   battle.risen.length = 0;
   battle.time = 0;
-  const a = new Agent(battle, { team: 0, x: c.x, z: c.z, yaw: c.yaw, loadout: c.loadout || { weapons: ['sword_fine'], shield: 'shield_heater', armor: c.i % 3 === 0 ? 'mail' : 'padded', helmet: null, horse: 'courser' } });
-  a.id = 200000 + c.i;
+  const a = man({ team: 0, x: c.x, z: c.z, yaw: c.yaw, loadout: c.loadout || { weapons: ['sword_fine'], shield: 'shield_heater', armor: c.i % 3 === 0 ? 'mail' : 'padded', helmet: null, horse: 'courser' } }, 200000 + c.i);
   a.pos.y = ground.f(c.x, c.z);
   a.horse.yaw = c.yaw;
   a.yaw = c.yaw;
   battle.scene.add(a.rig.root);
   battle.agents.push(a);
   if (c.dead) {
-    const o = new Agent(battle, { team: 0, x: c.x, z: c.z, loadout: { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null, horse: 'courser' } });
+    const o = man({ team: 0, x: c.x, z: c.z, loadout: { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null, horse: 'courser' } }, 250000 + c.i);
     const { d, ang } = c.dead;
     o.pos.set(c.x + Math.sin(ang) * d, 0, c.z + Math.cos(ang) * d);
     o.pos.y = ground.f(o.pos.x, o.pos.z);
     o.horse.yaw = c.dead.yaw;
     o.horse.speed = 0;
     o.hp = 1e6;
+    caseRandom(c, 1);
     o.killHorse(null);
     if (o.throwPlan) o.throwPlan.on = false;
     o.setAction('idle');
@@ -365,8 +835,7 @@ function runCase(c) {
   // the men about him (team 0, his own side: no blows), placed by where he
   // is as his horse dies
   const men = c.men.map((m, j) => {
-    const x = new Agent(battle, { team: 0, x: c.x + fx * m.along + lx * m.aside, z: c.z + fz * m.along + lz * m.aside, yaw: c.yaw, loadout: { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null } });
-    x.id = 300000 + c.i * 20 + j;
+    const x = man({ team: 0, x: c.x + fx * m.along + lx * m.aside, z: c.z + fz * m.along + lz * m.aside, yaw: c.yaw, loadout: { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null } }, 300000 + c.i * 20 + j);
     x.pos.y = ground.f(x.pos.x, x.pos.z);
     battle.agents.push(x);
     battle.scene.remove(x.rig.root);
@@ -380,6 +849,7 @@ function runCase(c) {
   const roots = [];
   const hroots = [];
   let rideClean = true;
+  caseRandom(c, 2);
   for (let k = 0; k < 20; k++) {
     a.horse.speed = c.v;
     a.horse.yaw = c.yaw;
@@ -398,7 +868,7 @@ function runCase(c) {
     a.horse.rig.root.updateMatrixWorld(true);
     hroots.push(a.horse.rig.root.position.clone());
   }
-  const k = new Agent(battle, { team: 1, x: a.pos.x + lx * 1.5, z: a.pos.z + lz * 1.5, loadout: { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null } });
+  const k = man({ team: 1, x: a.pos.x + lx * 1.5, z: a.pos.z + lz * 1.5, loadout: { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null } }, 400000 + c.i);
   const h = a.horse;
   const place = a.pos.clone();
   const limbs0 = G.limbsOf(a);
@@ -416,6 +886,7 @@ function runCase(c) {
   // the men walking already)
   for (const m of men) m.vel.set(lx * m.walk, 0, lz * m.walk);
   battle.rebuildGrid();
+  caseRandom(c, 3);
   const t0 = performance.now();
   a.killHorse(k);
   const killUs = (performance.now() - t0) * 1000;
@@ -427,7 +898,7 @@ function runCase(c) {
   // (what the simulation alone has of him, his horse and the men about, as
   // one number: the plan, then each frame, then how he lies; the pose must
   // not change it)
-  let sim = tp ? Object.values(tp).join(',') : '';
+  let sim = tp ? planVals(tp) : '';
   const tl = tp ? tp.tl : 0.5;
   const ts = tp ? tp.ts : 0.1;
   const te = tp ? tp.te : 0.9;
@@ -441,6 +912,7 @@ function runCase(c) {
   let poseUs = 0;
   let poseN = 0;
   let turnMax = 0;
+  let deadTurn = 0;
   let lowLegMax = 0;
   let launch = null;
   const rule = { into: -Infinity, deeper: -Infinity, late: -Infinity };
@@ -497,7 +969,7 @@ function runCase(c) {
     if (h.rig.skinned) h.rig.frameNo = 0;
     if (t <= 0.3 + 1e-9) for (let j = 0; j < hbones.length; j++) horseTurn = Math.max(horseTurn, hbones[j].quaternion.angleTo(hq[j]));
     hq = hbones.map((o) => o.quaternion.clone());
-    const fr = { t, alive: a.alive, thrown: a.alive && (a.action.s === 'thrown' || a.action.s === 'stun'), pos: a.pos.clone(), root: a.rig.root.position.clone(), q: a.rig.root.quaternion.clone(), sep: sepMove, hroot: h.rig.root.position.clone() };
+    const fr = { t, alive: a.alive, thrown: a.alive && (a.action.s === 'thrown' || a.action.s === 'stun'), pos: a.pos.clone(), root: a.rig.root.position.clone(), q: a.rig.root.quaternion.clone(), sep: sepMove, hroot: h.rig.root.position.clone(), hyaw: hyawOf(h) };
     for (const n of POINTS) fr[n] = bone(a, n);
     // (the realistic body's knees; what he holds, its box's lowest corner
     // over the ground (m))
@@ -508,6 +980,7 @@ function runCase(c) {
     fr.itemQ = [a.weaponMesh, a.activeShield && a.activeShield() ? a.shieldMesh : null].map((m) => (m && m.parent ? m.getWorldQuaternion(new THREE.Quaternion()) : null));
     if (a.body) for (const n of ['lowerarm_l', 'lowerarm_r']) fr[n] = bone(a, n);
     fr.limbs = G.limbsOf(a);
+    bodyPoints(a, fr);
     fr.parts = G.horsePartsPosed(h);
     // (the procedural barrel's middle over the ground under it: gauge.js
     // LOW_HORSE_PARTS, 1.3 m up its body)
@@ -527,6 +1000,11 @@ function runCase(c) {
       if (Math.abs(t - tl) > DT + 1e-9 && turn > turnMax) {
         turnMax = turn;
         out.boneTurnOf = `${a.body ? TURNERS_MED[j] : j}@${t.toFixed(3)}`;
+      }
+      // (dead, after the frame he died in: the most)
+      if (!a.alive && t > diedAt + DT / 2 && turn > deadTurn) {
+        deadTurn = turn;
+        out.deadTurnOf = `${a.body ? TURNERS_MED[j] : j}@${t.toFixed(3)}`;
       }
     }
     prevQ = tops.map((o) => o.quaternion.clone());
@@ -554,6 +1032,18 @@ function runCase(c) {
     out.throwRootTurnDeg = r3((Math.abs(f0.q.angleTo(p1.q) - p1.q.angleTo(p2.q)) * 180) / Math.PI);
     const [h2, h1] = hroots.slice(-2);
     out.horseRootJumpCm = r3(frames[0].hroot.distanceTo(h1.clone().multiplyScalar(2).sub(h2)) * 100);
+    // (its body's turn about the upright in a frame, from its last frame
+    // alive (its way) over its first 0.8 s: the most, rad)
+    {
+      let yawPrev = c.yaw;
+      let most = 0;
+      for (const x of frames) {
+        if (x.t > 0.8 + 1e-9) break;
+        most = Math.max(most, Math.abs(Math.atan2(Math.sin(x.hyaw - yawPrev), Math.cos(x.hyaw - yawPrev))));
+        yawPrev = x.hyaw;
+      }
+      out.horseYawStepRad = r3(most);
+    }
     // (its root's change of step from frame to frame over its first 0.5 s:
     // the most, cm; braking at a m/s² it is a / 3600 m)
     {
@@ -615,9 +1105,9 @@ function runCase(c) {
     if (fr.t < tl - 1e-9) continue;
     gapDrawn = Math.min(gapDrawn, ...G.pairGaps(fr.limbs, fr.parts).flat());
     const w = slideAt(h.slideD || 0, h.slideT || 0, fr.t);
-    const cx = (h.x0 ?? place.x) + Math.sin(h.yaw) * w;
-    const cz = (h.z0 ?? place.z) + Math.cos(h.yaw) * w;
-    gapPlan = Math.min(gapPlan, boxGap(h, cx, cz, fr.pos.x, fr.pos.z, h.fallDir || 1));
+    const cx = (h.x0 ?? place.x) + Math.sin(wayOf(h)) * w;
+    const cz = (h.z0 ?? place.z) + Math.cos(wayOf(h)) * w;
+    gapPlan = Math.min(gapPlan, boxGap(h, cx, cz, fr.pos.x, fr.pos.z, h.fallDir || 1, wayOf(h) + turnOf(h, fr.t)));
   }
   out.landGapDrawnM = r3(gapDrawn);
   out.landGapPlanM = r3(gapPlan);
@@ -828,10 +1318,10 @@ function runCase(c) {
     out.horseSlideM = r3(slid);
     out.horseSlideWant = r3(Math.min(0.4 * Math.abs(c.v), 6));
     // (off the trunks where it lies; or no nearer them than where it died)
-    const roomAt = (x, z) => Math.min(Infinity, ...c.obstacles.map((o) => boxGap(h, x, z, o.x, o.z, h.fallDir || 1) - o.r - 0.1));
-    const room = roomAt(h.pos.x, h.pos.z);
+    const roomAt = (x, z, y) => Math.min(Infinity, ...c.obstacles.map((o) => boxGap(h, x, z, o.x, o.z, h.fallDir || 1, y) - o.r - 0.1));
+    const room = roomAt(h.pos.x, h.pos.z, h.yaw);
     out.horseClearOfTrunks = room >= -1e-9;
-    out.horseNoNearer = room >= Math.min(0, roomAt(place.x, place.z)) - 1e-9;
+    out.horseNoNearer = room >= Math.min(0, roomAt(place.x, place.z, wayOf(h))) - 1e-9;
     // (how deep the deepest trunk is in its body as it lies, m: 0 none)
     out.horseTrunkInM = r3(Math.max(0, -Math.min(Infinity, ...c.obstacles.map((o) => boxGap(h, h.pos.x, h.pos.z, o.x, o.z, h.fallDir || 1) - o.r))));
     out.horseOnWalkable = terrain.walkable(place.x, place.z, h.pos.x, h.pos.z) && Math.abs(h.pos.x) < LIM && Math.abs(h.pos.z) < LIM;
@@ -849,7 +1339,9 @@ function runCase(c) {
     // (its head dropped in its first 0.6 s: the most, m)
     out.horseHeadDropM = r3(Math.max(...frames.filter((x) => x.t <= 0.6 + 1e-9).map((x) => frames[0].horseHead - x.horseHead)));
   }
-  if (!a.alive) sim += `;${Object.values(a.fallPlan).join(',')};${a.fallTime};${a.lieAt ? Array.from(a.lieAt).join(',') : ''}`;
+  partTwo(a, c, tp, frames, out, h, place, deadTurn);
+  if (!a.alive) sim += `;${planVals(a.fallPlan)};${a.fallTime};${a.lieAt ? Array.from(a.lieAt).join(',') : ''}`;
+  if (h.slideTurn) sim += `;T${h.slideTurn}`;
   let hash = 0x811c9dc5;
   for (let j = 0; j < sim.length; j++) hash = Math.imul(hash ^ sim.charCodeAt(j), 16777619);
   out.simDigest = (hash >>> 0).toString(16);
@@ -858,7 +1350,9 @@ function runCase(c) {
 
 const results = [];
 const t0 = Date.now();
-for (const c of cases) {
+// (--rev: the cases run last to first, their results kept in their order:
+// each case's simDigest must be the same either way, and alone with --only)
+for (const c of process.argv.includes('--rev') ? [...cases].reverse() : cases) {
   if (ONLY && !ONLY.has(c.i)) continue;
   try {
     results.push(runCase(c));
@@ -866,6 +1360,7 @@ for (const c of cases) {
     results.push({ i: c.i, group: c.group, error: String(e && e.stack) });
   }
 }
+results.sort((p, q) => p.i - q.i);
 const ok = results.filter((r) => !r.error);
 const vals = (k, f = () => true) => ok.filter(f).map((r) => r[k]).filter((x) => x != null && Number.isFinite(x));
 const spread = (xs) => {
@@ -934,6 +1429,8 @@ const summary = {
   throwRootJumpCm: spread(vals('throwRootJumpCm', (r) => r.rideClean)),
   throwRootTurnDeg: spread(vals('throwRootTurnDeg', (r) => r.rideClean)),
   horseRootJumpCm: spread(vals('horseRootJumpCm', (r) => r.rideClean)),
+  horseRootJumpAllCm: spread(vals('horseRootJumpCm')),
+  horseYawStepRad: spread(vals('horseYawStepRad')),
   rideUnclean: ok.filter((r) => !r.rideClean).length,
   pelvisV0Ratio: spread(vals('pelvisV0Ratio', (r) => r.v >= 4)),
   deathRootJumpCm: spread(vals('deathRootJumpCm')),
@@ -977,6 +1474,7 @@ const summary = {
   horseTrunkIn: ok.filter((r) => r.horseTrunkInM > 0).length,
   horseTrunkInM: spread(vals('horseTrunkInM', (r) => r.horseTrunkInM > 0)),
   horseBrakeCm: spread(vals('horseBrakeCm', (r) => r.rideClean)),
+  horseBrakeAllCm: spread(vals('horseBrakeCm')),
   horseOnWalkable: ok.filter((r) => r.horseOnWalkable).length,
   horseSideOpposite: ok.filter((r) => r.horseSideOpposite === true).length,
   horseSideJudged: ok.filter((r) => r.horseSideOpposite != null).length,
@@ -986,7 +1484,110 @@ const summary = {
   horseHeadDropM: spread(vals('horseHeadDropM', (r) => r.v >= 11 && r.v <= 14)),
   killUs: spread(vals('killUs')),
   poseUs: spread(vals('poseUs')),
+  x: partTwoSummary(),
 };
+
+// (the part-2 gauges' spread, and how many cases miss each target)
+function partTwoSummary() {
+  const xs = ok.filter((r) => r.x);
+  const xv = (f, g = () => true) => xs.filter(g).map((r) => f(r.x, r)).filter((x) => x != null && Number.isFinite(x));
+  const count = (f) => xs.filter((r) => f(r.x, r)).length;
+  const dead = (r) => r.x.deadFootRiseCm != null;
+  const tally = (f, g = () => true) => xs.filter(g).reduce((m, r) => ((m[f(r.x)] = (m[f(r.x)] || 0) + 1), m), {});
+  return {
+    deaths: xs.filter(dead).length,
+    deadByPhase: tally((x) => x.diedPhase, dead),
+    deadFootRiseCm: spread(xv((x) => x.deadFootRiseCm)),
+    deadFootRiseOver5: count((x) => x.deadFootRiseCm > 5),
+    deadFootReboundCm: spread(xv((x) => x.deadFootReboundCm)),
+    deadFootReboundOver1: count((x) => x.deadFootReboundCm > 1),
+    deadFootOverPelvisCm: spread(xv((x) => x.deadFootOverPelvisCm)),
+    deadFootOverPelvisOver5: count((x) => x.deadFootOverPelvisCm > 5),
+    deadFootOverPelvisReboundCm: spread(xv((x) => x.deadFootOverPelvisReboundCm)),
+    deadFootOverPelvisReboundOver1: count((x) => x.deadFootOverPelvisReboundCm > 1),
+    deadHeadRiseCm: spread(xv((x) => x.deadHeadRiseCm)),
+    deadHeadRiseOver5: count((x) => x.deadHeadRiseCm > 5),
+    deadNeckRiseCm: spread(xv((x) => x.deadNeckRiseCm)),
+    deadNeckRiseOver5: count((x) => x.deadNeckRiseCm > 5),
+    deadPitchUpDeg: spread(xv((x) => x.deadPitchUpDeg)),
+    deadPitchUpOver10: count((x) => x.deadPitchUpDeg > 10),
+    deadKneeBendRad: spread(xv((x) => x.deadKneeBendRad)),
+    deadKneeBendOver03: count((x) => x.deadKneeBendRad > 0.3),
+    deadKneeOverLieRad: spread(xv((x) => x.deadKneeOverLieRad)),
+    deadKneeOverLieOver03: count((x) => x.deadKneeOverLieRad > 0.3),
+    deadTurnMax: spread(xv((x) => x.deadTurnMax, (r) => dead(r))),
+    deadTurnOver: count((x) => x.deadTurnMax > 14 / 60 + 0.005),
+    deadRootTurn2Deg: spread(xv((x) => x.deadRootTurn2Deg)),
+    deadPelvisKink2Cm: spread(xv((x) => x.deadPelvisKink2Cm)),
+    alivePelvisKinkCm: spread(xv((x) => x.alivePelvisKinkCm)),
+    alivePelvisKinkOver3: count((x) => x.alivePelvisKinkCm > 3),
+    headFeetDeg: spread(xv((x) => x.headFeetDeg, fast)),
+    headFeetOver40: count((x, r) => fast(r) && x.headFeetDeg > 40),
+    footOverHeadS: spread(xv((x) => x.footOverHeadS, fast)),
+    footOverHeadOver01: count((x, r) => fast(r) && x.footOverHeadS > 0.1 + 1e-9),
+    footOverHeadGndS: spread(xv((x) => x.footOverHeadGndS, fast)),
+    footOverHeadGndOver01: count((x, r) => fast(r) && x.footOverHeadGndS > 0.1 + 1e-9),
+    airFeetOverPelvisCm: spread(xv((x) => x.airFeetOverPelvisCm, fast)),
+    airFeetOverPelvisOver20: count((x, r) => fast(r) && x.airFeetOverPelvisCm > 20),
+    airFeetLateCm: spread(xv((x) => x.airFeetLateCm, fast)),
+    airFeetLateOver20: count((x, r) => fast(r) && x.airFeetLateCm > 20),
+    headDownDeg: spread(xv((x) => x.headDownDeg, fast)),
+    firstUpper: tally((x) => x.firstUpper, (r) => fast(r) && r.x.firstUpper !== undefined),
+    headFirst: count((x, r) => fast(r) && x.firstUpper && x.firstUpper.includes('head')),
+    shoulderTouchDt: spread(xv((x) => x.shoulderTouchDt, fast)),
+    shoulderLate: count((x, r) => fast(r) && x.firstUpper !== undefined && !(x.shoulderTouchDt != null && x.shoulderTouchDt <= 0.05 + 1e-9)),
+    headOverShoulderCm: spread(xv((x) => x.headOverShoulderCm, fast)),
+    headOverShoulderUnder5: count((x, r) => fast(r) && x.headOverShoulderCm != null && x.headOverShoulderCm < 5),
+    slideRollDeg: spread(xv((x) => x.slideRollDeg, fast)),
+    slideRollUnder70: count((x, r) => fast(r) && x.slideRollDeg != null && x.slideRollDeg < 70),
+    slideRoll0: spread(xv((x) => x.slideRoll0, fast)),
+    slideRoll0Under60: count((x, r) => fast(r) && x.slideRoll0 != null && x.slideRoll0 < 60),
+    slideRollEnd: spread(xv((x) => x.slideRollEnd, fast)),
+    slideRollEndOver20: count((x, r) => fast(r) && x.slideRollEnd != null && x.slideRollEnd > 20),
+    slideRollBackDeg: spread(xv((x) => x.slideRollBackDeg, fast)),
+    slideRollBackOver3: count((x, r) => fast(r) && x.slideRollBackDeg > 3),
+    slideRollStepDeg: spread(xv((x) => x.slideRollStepDeg, fast)),
+    slideKneeBentShare: spread(xv((x) => x.slideKneeBentShare, fast)),
+    slideKneeBentUnder06: count((x, r) => fast(r) && x.slideKneeBentShare != null && x.slideKneeBentShare < 0.6),
+    slideKneeMinDeg: spread(xv((x) => x.slideKneeMinDeg, fast)),
+    slideKneeRangeMinDeg: spread(xv((x) => x.slideKneeRangeDeg && x.slideKneeRangeDeg[0], fast)),
+    slideKneeRangeMaxDeg: spread(xv((x) => x.slideKneeRangeDeg && x.slideKneeRangeDeg[1], fast)),
+    slideKneeRangeUnder30: count((x, r) => fast(r) && x.slideKneeRangeDeg && x.slideKneeRangeDeg[1] < 30),
+    slideHipFlexDeg: spread(xv((x) => x.slideHipFlexDeg, fast)),
+    slideHipFlexUnder35: count((x, r) => fast(r) && x.slideHipFlexDeg != null && x.slideHipFlexDeg < 35),
+    quadHoldS: spread(xv((x) => x.quadHoldS, fast)),
+    quadHeadM: spread(xv((x) => x.quadHeadM, fast)),
+    quadHeadUnder045: count((x, r) => fast(r) && x.quadHeadM != null && x.quadHeadM < 0.45),
+    headTe01M: spread(xv((x) => x.headTe01M, fast)),
+    quadHeadLowK: spread(xv((x) => x.quadHeadLowK, fast)),
+    quadHeadLowUnder02: count((x, r) => fast(r) && x.quadHeadLowK != null && x.quadHeadLowK < 0.2),
+    quadGazeDeg: spread(xv((x) => x.quadGazeDeg, fast)),
+    quadGazeUnder30: count((x, r) => fast(r) && x.quadGazeDeg != null && x.quadGazeDeg < -30),
+    quadHandGapLoCm: spread(xv((x) => x.quadHandGapCm && x.quadHandGapCm[0], fast)),
+    quadHandGapHiCm: spread(xv((x) => x.quadHandGapCm && x.quadHandGapCm[1], fast)),
+    quadKneeGapLoCm: spread(xv((x) => x.quadKneeGapCm && x.quadKneeGapCm[0], fast)),
+    quadKneeGapHiCm: spread(xv((x) => x.quadKneeGapCm && x.quadKneeGapCm[1], fast)),
+    quadGapOff: count((x, r) => fast(r) && x.quadHandGapCm && [...x.quadHandGapCm, ...(x.quadKneeGapCm || [])].some((g) => g < -0.5 || g > 4)),
+    quadHandSlideCm: spread(xv((x) => x.quadHandSlideCm, fast)),
+    quadKneeSlideCm: spread(xv((x) => x.quadKneeSlideCm, fast)),
+    quadSlideOver2: count((x, r) => fast(r) && (x.quadHandSlideCm > 2 || x.quadKneeSlideCm > 2)),
+    preHandSlideCm: spread(xv((x) => x.preHandSlideCm, fast)),
+    quadElbowDeg: spread(xv((x) => x.quadElbowDeg, fast)),
+    quadElbowUnder140: count((x, r) => fast(r) && x.quadElbowDeg != null && x.quadElbowDeg < 140),
+    quadTrunkDeg: spread(xv((x) => x.quadTrunkDeg, fast)),
+    quadTrunkOver30: count((x, r) => fast(r) && x.quadTrunkDeg != null && Math.abs(x.quadTrunkDeg) > 30),
+    // (the horse: lies in less room than where it died (and in a trunk);
+    // its box's corners off walkable ground where it died on it; the
+    // landing's living rule kept by the plan yet broken by where he is)
+    horseBad: count((x) => x.horseRoom1 != null && x.horseRoom1 < Math.min(0, x.horseRoom0) - 1e-6),
+    horseBadClean: count((x, r) => r.rideClean && x.horseRoom1 != null && x.horseRoom1 < Math.min(0, x.horseRoom0) - 1e-6),
+    horseCornersOff: count((x) => x.horseCorners0 && !x.horseCorners1),
+    horseCrushed: count((x) => x.horseCrush > 1e-9),
+    horseTurned: count((x) => Math.abs(x.horseTurnRad || 0) > 1e-9),
+    horseTurnRad: spread(xv((x) => (Math.abs(x.horseTurnRad || 0) > 1e-9 ? Math.abs(x.horseTurnRad) : null))),
+    livingBroken: count((x, r) => r.livingLandM != null && r.plan && r.plan.living === 1 && Math.min(r.livingLandM, r.livingEndM, r.livingUpM) < 0.5),
+  };
+}
 const outFile = arg('out');
 if (outFile) fs.writeFileSync(outFile, JSON.stringify({ summary, results }, null, 1));
 console.log(JSON.stringify(summary, null, 1));
