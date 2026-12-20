@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { TROOPS } from '../data/troops.js';
 import { ITEMS } from '../data/items.js';
-import { clamp, wrapAngle, shade } from '../core/util.js';
+import { clamp, wrapAngle, shade, smoothstep } from '../core/util.js';
 import { mulberry32 } from '../core/rng.js';
 import { BattleTerrain } from './terrain.js';
 import { Agent } from './agent.js';
@@ -20,6 +20,7 @@ import { AutoResolution } from './autores.js';
 import { flushBones, SHADOW_LAYER } from './partmat.js';
 import { T, findMeleeTarget, isBlocked, attackDamage, computeDamage, speedBonus, requiredBlock } from './combat.js';
 import { trackStrike, strikeHit } from './strike.js';
+import { DEAD, THROW, planHorseSlide, slideAt, deadPitch, lowDeadLift, warmThrow } from './falls.js';
 import { autoResolve } from '../world/autoresolve.js';
 import { h } from '../ui/dom.js';
 
@@ -55,6 +56,8 @@ export class Battle {
     this.corpses = [];
     this.looseHorses = [];
     this.deadHorses = [];
+    // the thrown riders up again whose separation comes back (separate)
+    this.risen = [];
     this.playerKills = [];
     this.playerDown = false;
     this.ended = false;
@@ -84,6 +87,11 @@ export class Battle {
       this.terrain = new BattleTerrain(config.kind, config.terrain);
       this.terrain.build(this.scene, this.gfx);
       this.buildObstacleGrid();
+      // the search for where a thrown rider lands compiled now, on this
+      // battle's ground and trees, not at the first throw (falls.js
+      // warmThrow: nothing of the battle changed; no horses in a siege or
+      // the arena)
+      if (config.kind !== 'siege' && config.kind !== 'arena') warmThrow(this);
       this.setupLights(config.hour ?? 12);
       this.projectiles = new Projectiles(this);
       this.hud = new BattleHud(this, root);
@@ -901,10 +909,18 @@ export class Battle {
     this.looseHorses.push(h);
   }
 
+  // A horse killed (under a living rider, Agent.killHorse): the side it
+  // falls to drawn; its slide on along its way as it falls, and where it
+  // lies from now on (falls.js planHorseSlide: h.pos).
   addCorpseHorse(h) {
     h.pos = h.pos.clone();
     h.fallT = 0;
     h.fallDir = Math.random() < 0.5 ? 1 : -1;
+    h.deadT = 0;
+    h.x0 = h.pos.x;
+    h.z0 = h.pos.z;
+    h.speed0 = h.speed;
+    planHorseSlide(h, this.terrain, this);
     this.deadHorses.push(h);
     const i = this.looseHorses.indexOf(h);
     if (i >= 0) this.looseHorses.splice(i, 1);
@@ -932,12 +948,24 @@ export class Battle {
     }
   }
 
+  // Those overlapping pushed apart (the lighter more: a horse is heavier);
+  // horses trample enemies on foot (bump). A rider thrown off his dying
+  // horse (Agent.killHorse) is not pushed, pushes no one and is not
+  // trampled; once he is up (risen) he is moved no more than THROW.sepStep
+  // m a step, the one he overlaps no more than the same share of his push,
+  // for at least THROW.sepBack s and while his push would be more than
+  // that, at most THROW.sepMost s.
   separate() {
+    const risen = this.risen;
+    for (let i = 0; i < risen.length; i++) {
+      risen[i].sepLeft = THROW.sepStep;
+      risen[i].sepNeed = 0;
+    }
     for (const a of this.agents) {
-      if (!a.alive) continue;
+      if (!a.alive || a.action.s === 'thrown') continue;
       const near = this.nearby(a.pos.x, a.pos.z, a.radius + 1.0);
       for (const b of near) {
-        if (b.id <= a.id || !b.alive) continue;
+        if (b.id <= a.id || !b.alive || b.action.s === 'thrown') continue;
         const dx = a.pos.x - b.pos.x;
         const dz = a.pos.z - b.pos.z;
         const d = Math.hypot(dx, dz);
@@ -945,11 +973,26 @@ export class Battle {
         if (d >= min || d < 1e-5) continue;
         const nx = dx / d;
         const nz = dz / d;
-        const overlap = min - d;
+        let overlap = min - d;
         const ma = a.horse ? 5 : 1;
         const mb = b.horse ? 5 : 1;
         const ka = mb / (ma + mb);
         const kb = ma / (ma + mb);
+        if (a.sepOn || b.sepOn) {
+          // (one of them up again from a throw: as far as his budget left)
+          let f = 1;
+          if (a.sepOn) {
+            a.sepNeed += overlap * ka;
+            f = Math.min(f, a.sepLeft / (overlap * ka));
+          }
+          if (b.sepOn) {
+            b.sepNeed += overlap * kb;
+            f = Math.min(f, b.sepLeft / (overlap * kb));
+          }
+          overlap *= Math.max(0, f);
+          if (a.sepOn) a.sepLeft -= overlap * ka;
+          if (b.sepOn) b.sepLeft -= overlap * kb;
+        }
         const ax = a.pos.x + nx * overlap * ka;
         const az = a.pos.z + nz * overlap * ka;
         const bx = b.pos.x - nx * overlap * kb;
@@ -965,6 +1008,15 @@ export class Battle {
         // horses trample enemies on foot
         this.bump(a, b, -nx, -nz);
         this.bump(b, a, nx, nz);
+      }
+    }
+    // (their separation back in full: once it moves them no more than its
+    // budget, at least sepBack s after they are up; at most sepMost s)
+    for (let i = risen.length - 1; i >= 0; i--) {
+      const a = risen[i];
+      if (!a.alive || (a.sepT >= THROW.sepBack - 1e-9 && a.sepNeed <= THROW.sepStep) || a.sepT >= THROW.sepMost - 1e-9) {
+        a.sepOn = false;
+        risen.splice(i, 1);
       }
     }
   }
@@ -1015,6 +1067,8 @@ export class Battle {
   playerNextWeapon(d) {
     const p = this.player;
     if (!p || !p.alive || this.paused) return;
+    // (thrown off his dying horse he cannot: no word of it)
+    if (p.action.s === 'thrown') return;
     p.nextWeapon(d);
     this.hud.message(`Зброя: ${ITEMS[p.weapons[(p.wi + d + p.weapons.length) % p.weapons.length]].name}`);
   }
@@ -1081,6 +1135,8 @@ export class Battle {
     // (like the other actions: nothing happens while paused)
     if (this.paused) return;
     const p = this.player;
+    // (thrown off his dying horse: nothing until he is up, Agent.killHorse)
+    if (p.action.s === 'thrown') return;
     if (p.horse) {
       if (Math.abs(p.horse.speed) > 2.5) {
         this.hud.message('Спочатку зупиніть коня');
@@ -1157,8 +1213,12 @@ export class Battle {
     const fwd = (inp.down('KeyW') || inp.down('ArrowUp') ? 1 : 0) - (inp.down('KeyS') || inp.down('ArrowDown') ? 1 : 0);
     const str = (inp.down('KeyD') || inp.down('ArrowRight') ? 1 : 0) - (inp.down('KeyA') || inp.down('ArrowLeft') ? 1 : 0);
     const walk = inp.down('ShiftLeft') || inp.down('ShiftRight');
-    p.aimYaw = this.camYaw;
-    p.aimPitch = this.camPitch;
+    // (thrown off his dying horse he neither moves nor turns, his shield
+    // too: the mouse turns the camera alone, Agent.killHorse)
+    if (p.action.s !== 'thrown') {
+      p.aimYaw = this.camYaw;
+      p.aimPitch = this.camPitch;
+    }
     if (p.horse) {
       p.ride.throttle = fwd;
       p.ride.turn = -str;
@@ -1266,21 +1326,45 @@ export class Battle {
       h.rig.root.position.copy(h.pos);
       h.rig.root.rotation.y = h.yaw;
     }
+    // a dead horse falls onto its side as it slides on to where it lies
+    // (falls.js planHorseSlide: deadT the time since it died), its rig
+    // eased from as it was last shown (DEAD.blend s); the procedural one's
+    // root up on its barrel as it rolls over, its body's bob and its legs'
+    // swing gone (falls.js horseFrame has it so)
     for (const h of this.deadHorses) {
+      const was = h.deadT;
+      h.deadT = was + dt;
       if (h.rig.skinned) {
         // (also keeps its level of detail up to date once it lies still)
-        h.fallT = Math.min(1, h.fallT + dt * 1.8);
+        h.fallT = Math.min(1, h.fallT + dt * DEAD.rate);
         h.rig.update(h, dt, this);
         continue;
       }
-      if (h.fallT >= 1) continue;
-      h.fallT = Math.min(1, h.fallT + dt * 1.8);
+      // (its head dropped as it slides at speed: falls.js deadPitch)
+      const dropped = Math.abs(h.speed0) > DEAD.pitchSpeed[0];
+      if (!h.rig.body || (h.fallT >= 1 && was >= Math.max(h.slideT, DEAD.blend, dropped ? DEAD.pitchAt[3] : 0))) continue;
+      if (!h.from) h.from = [h.rig.body.position.y, h.rig.body.rotation.x, ...h.rig.legs.map((l) => l.rotation.x)];
+      h.fallT = Math.min(1, h.fallT + dt * DEAD.rate);
       const f = h.fallT;
-      h.rig.root.position.copy(h.pos);
-      h.rig.root.position.y -= 0.35 * f;
-      h.rig.root.rotation.y = h.yaw;
-      h.rig.root.rotation.z = h.fallDir * (Math.PI / 2) * f;
-      h.rig.body.position.y = -0.15 * f;
+      const w = slideAt(h.slideD, h.slideT, h.deadT);
+      const r = h.rig.root;
+      const fx = Math.sin(h.yaw);
+      const fz = Math.cos(h.yaw);
+      const x = h.x0 + fx * w;
+      const z = h.z0 + fz * w;
+      r.position.set(x, this.terrain.heightAt(x, z) + DEAD.lowUp * f + lowDeadLift(this.terrain, x, z, fx, fz, h.fallDir, f), z);
+      r.rotation.set(0, h.yaw, h.fallDir * (Math.PI / 2) * f);
+      const k = 1 - smoothstep(0, DEAD.blend, h.deadT);
+      // (nose down about its hind hips, its forelegs folded back)
+      const pitch = deadPitch(h.speed0, h.deadT);
+      const hy = DEAD.lowHips[0];
+      const hz = DEAD.lowHips[1];
+      const c = Math.cos(pitch);
+      const sn = Math.sin(pitch);
+      const b = h.rig.body;
+      b.position.set(0, hy - hy * c + hz * sn + h.from[0] * k, hz - hy * sn - hz * c);
+      b.rotation.x = pitch + h.from[1] * k;
+      for (let i = 0; i < h.rig.legs.length; i++) h.rig.legs[i].rotation.x = h.from[2 + i] * k + (i < 2 ? DEAD.lowFold * pitch : 0);
     }
   }
 

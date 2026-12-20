@@ -16,7 +16,7 @@ import { loadTrees } from './trees.js';
 import { loadGround } from './ground.js';
 import { clamp, wrapAngle, smoothstep } from '../core/util.js';
 import { NEUTRAL, handsOut } from './stature.js';
-import { horseFrame, legOutOfHorse, legNearHorse, legReach, ITEM_HORSE } from './falls.js';
+import { horseFrame, legOutOfHorse, legNearHorse, legReach, throwAt, throwY, ITEM_HORSE, THROW, FALL } from './falls.js';
 import { T } from './combat.js';
 import { stanceState, stanceUpdate, stanceKind, groundOf, footShare, footLift, STANCE, IK_DIST, SPINE_MOST } from './stance.js';
 
@@ -971,6 +971,162 @@ const CLEAR_BONES = ['foot_l', 'foot_r', 'head', 'pelvis', 'spine_02', 'spine_03
 // hand on the ground may point (rad)
 const FOREARM_TURN = 1.75;
 const HAND_TILT = 0.45;
+// the shield on the pose rig (Agent.animateRig: its mount on the torso,
+// eased to these as he stands, blocks, carries it on his back or rides)
+export const SHIELD_POSE = {
+  idle: { pos: new THREE.Vector3(0.33, 0.1, 0.18), rotY: 1.0, rotX: 0 },
+  block: { pos: new THREE.Vector3(0.06, 0.4, 0.45), rotY: 0.05, rotX: -0.08 },
+  back: { pos: new THREE.Vector3(0, 0.3, -0.19), rotY: Math.PI, rotX: 0 },
+  ride: { pos: new THREE.Vector3(0.36, 0.14, 0.12), rotY: 1.25, rotX: 0 },
+};
+// A rider thrown off his dying horse, the realistic body (SkinnedHuman.
+// thrownRoot, thrown; falls.js planThrow has the throw's moments: 0 the
+// horse's death, 1 ts he leaves the saddle, 2 tl he lands (slid off: on his
+// knee), 3 te on his hands and knees (slid off: he begins to get up), 4
+// THROW.time up). His frame's keys: [pitch forward, turn about his length
+// to the side he goes to, lean out to it (rad), the moment, s after it]:
+// thrown, pitched forward over the braking horse's neck, into the air head
+// first and his near shoulder down by the landing, flat on that side a
+// moment after, rolled onto his hands and knees as he slides to rest,
+// kneeling up, up; slid off, leaning out over its side, upright on his
+// knee, up.
+const THROWN_FRAME = [
+  [[0.35, 0.1, 0.08, 1, 0.08], [1.65, 1.25, 0, 2, 0], [Math.PI / 2, Math.PI / 2, 0, 2, 0.08], [Math.PI / 2, 0, 0, 3, 0], [0.3, 0, 0, 3, 0.25], [0, 0, 0, 4, 0]],
+  [[0.1, 0, 0.3, 1, 0.08], [0.2, 0, 0.05, 2, 0], [0.15, 0, 0, 3, 0], [0, 0, 0, 4, 0]],
+];
+// His pelvis over the ground from his landing on: [m (times his height; -1
+// kneeling, -2 standing, -3 as the plan lands him), the moment, s after it]
+const THROWN_HIGH = [
+  [[-3, 2, 0], [0.2, 2, 0.08], [-1, 3, 0], [-1, 3, 0.16], [-2, 4, 0]],
+  [[-3, 2, 0], [-1, 2, 0.1], [-1, 3, 0.05], [-2, 4, 0]],
+];
+// The keys of his trunk and limbs in his own space, for the side he goes
+// to his left (mirrored for his right), times his height: the spine and the
+// head bent forward, turned to that side and leant to it (rad; over the
+// spine's bones, over the neck and the head), each limb's wrist or ankle and
+// the way from its shoulder or hip its elbow or knee bends to [x, y, z, px,
+// py, pz], the limb on that side (near) and the other (far): braced over
+// the horse's neck as it brakes (by ts; his legs out of the stirrups by
+// THROWN_WIDE s after it: the near one kicked up behind him, the far one
+// swung out level over the horse's back as it rolls away under it), in the
+// air (his arms out ahead of his head to the ground, his legs
+// trailing, by THROWN_SIDE[0] s before tl), on his side as he lands (by [1]
+// s after it), on his hands and knees (te), kneeling up; slid off, leaning
+// out over the horse, upright on his knee.
+const THROWN_POSE = {
+  brace: { spine: [0.25, 0, 0], head: [-0.3, 0, 0], arm_n: [0.2, 1.05, 0.42, 0.6, -0.5, -0.6], arm_f: [-0.3, 1.1, 0.38, -0.6, -0.5, -0.6], leg_n: [0.2, 0.7, -0.5, 0.3, -1, 0.3], leg_f: [-0.75, 0.95, -0.25, -0.3, 1, 0.2] },
+  air: { spine: [0.05, 0, 0.1], head: [-0.55, 0.1, 0], arm_n: [0.3, 1.62, 0.42, 0.7, 0.2, -0.6], arm_f: [-0.45, 1.45, 0.3, -0.7, 0, -0.6], leg_n: [0.15, 0.25, -0.3, 0.3, -0.6, 0.8], leg_f: [-0.35, 0.6, -0.35, -0.3, -0.5, 0.8] },
+  side: { spine: [0.15, 0, 0.1], head: [0.1, 0.2, 0.4], arm_n: [0.25, 1.45, 0.35, 0.4, -0.6, -0.4], arm_f: [-0.15, 1.25, 0.35, -0.8, -0.3, -0.4], leg_n: [0.18, 0.2, -0.1, 0.2, -0.3, 1], leg_f: [-0.05, 0.3, -0.15, -0.2, -0.3, 1] },
+  quad: { spine: [0.05, 0, 0], head: [-0.5, 0, 0] },
+  kneel: { spine: [0, 0, 0], head: [0, 0, 0] },
+  slowBrace: { spine: [0.1, 0, 0.2], head: [0, 0, -0.2] },
+  slowKneel: { spine: [0.15, 0, 0], head: [0, 0, 0] },
+};
+// (the keys of his trunk in turn: which, the moment, s after it)
+const THROWN_TRUNK = [
+  [['brace', 1, 0], ['air', 2, -0.1], ['side', 2, 0.12], ['quad', 3, 0], ['kneel', 3, 0.25]],
+  [['slowBrace', 1, 0], ['slowKneel', 2, 0]],
+];
+// Kneeling: the knee this high over the ground, the hip this much under
+// the pelvis, the ankle (on the top of the foot, the shin along the ground)
+// this high (m, times his height); a hand planted on the ground this far
+// ahead of the shoulder at least (as far as bends the arm THROWN_REACH of
+// its length), its wrist this high, a fist on its knuckles this high; an
+// elbow bent out and down his body towards [x, y, z] (his own space, from
+// the shoulder); his arms his living ones from [0] to [1] s after te; the
+// toes down from along the shin as he kneels (of the way down); what he
+// holds in his fist on the ground out and this much forward
+const THROWN_KNEE = 0.065;
+const THROWN_HIP = 0.004;
+const THROWN_ANKLE = 0.06;
+// (kneeling, the ankle behind the knee as far as this much of the shin: the
+// shin along the ground)
+const THROWN_SHIN = 0.97;
+// (a fist on its knuckles on the ground, its length leant forward this much
+// to its downward one)
+const THROWN_FIST = 0.3;
+const THROWN_HAND = [0.03, 0.06, 0.1];
+const THROWN_REACH = 0.9;
+const THROWN_ELBOW = [0.35, -1, 0.1];
+const THROWN_LIFT = [0.05, 0.35];
+// (the last of the way into the living arm, bone by bone)
+const THROWN_LAST = 0.15;
+// (a living arm bent less than this off its line (m) leaves its elbow's way
+// as the throw has it)
+const THROWN_BEND = 0.02;
+const THROWN_TOES = 0.25;
+const THROWN_BLADE = 1;
+// Up: the near foot stepping forward from [0] to [1] s after te, the far one
+// from [2] to [3]; lifted [4] and [5] m (times his height) at the middle of
+// the step; slid off, the far foot over the horse this high at the middle
+// of its way (m, times his height)
+const THROWN_STEP = [0.08, 0.26, 0.24, 0.38, 0.12, 0.08];
+// (stepping up, the knee forward and up (its pole THROWN_KNEE_UP[2] m up
+// and 1 m forward of the hip) from [0] s before the step begins to [1] s
+// after)
+const THROWN_KNEE_UP = [0.08, 0.04, 0.4];
+// (the near foot out of its stirrup from THROWN_KICK[0] s before he leaves
+// the saddle (slid off: to [1] s after it))
+const THROWN_KICK = [0.03, 0.12];
+// (slid off, the far knee bent forward and a little up over the horse's
+// back (its pole off the hip, m), the far foot standing from THROWN_FAR_DOWN
+// s before he is down on his near knee)
+const THROWN_FAR_POLE = [0, 0.3, 1];
+const THROWN_FAR_DOWN = 0.1;
+// (his legs kept out of the dying horse until THROWN_NEAR s after he lands)
+const THROWN_NEAR = 0.1;
+const THROWN_OVER = 0.45;
+// (slid off, the near foot down onto its knee no straighter than up this
+// high at the middle of its way, m times his height)
+const THROWN_DOWN = 0.25;
+// (a foot turning flat from THROWN_FLAT s before its step)
+const THROWN_FLAT = 0.08;
+// (the arms from in the air to on his side from THROWN_SIDE[0] s before the
+// landing to [1] s after it, then onto the ground, planted by [2] s before
+// he is on his hands and knees; the legs onto his side from [3] s before the
+// landing to [4] s after it)
+const THROWN_SIDE = [0.1, 0.12, 0.08, 0.05, 0.2];
+// (his legs kicked up off the horse's back until THROWN_WIDE s after he leaves
+// the saddle; his hands pushing off the ground over THROWN_PUSH s from te,
+// as they leave it THROWN_HANG[0] m under his shoulders and [1] m on, times
+// his height)
+const THROWN_WIDE = 0.15;
+// (a leg's turn out of the dying horse, rad/s at most: legOutOfHorse would
+// turn it at once)
+const THROWN_LEG_OUT = 30;
+// (his elbows and knees, their joints' middles, kept this far over the
+// ground, m times his height: thrown, jointUp)
+const THROWN_JOINT = 0.035;
+// (swung up about the limb's line no more than THROWN_SWING_MOST rad, the
+// arms' and the legs', changing no faster than THROWN_SWING rad/s)
+const THROWN_SWING_MOST = [2, 0.8];
+const THROWN_SWING = 20;
+// (what he holds kept this far over the ground, m: liftItem)
+const THROWN_ITEM = 0.01;
+// (dead in his throw, his bones turning no faster than this, rad/s: fall;
+// his arms in it, thrown)
+const THROWN_DEAD_RATE = 14;
+const THROWN_ARM_RATE = 16;
+// (thrown up off the saddle at most this far over his path's own height, m)
+const THROWN_HOP = 0.2;
+// (his landing cushioned from THROWN_LAND[0] s before it to [1] s after)
+const THROWN_LAND = [0.08, 0.05];
+const THROWN_PUSH = 0.15;
+const THROWN_HANG = [0.42, 0.1];
+// (from as shown to the throw's keys by THROWN_IN s after he leaves the
+// saddle, into his living pose over the last THROWN_OUT s; his pelvis' seat
+// offset gone in THROWN_EASE s at least; the ground's tilt looked at
+// THROWN_TILT m about him)
+const THROWN_IN = 0.1;
+const THROWN_OUT = 0.15;
+// (thrown fast, his living pose posed again from this long before te, s: its
+// eased parts settled before his arms go back to it, THROWN_LIFT)
+const THROWN_LIVE = 0.1;
+const THROWN_EASE = 0.06;
+const THROWN_TILT = 0.35;
+// (his root raised so that these bones are this high over the ground at
+// least, m times his height: the pelvis, the chest, the shoulders, the head)
+const THROWN_OFF = ['pelvis', 0.12, 'spine_03', 0.11, 'upperarm_l', 0.07, 'upperarm_r', 0.07, 'head', 0.1];
 // A rider's fall (SkinnedHuman.fall, rideOff; s): his trunk turns to how he
 // lies by `trunk` s after he touches the ground, his arms from arms[0] s
 // to arms[1] s after; his legs' keys (layDown): [the way from the hip x out
@@ -1186,6 +1342,17 @@ export class SkinnedHuman {
     this.legKept = this.legBones.map(() => new THREE.Quaternion());
     this.pelvisKept = new THREE.Vector3();
     this.legsTouched = false;
+    // thrown off his dying horse: his bones as shown as it died, his living
+    // pose kept apart under them (thrown, thrownBack)
+    this.thrownHeld = null;
+    this.thrownKept = false;
+    // (his root raised off the ground in his throw by his last pose, for
+    // which throw: thrownRoot; his pelvis, hips and shoulders at rest in his
+    // own space: restOwn; the bones a fall moves)
+    this.thrownLift = 0;
+    this.thrownLiftAt = NaN;
+    this.rest = { done: false, pelvis: new THREE.Vector3(), hip: [new THREE.Vector3(), new THREE.Vector3()], shoulder: [new THREE.Vector3(), new THREE.Vector3()] };
+    this.fallBones = null;
     this.clipFeet = [0, 1].map(() => ({ x: 0, y: 0, z: 0, q: new THREE.Quaternion(), flat: new THREE.Quaternion(), hip: new THREE.Vector3(), knee: new THREE.Vector3(), ankle: new THREE.Vector3() }));
     this.bodyShown = { yaw: 0, fwd: 0, side: 0, drop: 0 };
     this.rootInv = null;
@@ -1420,6 +1587,17 @@ export class SkinnedHuman {
       this.fingers();
       return;
     }
+    // (thrown off his dying horse: his bones as they were as it died, kept
+    // over his living pose till he gets up: thrown; that pose back first)
+    const thrown = agent.action.s === 'thrown';
+    if (thrown || this.thrownKept) this.thrownBack(agent, thrown);
+    // (thrown fast, his living pose is not looked at until THROWN_LIVE s
+    // before he is on his hands and knees: not posed till then)
+    if (thrown && !agent.throwPlan.slow && agent.throwPlan.now < agent.throwPlan.te - THROWN_LIVE) {
+      this.thrown(agent, dt, false);
+      this.fingers();
+      return;
+    }
     // The bones turned below on top of the clips are put back as the clips
     // left them first: the mixer only sets a bone whose clip value changed,
     // and the turns would otherwise add up.
@@ -1478,7 +1656,774 @@ export class SkinnedHuman {
     rotateWorld(b.head, neckInc);
     if (ik) this.standLegs();
     this.arms(agent, rootQ, dt);
+    if (thrown) this.thrown(agent, dt);
     this.fingers();
+  }
+
+  // A rider thrown off his dying horse (Agent.killHorse; falls.js planThrow
+  // has his path and its moments: ts he leaves the saddle, tl he lands (slid
+  // off: on his knee), te on his hands and knees (slid off: he begins to get
+  // up), THROW.time up): his frame and pelvis `tt` s into it, the pose's
+  // alone (nothing of it read back). Over the horse's shoulder into the air
+  // pitched forward, head first, his near shoulder (the side he goes to, n)
+  // down by the landing, flat on that side a moment after, rolled onto his
+  // hands and knees as he slides to rest, kneeling up, up; slid off it,
+  // leaning out over its side, upright on his knee, up (THROWN_FRAME). His
+  // pelvis on his path (falls.js throwAt; in the air as high as the plan has
+  // it, throwY), off it as it was in the saddle until he leaves it (S:
+  // Agent's throwStart, taken as the throw began), on the ground as high as
+  // he lies on his side, kneels and stands (thrownHeight); the root about
+  // the pelvis as the pose has it (thrownPivot), up by as much as keeps his
+  // trunk and head off the ground (thrownLift, his last pose's).
+  thrownRoot(agent, root, tt, p) {
+    const S = agent.throwStart;
+    const terrain = agent.battle.terrain;
+    if (this.thrownLiftAt !== p.at) {
+      this.thrownLiftAt = p.at;
+      this.thrownLift = 0;
+    }
+    let y = this.thrownY(p, tt, S, terrain);
+    // (his landing cushioned: from THROWN_LAND[0] s before it to [1] s after
+    // it eased from the air's height and speed onto the ground's)
+    if (!p.slow && tt > p.tl - THROWN_LAND[0] && tt < p.tl + THROWN_LAND[1]) {
+      const a = p.tl - THROWN_LAND[0];
+      const d = THROWN_LAND[0] + THROWN_LAND[1];
+      const y0 = this.thrownY(p, a, S, terrain);
+      const v0 = (y0 - this.thrownY(p, a - THROWN_DV, S, terrain)) / THROWN_DV;
+      y = cushion(y0, v0, this.thrownY(p, p.tl + THROWN_LAND[1], S, terrain), d, (tt - a) / d);
+    }
+    const at = throwAt(p, tt, TH.at);
+    const e = 1 - smoothstep(S.tc, Math.max(p.ts, S.tc + THROWN_EASE), tt);
+    const P = TH.P.set(at.x + S.dx * e, y, at.z + S.dz * e);
+    const q = this.thrownFrame(p, tt, S, root.quaternion, terrain, at.x, at.z);
+    root.position.copy(this.thrownPivot(p, tt, S, TH.pivot)).applyQuaternion(q).negate().add(P);
+    root.position.y += this.thrownLift;
+  }
+
+  // (his pelvis' height `tt` s into his throw: in the saddle and in the air
+  // as the plan has it (throwY: off his path as he sat until he leaves the
+  // saddle), thrown up off the saddle over the horse's back as it rolls away
+  // (up THROWN_HOP m at a third of the way through the air, the landing as
+  // planned); on the ground, thrownHeight)
+  thrownY(p, tt, S, terrain) {
+    const at = throwAt(p, tt, TH.at);
+    if (tt > p.tl) return terrain.heightAt(at.x, at.z) + this.thrownHeight(p, tt);
+    const e = 1 - smoothstep(S.tc, Math.max(p.ts, S.tc + THROWN_EASE), tt);
+    let y = throwY(p, tt, terrain, at.x, at.z) + S.dy * e;
+    if (!p.slow && tt > p.ts) {
+      const x = (tt - p.ts) / (p.tl - p.ts);
+      y += THROWN_HOP * 6.75 * x * (1 - x) * (1 - x);
+    }
+    return y;
+  }
+
+  // (his pelvis over the ground on it, `tt` s into his throw, from his
+  // landing on: THROWN_HIGH's keys, kneeling as high as his thigh over his
+  // knee, standing as the clips have it)
+  thrownHeight(p, tt) {
+    const k = this.k;
+    const kneel = this.kneelHigh();
+    const stand = this.t.pelvisY * k;
+    const K = THROWN_HIGH[p.slow ? 1 : 0];
+    let a = momentOf(p, K[0]);
+    let va = highOf(K[0], k, kneel, stand, p);
+    for (let i = 1; i < K.length; i++) {
+      const b = momentOf(p, K[i]);
+      const vb = highOf(K[i], k, kneel, stand, p);
+      if (tt < b) return va + (vb - va) * smoothstep(a, b, tt);
+      a = b;
+      va = vb;
+    }
+    return va;
+  }
+
+  // (his pelvis over the ground as he kneels: his thigh upright over his
+  // knee, THROWN_KNEE m up)
+  kneelHigh() {
+    return THROWN_KNEE * this.k + this.limbs.leg_l.a + THROWN_HIP * this.k;
+  }
+
+  // His frame `tt` s into his throw (into `out`): THROWN_FRAME's keys
+  // (throwFrame).
+  thrownFrame(p, tt, S, out, terrain, x, z) {
+    return throwFrame(THROWN_FRAME[p.slow ? 1 : 0], p, tt, S, out, terrain, x, z);
+  }
+
+  // (the point of his own space his root turns about, `tt` s into his
+  // throw: his pelvis as shown as it began, at rest as the throw poses him,
+  // over his feet as he stands)
+  thrownPivot(p, tt, S, out) {
+    const wIn = smoothstep(S.tc, p.ts + THROWN_IN, tt);
+    const wOut = smoothstep(THROW.time - THROWN_OUT, THROW.time, tt);
+    out.lerpVectors(S.pivot, this.restOwn().pelvis, wIn);
+    return out.lerp(TH.v1.set(0, this.t.pelvisY * this.k, 0), wOut);
+  }
+
+  // (his pelvis, hips and shoulders at rest in his own space: once)
+  restOwn() {
+    const R = this.rest;
+    if (R.done) return R;
+    const b = this.bones;
+    const bones = this.thrownBones();
+    const keep = bones.map((o) => o.quaternion.clone());
+    const pelvis = b.pelvis.position.clone();
+    bones.forEach((o, i) => o.quaternion.copy(this.t.fallRest[i]));
+    b.pelvis.position.copy(this.t.pelvisRest);
+    this.space.updateMatrixWorld(true);
+    R.pelvis.setFromMatrixPosition(b.pelvis.matrixWorld);
+    for (let i = 0; i < 2; i++) {
+      R.hip[i].setFromMatrixPosition(b[THIGHS[i]].matrixWorld);
+      R.shoulder[i].setFromMatrixPosition(b[UPPERARMS[i]].matrixWorld);
+    }
+    bones.forEach((o, i) => o.quaternion.copy(keep[i]));
+    b.pelvis.position.copy(pelvis);
+    this.space.updateMatrixWorld(true);
+    R.done = true;
+    return R;
+  }
+
+  // (FALL_BONES, once)
+  thrownBones() {
+    return this.fallBones || (this.fallBones = FALL_BONES.map((n) => this.bones[n]));
+  }
+
+  // His body thrown (the frame and the pelvis: thrownRoot): from as shown as
+  // the throw began (thrownHeld.held: taken at his first pose since,
+  // thrownBack) into the throw's keys (THROWN_POSE: braced over the horse's
+  // neck as it brakes, in the air his arms out ahead to the ground and his
+  // legs trailing (out of the stirrups, each out of the dying horse:
+  // legOut), on his side as he lands), onto his hands and knees as he
+  // slides to rest (each knee, ankle and hand planted on the ground: the
+  // legs' and arms' IK), kneeling up, a foot forward, up onto it, the other
+  // beside it: on his feet as the clips have them (his living pose, as
+  // pose() has it, kept apart: thrownHeld.live). Slid off it, onto his near
+  // knee, his far foot forward, and up. His trunk and head kept off the
+  // ground (thrownLift: his root raised), his hands and feet (liftOut); his
+  // shield on his left forearm, what he holds in his hands (thrownItems).
+  thrown(agent, dt, live = true) {
+    const H = this.thrownHeld;
+    const p = agent.throwPlan;
+    const S = agent.throwStart;
+    const tt = Math.min(THROW.time, p.now);
+    const b = this.bones;
+    const n = p.side;
+    const T = THROW.time;
+    const bones = H.bones;
+    // (the living pose of this frame kept; its feet and knees in his own
+    // space: he gets up onto them; not posed this frame (pose), as it was)
+    if (live) {
+      for (let i = 0; i < bones.length; i++) H.live[i].copy(bones[i].quaternion);
+      H.pelvisLive.copy(b.pelvis.position);
+      refresh(b.pelvis);
+      for (let i = 0; i < 2; i++) {
+        const c = LEG_CHAIN[i];
+        refresh(b[c[0]]);
+        refresh(b[c[1]]);
+        refresh(b[c[2]]);
+        H.liveKnee[i].setFromMatrixPosition(b[c[1]].matrixWorld);
+        H.liveFoot[i].setFromMatrixPosition(b[c[2]].matrixWorld);
+        worldQuat(b[c[2]], H.liveFootQ[i]);
+        // (the arms as arms() left them, their matrices fresh)
+        const [, lower, hand] = i ? this.armR : this.armL;
+        H.liveElbow[i].setFromMatrixPosition(lower.matrixWorld);
+        H.liveWrist[i].setFromMatrixPosition(hand.matrixWorld);
+        worldQuat(hand, H.liveHand[i]);
+      }
+    }
+    const wIn = smoothstep(S.tc, p.ts + THROWN_IN, tt);
+    const wOut = smoothstep(T - THROWN_OUT, T, tt);
+    // the trunk: the rest pose bent as the keys have it, eased from as shown
+    // and into the living pose
+    const rest = this.t.fallRest;
+    for (let i = 0; i < bones.length; i++) bones[i].quaternion.copy(rest[i]);
+    b.pelvis.position.copy(this.t.pelvisRest);
+    refresh(b.pelvis);
+    this.thrownBend(p, tt, n);
+    for (let i = 0; i < TRUNK; i++) {
+      const q = bones[i].quaternion;
+      TH.kq.copy(q);
+      q.slerpQuaternions(H.held[i], TH.kq, wIn).slerp(H.live[i], wOut);
+    }
+    b.pelvis.position.lerpVectors(H.pelvisHeld, this.t.pelvisRest, wIn).lerp(H.pelvisLive, wOut);
+    for (let i = 0; i < TRUNK; i++) refresh(bones[i]);
+    // his root up off the ground as far as his trunk and head need
+    this.thrownLiftUp(agent);
+    // where his knees, ankles and hands are planted, and where he will stand
+    this.thrownPlants(agent, p);
+    // the arms and the legs
+    for (let i = 0; i < 2; i++) this.thrownArm(agent, p, tt, i, n, wIn);
+    for (let i = 0; i < 2; i++) this.thrownLeg(agent, p, tt, i, n, wOut);
+    // each leg out of the dying horse as he leaves it (falls.js
+    // legOutOfHorse: turned up about the hip as far as that takes), the turn
+    // coming and going no faster than THROWN_LEG_OUT rad/s
+    const near = tt < p.tl + THROWN_NEAR;
+    if (near) {
+      horseFrame(p, tt, agent.battle.terrain);
+      b.pelvis.updateWorldMatrix(true, false);
+    }
+    for (let i = 0; i < 2; i++) {
+      const thigh = b[THIGHS[i]];
+      TH.kq.copy(thigh.quaternion);
+      const need = TH.q.identity();
+      if (near) {
+        refresh(thigh);
+        this.legOut(p, tt, i, H.legs0[i], true);
+        need.copy(thigh.quaternion).multiply(TH.q1.copy(TH.kq).invert());
+      }
+      const c = H.legC[i];
+      if (dt > 0) c.rotateTowards(need, THROWN_LEG_OUT * dt);
+      thigh.quaternion.copy(c).multiply(TH.kq);
+      refresh(thigh);
+    }
+    // (his arms and hands turning no faster than THROWN_ARM_RATE from his
+    // last pose: no snap as a hand leaves the ground, nor as it turns to
+    // lie on it; his legs too until he lands)
+    const A = H.arms;
+    if (H.armsAt !== p.at) {
+      H.armsAt = p.at;
+      for (let i = 0; i < A.length; i++) A[i].copy(H.held[H.armIndex[i]]);
+    }
+    if (dt > 0) {
+      const n = tt < p.tl ? A.length : 6;
+      for (let i = 0; i < n; i++) {
+        const o = H.bones[H.armIndex[i]];
+        o.quaternion.copy(A[i].rotateTowards(o.quaternion, THROWN_ARM_RATE * dt));
+      }
+    }
+    // his elbows and knees THROWN_JOINT m over the ground at least, each
+    // limb swung up about the line from its shoulder or hip to its wrist or
+    // ankle (those kept where they are)
+    const k = this.k;
+    for (let i = 0; i < 2; i++) {
+      this.jointUp(agent, b[UPPERARMS[i]], b[LOWERARMS[i]], b[HANDS[i]], THROWN_JOINT * k, i, THROWN_SWING_MOST[0], dt);
+      this.jointUp(agent, b[THIGHS[i]], b[CALVES[i]], b[FEET[i]], THROWN_JOINT * k, 2 + i, THROWN_SWING_MOST[1], dt);
+    }
+    // his hands and feet off the ground where they are not planted (their
+    // matrices fresh from jointUp)
+    for (let i = 0; i < 2; i++) {
+      if (H.footFree[i] && this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], RIDE_FALL.foot * k, i, RIDE_FALL.share, true)) {
+        refresh(b[CALVES[i]]);
+        refresh(b[FEET[i]]);
+        this.liftOut(agent, b[CALVES[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 1, true);
+      }
+      if (H.handFree[i] && this.liftOut(agent, b[UPPERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, RIDE_FALL.share, true)) {
+        refresh(b[LOWERARMS[i]]);
+        refresh(b[HANDS[i]]);
+        this.liftOut(agent, b[LOWERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, 1, true);
+      }
+    }
+    for (let i = 0; i < A.length; i++) A[i].copy(H.bones[H.armIndex[i]].quaternion);
+    this.thrownItems(agent, p, tt, wOut, dt);
+    this.thrownKept = true;
+  }
+
+  // (a limb's middle joint (`lower`'s origin) kept `clear` m over the ground
+  // under it: the limb (from `upper`) turned about the line from its root to
+  // its end (`upper`'s origin to `end`'s) no farther than lifts the joint
+  // so, at most to its highest and `most` rad, the turn (H.swing[slot])
+  // changing no faster than THROWN_SWING rad/s (`dt` s since); its end
+  // where it was, the end's turn kept; his own space, U his root)
+  jointUp(agent, upper, lower, end, clear, slot, most, dt) {
+    const H = this.thrownHeld;
+    // (from its parent: a clavicle turned with the arm since it was last
+    // refreshed)
+    refresh(upper.parent);
+    refresh(upper);
+    refresh(lower);
+    refresh(end);
+    const j = JU.j.setFromMatrixPosition(lower.matrixWorld);
+    const w = JU.w.copy(j).applyQuaternion(U.q).add(U.p);
+    const need = agent.battle.terrain.heightAt(w.x, w.z) + clear - w.y;
+    const last = H.swing[slot];
+    if (need <= 0 && last === 0) return;
+    const a = JU.a.setFromMatrixPosition(upper.matrixWorld);
+    const n = JU.n.setFromMatrixPosition(end.matrixWorld).sub(a);
+    const len = n.length();
+    const u = JU.u.copy(j).sub(a);
+    u.addScaledVector(n, len > 1e-6 ? -u.dot(n) / (len * len) : 0);
+    const rho = u.length();
+    if (len < 1e-6 || rho < 1e-4) {
+      H.swing[slot] = 0;
+      return;
+    }
+    n.divideScalar(len);
+    u.divideScalar(rho);
+    let th = 0;
+    if (need > 0) {
+      const v = JU.v.crossVectors(n, u);
+      // (the world's up in his own space: how high the joint goes as it
+      // swings)
+      const up = JU.up.set(0, 1, 0).applyQuaternion(JU.q.copy(U.q).invert());
+      const uy = u.dot(up);
+      const vy = v.dot(up);
+      const A = Math.hypot(uy, vy);
+      if (A > 1e-6) {
+        const best = Math.atan2(vy, uy);
+        const alpha = Math.acos(clamp((uy + need / rho) / A, -1, 1));
+        th = best >= 0 ? Math.max(0, best - alpha) : Math.min(0, best + alpha);
+      }
+    }
+    th = clamp(th, -most, most);
+    if (dt > 0) th = last + clamp(th - last, -THROWN_SWING * dt, THROWN_SWING * dt);
+    H.swing[slot] = th;
+    if (th === 0) return;
+    worldQuat(end, JU.q);
+    rotateWorld(upper, JU.r.setFromAxisAngle(n, th));
+    refresh(lower);
+    setWorldQuat(end, JU.q);
+  }
+
+  // (the spine, neck and head bent as THROWN_POSE's keys have them `tt` s
+  // into the throw: the rest pose's bones turned, rotateWorld)
+  thrownBend(p, tt, n) {
+    const b = this.bones;
+    const s = TH.bend;
+    const h = TH.head;
+    thrownMix(p, tt, 'spine', s);
+    thrownMix(p, tt, 'head', h);
+    for (let i = 1; i < 4; i++) rotateWorld(b[FALL_BONES[i]], U.a.setFromEuler(lieTurn(s, n / 3, U.e)));
+    for (let i = 4; i < 6; i++) rotateWorld(b[FALL_BONES[i]], U.a.setFromEuler(lieTurn(h, n / 2, U.e)));
+  }
+
+  // (his root raised by as much as keeps his pelvis, chest, shoulders and
+  // head THROWN_OFF m (times his height) over the ground, eased: the
+  // pose's root, U, and kept for his root's next frames, thrownLift)
+  thrownLiftUp(agent) {
+    const terrain = agent.battle.terrain;
+    const b = this.bones;
+    const k = this.k;
+    refresh(b.clavicle_l);
+    refresh(b.clavicle_r);
+    refresh(b.upperarm_l);
+    refresh(b.upperarm_r);
+    let need = -Infinity;
+    for (let i = 0; i < THROWN_OFF.length; i += 2) {
+      const v = TH.v1.setFromMatrixPosition(b[THROWN_OFF[i]].matrixWorld).applyQuaternion(U.q).add(U.p);
+      need = Math.max(need, terrain.heightAt(v.x, v.z) + THROWN_OFF[i + 1] * k - (v.y - this.thrownLift));
+    }
+    need = Math.max(0, need);
+    const d = need - this.thrownLift;
+    this.thrownLift = need;
+    if (d !== 0) {
+      U.p.y += d;
+      U.toLocal.compose(U.p, U.q, U.one).invert();
+    }
+  }
+
+  // (once a throw: where his knees, ankles and hands are planted as he is on
+  // his hands and knees (slid off: his near knee and ankle, his far foot),
+  // in the world, from his frame and his pelvis at that moment; and his
+  // way; then, each pose, where his feet will be as he stands: his living
+  // pose's on his last place)
+  thrownPlants(agent, p) {
+    const H = this.thrownHeld;
+    const L = H.plant;
+    const terrain = agent.battle.terrain;
+    const k = this.k;
+    const R = this.restOwn();
+    if (L.at !== p.at) {
+      L.at = p.at;
+      const t = p.slow ? p.tl : p.te;
+      const at = throwAt(p, t, TH.at);
+      const q = this.thrownFrame(p, t + 1e-9, agent.throwStart, TH.q, terrain, at.x, at.z);
+      L.x = at.x;
+      L.z = at.z;
+      const fx = p.fx;
+      const fz = p.fz;
+      for (let i = 0; i < 2; i++) {
+        const hip = TH.v1.copy(R.hip[i]).sub(R.pelvis).applyQuaternion(q);
+        const kx = at.x + hip.x;
+        const kz = at.z + hip.z;
+        L.knee[i].set(kx, terrain.heightAt(kx, kz) + THROWN_KNEE * k, kz);
+        const back = THROWN_SHIN * this.limbs.leg_l.b;
+        const ax = kx - fx * back;
+        const az = kz - fz * back;
+        L.ankle[i].set(ax, terrain.heightAt(ax, az) + THROWN_ANKLE * k, az);
+        // (the hands under the shoulders, as far ahead as bends the arms a
+        // little: THROWN_REACH of their length)
+        const sh = TH.v1.copy(R.shoulder[i]).sub(R.pelvis).applyQuaternion(q);
+        const up = THROWN_HAND[i === 1 ? 2 : 1] * k;
+        const sx = at.x + sh.x;
+        const sz = at.z + sh.z;
+        const drop = terrain.heightAt(at.x, at.z) + this.thrownHeight(p, t + 1e-9) + sh.y - terrain.heightAt(sx, sz) - up;
+        const reach = THROWN_REACH * (this.limbs.arm_l.a + this.limbs.arm_l.b);
+        const ahead = Math.max(THROWN_HAND[0] * k, Math.sqrt(Math.max(0, reach * reach - drop * drop)));
+        const hx = sx + fx * ahead;
+        const hz = sz + fz * ahead;
+        L.hand[i].set(hx, terrain.heightAt(hx, hz) + up, hz);
+      }
+    }
+    // (his last place, his frame there; his living pose's feet on it)
+    const end = throwAt(p, THROW.time, TH.at);
+    const ey = terrain.heightAt(end.x, end.z);
+    const q = TH.q.setFromAxisAngle(Y, Math.atan2(p.fx, p.fz));
+    for (let i = 0; i < 2; i++) {
+      const f = L.foot[i].copy(H.liveFoot[i]).applyQuaternion(q);
+      f.x += end.x;
+      f.z += end.z;
+      L.footY[i] = f.y + ey;
+      f.y = terrain.heightAt(f.x, f.z) + this.t.ankleY * k;
+    }
+  }
+
+  // (a thrown arm, `i` 0 his left: thrown, its wrist as THROWN_POSE's keys
+  // have it (braced, in the air, as he lands), then on the ground where
+  // thrownPlants has it, the elbow bent towards the keys' pole, its hand as
+  // shown on the forearm, on the ground flat or on its knuckles round what
+  // it holds; then as he lives (after his hands leave the ground; slid off:
+  // from as shown on); from as shown as the throw began, by `wIn`)
+  thrownArm(agent, p, tt, i, n, wIn) {
+    const H = this.thrownHeld;
+    const bones = H.bones;
+    const j0 = 6 + 4 * i;
+    H.handFree[i] = true;
+    if (p.slow) {
+      const w = smoothstep(agent.throwStart.tc, p.tl - THROWN_IN, tt);
+      for (let j = j0; j < j0 + 4; j++) bones[j].quaternion.slerpQuaternions(H.held[j], H.live[j], w);
+      return;
+    }
+    const near = (i ? -1 : 1) === n;
+    const [upper, lower, hand] = i ? this.armR : this.armL;
+    const live = smoothstep(p.te + THROWN_LIFT[0], p.te + THROWN_LIFT[1], tt);
+    if (live < 1) {
+      const a3 = smoothstep(p.tl + THROWN_SIDE[1], p.te - THROWN_SIDE[2], tt);
+      thrownLimb(p, tt, near ? 'arm_n' : 'arm_f', n, this.k, TH.tgt, TH.pole);
+      if (a3 > 0) {
+        const at = this.plantAt(agent, p, tt, H.plant.hand[i], TH.v2).applyMatrix4(U.toLocal);
+        TH.tgt.lerp(at, a3);
+        TH.pole.lerp(TH.v3.set((i ? -1 : 1) * THROWN_ELBOW[0], THROWN_ELBOW[1], THROWN_ELBOW[2]), a3);
+        if (a3 > 0.999 && tt < p.te + THROWN_LIFT[0]) H.handFree[i] = false;
+      }
+      refresh(bones[j0]);
+      refresh(upper);
+      // (pushing off the ground: up with his shoulder, under it)
+      if (a3 > 0 && tt > p.te) {
+        const sh = TH.v3.setFromMatrixPosition(upper.matrixWorld);
+        const inv = TH.q3.copy(U.q).invert();
+        sh.addScaledVector(TH.v4.set(0, -1, 0).applyQuaternion(inv), THROWN_HANG[0] * this.k).addScaledVector(TH.v4.set(p.fx, 0, p.fz).applyQuaternion(inv), THROWN_HANG[1] * this.k);
+        TH.tgt.lerp(sh, smoothstep(p.te, p.te + THROWN_PUSH, tt));
+      }
+      TH.pole.add(TH.v1.setFromMatrixPosition(upper.matrixWorld));
+      // (back to his living arm: its wrist there, its elbow that way off
+      // the line from the shoulder to the wrist, if it bends)
+      if (live > 0) {
+        TH.tgt.lerp(H.liveWrist[i], live);
+        const sh = TH.v5.setFromMatrixPosition(upper.matrixWorld);
+        const mid = TH.v6.copy(sh).add(H.liveWrist[i]).multiplyScalar(0.5);
+        const off = TH.v7.copy(H.liveElbow[i]).sub(mid);
+        const l = off.length();
+        if (l > THROWN_BEND) TH.pole.lerp(off.multiplyScalar(0.5 / l).add(mid), live);
+      }
+      solveLimb(upper, lower, hand, this.limbs[i ? 'arm_r' : 'arm_l'], TH.tgt, TH.pole, true);
+      hand.quaternion.copy(H.held[j0 + 3]);
+      refresh(hand);
+      if (a3 > 0 || live > 0) {
+        const q = worldQuat(hand, TH.q4);
+        if (a3 > 0) q.slerp(this.handDown(agent, i, p, TH.q), a3);
+        if (live > 0) q.slerp(H.liveHand[i], live);
+        setWorldQuat(hand, q);
+      }
+    }
+    // (from as shown as the throw began; the last of the way into the living
+    // arm turned bone by bone)
+    const last = smoothstep(THROWN_LAST, 1, live);
+    for (let j = j0; j < j0 + 4; j++) {
+      const q = bones[j].quaternion;
+      TH.kq.copy(q);
+      q.slerpQuaternions(H.held[j], TH.kq, wIn).slerp(H.live[j], last);
+    }
+  }
+
+  // (a hand on the ground, `i` 0 his left, into `out` (his own space): flat,
+  // its fingers his way; holding his weapon, a fist on its knuckles, what
+  // it holds along the ground out and forward)
+  handDown(agent, i, p, out) {
+    const s = SIDES[i];
+    const inv = TH.q3.copy(U.q).invert();
+    const f = TH.v4.set(p.fx, 0, p.fz).applyQuaternion(inv);
+    const up = TH.v5.set(0, 1, 0).applyQuaternion(inv);
+    if (i === 1 && !(agent.weapon && agent.weapon.cls === 'bow')) {
+      // (a fist on its knuckles: its length down, its knuckles out and on)
+      const len = TH.v6.copy(up).multiplyScalar(-1).addScaledVector(f, THROWN_FIST).normalize();
+      const out2 = TH.v7.crossVectors(up, f).multiplyScalar(-1).addScaledVector(f, THROWN_BLADE).normalize();
+      out2.addScaledVector(len, -out2.dot(len)).normalize();
+      return this.handFrame(s, len, out2, out);
+    }
+    // (flat: its length his way, its palm down)
+    const len = TH.v6.copy(f).addScaledVector(up, -f.dot(up)).normalize();
+    const knuck = s === 'r' ? TH.v7.crossVectors(len, up) : TH.v7.crossVectors(up, len);
+    return this.handFrame(s, len, knuck.normalize(), out);
+  }
+
+  // (a point planted on the ground at the moment he is on his hands and
+  // knees (`src`, the world's), as it is `tt` s into the throw: on with his
+  // body sliding to rest before then, as high over the ground there; into
+  // `out`)
+  plantAt(agent, p, tt, src, out) {
+    const terrain = agent.battle.terrain;
+    const L = this.thrownHeld.plant;
+    const at = throwAt(p, Math.min(tt, p.slow ? p.tl : p.te), TH.at);
+    const up = src.y - terrain.heightAt(src.x, src.z);
+    out.set(src.x + at.x - L.x, 0, src.z + at.z - L.z);
+    out.y = terrain.heightAt(out.x, out.z) + up;
+    return out;
+  }
+
+  // (a thrown leg, `i` 0 his left: in the stirrup as shown, out of it to
+  // THROWN_POSE's keys (in the air trailing, on his side as he lands), then
+  // its knee and ankle planted where thrownPlants has them, the shin along
+  // the ground; up: the near one stepping forward onto where it will stand,
+  // the other kneeling on until the pelvis rises, then beside it; slid off:
+  // the near onto its knee, the far over the horse onto where it will
+  // stand; at the end on the living pose's feet (`wOut`))
+  thrownLeg(agent, p, tt, i, n, wOut) {
+    const H = this.thrownHeld;
+    const L = H.plant;
+    const b = this.bones;
+    const bones = H.bones;
+    const k = this.k;
+    const j0 = LEGS + 4 * i;
+    const near = (i ? -1 : 1) === n;
+    const thigh = b[LEG_CHAIN[i][0]];
+    const calf = b[LEG_CHAIN[i][1]];
+    const foot = b[LEG_CHAIN[i][2]];
+    const leg = this.limbs[i ? 'leg_r' : 'leg_l'];
+    refresh(thigh);
+    const hip = TH.v8.setFromMatrixPosition(thigh.matrixWorld);
+    // (how far out of the stirrup; kneeling (the shin along the ground);
+    // standing on the foot (flat on it))
+    let out;
+    let kneel = 0;
+    let stand = 0;
+    const tgt = TH.tgt;
+    const pole = TH.pole;
+    H.footFree[i] = true;
+    if (p.slow) {
+      out = near ? smoothstep(p.ts - THROWN_KICK[0], p.ts + THROWN_KICK[1], tt) : smoothstep(agent.throwStart.tc, p.ts + THROWN_WIDE, tt);
+      const w = smoothstep(p.ts, p.tl, tt);
+      if (near) {
+        // onto its knee; up once the pelvis rises, a step to where it stands
+        const knee = this.plantAt(agent, p, tt, L.knee[i], TH.v2);
+        const ankle = this.plantAt(agent, p, tt, L.ankle[i], TH.v3);
+        const step = smoothstep(p.te + THROWN_STEP[2], p.te + THROWN_STEP[3], tt);
+        this.stepTo(ankle, this.footEnd(i, wOut, TH.v4), step, THROWN_STEP[5] * k, TH.v3);
+        // (down to it bent, not straight: up THROWN_DOWN m at the middle)
+        ankle.y += THROWN_DOWN * k * Math.sin(Math.PI * w) * (1 - step);
+        tgt.copy(ankle).applyMatrix4(U.toLocal).lerp(TH.v9.copy(H.heldAnkle[i]), 1 - w);
+        pole.copy(knee).applyMatrix4(U.toLocal).lerp(TH.v9.copy(hip).add(TH.v10.set(0, 0, 1)), Math.max(1 - w, step));
+        kneel = w;
+        stand = step;
+        if (w > 0.999) H.footFree[i] = false;
+      } else {
+        // swung out level over the horse's back as it rolls away under it,
+        // then over it onto where it will stand
+        const w2 = smoothstep(p.ts + THROWN_WIDE, p.tl, tt);
+        thrownLimb(p, tt, 'leg_f', n, k, tgt, pole);
+        pole.add(hip);
+        const f = this.footEnd(i, wOut, TH.v3);
+        f.y += THROWN_OVER * k * Math.sin(Math.PI * w2);
+        tgt.lerp(f.applyMatrix4(U.toLocal), w2);
+        pole.lerp(TH.v9.copy(hip).add(TH.v10.fromArray(THROWN_FAR_POLE)), w2);
+        stand = smoothstep(p.tl - THROWN_FAR_DOWN, p.tl, tt);
+        if (w2 > 0.999) H.footFree[i] = false;
+      }
+    } else {
+      // (the far leg up over the horse's back at once: the horse rolls onto
+      // that side)
+      out = near ? smoothstep(p.ts - THROWN_KICK[0], p.ts + THROWN_WIDE, tt) : smoothstep(agent.throwStart.tc, p.ts + THROWN_WIDE, tt);
+      const a3 = smoothstep(p.tl + THROWN_SIDE[1], p.te - THROWN_SIDE[2], tt);
+      thrownLimb(p, tt, near ? 'leg_n' : 'leg_f', n, k, tgt, pole);
+      pole.add(hip);
+      if (a3 > 0) {
+        const knee = this.plantAt(agent, p, tt, L.knee[i], TH.v2);
+        const ankle = this.plantAt(agent, p, tt, L.ankle[i], TH.v3);
+        // up: a step forward to where it will stand (the near one first)
+        const s0 = THROWN_STEP[near ? 0 : 2];
+        const s1 = THROWN_STEP[near ? 1 : 3];
+        const step = smoothstep(p.te + s0, p.te + s1, tt);
+        this.stepTo(ankle, this.footEnd(i, wOut, TH.v4), step, THROWN_STEP[near ? 4 : 5] * k, TH.v3);
+        const flat = smoothstep(p.te + s0 - THROWN_FLAT, p.te + s1, tt);
+        tgt.lerp(TH.v9.copy(ankle).applyMatrix4(U.toLocal), a3);
+        // (the knee towards where it is planted; stepping, forward and up)
+        const lift = smoothstep(p.te + s0 - THROWN_KNEE_UP[0], p.te + s0 + THROWN_KNEE_UP[1], tt);
+        TH.v10.copy(knee).applyMatrix4(U.toLocal).lerp(TH.v11.set(p.fx, 0, p.fz).applyQuaternion(TH.q3.copy(U.q).invert()).add(TH.v12.set(0, THROWN_KNEE_UP[2], 0).applyQuaternion(TH.q3)).add(hip), lift);
+        pole.lerp(TH.v10, a3);
+        kneel = a3;
+        stand = flat;
+        if (a3 > 0.999 && step < 1e-3) H.footFree[i] = false;
+        if (step > 0.999) H.footFree[i] = false;
+      }
+    }
+    // (at the end, its knee as the living pose bends it)
+    if (wOut > 0) pole.lerp(TH.v9.copy(H.liveKnee[i]).sub(hip).multiplyScalar(4).add(hip), wOut);
+    solveLimb(thigh, calf, foot, leg, tgt, pole, true);
+    // the foot: as shown on the shin (in the stirrup, trailing in the air);
+    // kneeling, pointed along the shin; standing, flat on the ground turned
+    // his last way (and as the living pose has it at the end)
+    foot.quaternion.copy(H.held[j0 + 2]);
+    refresh(calf);
+    refresh(foot);
+    refresh(b[LEG_CHAIN[i][3]]);
+    if (kneel > 0 || stand > 0) {
+      const q0 = worldQuat(foot, TH.q1);
+      const q = TH.q4.copy(q0);
+      const inv = TH.q3.copy(U.q).invert();
+      if (kneel > 0) {
+        const ankle = TH.v2.setFromMatrixPosition(foot.matrixWorld);
+        const shin = TH.v3.copy(ankle).sub(TH.v4.setFromMatrixPosition(calf.matrixWorld)).normalize();
+        const toes = TH.v4.setFromMatrixPosition(b[LEG_CHAIN[i][3]].matrixWorld).sub(ankle).normalize();
+        shin.addScaledVector(TH.v5.set(0, 1, 0).applyQuaternion(inv), -THROWN_TOES).normalize();
+        q.slerp(TH.q.setFromUnitVectors(toes, shin).multiply(q0), kneel);
+      }
+      if (stand > 0) {
+        TH.q2.setFromAxisAngle(Y, Math.atan2(p.fx, p.fz)).multiply(this.t.footRest[i]).premultiply(inv).slerp(H.liveFootQ[i], wOut);
+        q.slerp(TH.q2, stand);
+      }
+      setWorldQuat(foot, q);
+    }
+    for (let j = j0; j < j0 + 4; j++) {
+      const q = bones[j].quaternion;
+      TH.kq.copy(q);
+      q.slerpQuaternions(H.held[j], TH.kq, out).slerp(H.live[j], wOut);
+    }
+  }
+
+  // (where foot `i` stands at the end, the world's: on the ground there, as
+  // high as the living pose has it by the end, `wOut`)
+  footEnd(i, wOut, out) {
+    const L = this.thrownHeld.plant;
+    out.copy(L.foot[i]);
+    out.y += (L.footY[i] - out.y) * wOut;
+    return out;
+  }
+
+  // (a foot stepping from `from` to `to` (the world's), `w` of the way,
+  // lifted `lift` m at its middle: into `out`)
+  stepTo(from, to, w, lift, out) {
+    out.lerpVectors(from, to, w);
+    out.y += lift * Math.sin(Math.PI * w);
+    return out;
+  }
+
+  // (his shield on his left forearm as it was as the throw began (its frame
+  // on his hand then: thrownHeld.shield), back on the pose rig's as he
+  // stands at the end (SHIELD_POSE.idle, `wOut`))
+  thrownItems(agent, p, tt, wOut, dt) {
+    const H = this.thrownHeld;
+    const terrain = agent.battle.terrain;
+    // what he holds in his right hand: as held, turned about its grip as far
+    // as keeps it THROWN_ITEM m over the ground (liftItem)
+    const wm = agent.weaponMesh;
+    if (wm && H.weaponOn && wm.parent) {
+      wm.quaternion.copy(H.weaponQ);
+      wm.updateMatrix();
+      const geo = wm.userData.prop && wm.userData.prop.geo;
+      if (geo) {
+        if (!geo.boundingBox) geo.computeBoundingBox();
+        refresh(this.bones.hand_r);
+        refresh(wm.parent);
+        const M = TH.m.multiplyMatrices(wm.parent.matrixWorld, wm.matrix);
+        if (liftItem(M, geo.boundingBox, TH.v3.setFromMatrixPosition(M), terrain, THROWN_ITEM, U.q, U.p, null, H.lift[0], dt, TH.q, 0, THROW.time - tt)) {
+          // (the turn in the world, about the grip: on the item's own)
+          const pq = worldQuat(wm.parent, TH.q1);
+          wm.quaternion.premultiply(TH.q2.copy(pq).invert().multiply(TH.q).multiply(pq));
+        }
+      }
+    }
+    const m = agent.rig.shieldMount;
+    if (!agent.shieldMesh || !agent.activeShield() || !H.shieldOn) return;
+    // (as his left arm comes to be his living one, round the shield's grip)
+    const w = Math.max(wOut, p.slow ? smoothstep(agent.throwStart.tc, p.tl - THROWN_IN, tt) : smoothstep(p.te + THROWN_LIFT[0], p.te + THROWN_LIFT[1], tt));
+    const hand = this.bones.hand_l;
+    refresh(hand);
+    const D = TH.m2.multiplyMatrices(hand.matrixWorld, H.shield);
+    // (kept over the ground too, turned about its grip and his forearm: on
+    // it as it is strapped)
+    const geo = agent.shieldMesh.userData.prop && agent.shieldMesh.userData.prop.geo;
+    if (geo) {
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      const fore = TH.v4.setFromMatrixPosition(hand.matrixWorld).sub(TH.v5.setFromMatrixPosition(this.bones.lowerarm_l.matrixWorld)).normalize();
+      liftItem(D, geo.boundingBox, TH.v3.set(0, 0, -0.05).applyMatrix4(D), terrain, THROWN_ITEM, U.q, U.p, fore, H.lift[1], dt, TH.q, w, THROW.time - tt);
+    }
+    const torso = agent.rig.torso;
+    torso.updateWorldMatrix(true, false);
+    const M = TH.m.copy(torso.matrixWorld).invert().multiply(D);
+    M.decompose(TH.v1, TH.q, TH.v2);
+    const sp = SHIELD_POSE.idle;
+    m.position.copy(TH.v1).lerp(sp.pos, w);
+    m.quaternion.copy(TH.q).slerp(TH.q2.setFromEuler(TH.e.set(sp.rotX, sp.rotY, 0)), w);
+  }
+
+  // (before a thrown rider's pose: his living pose of the last put back;
+  // at his first pose in the throw, his bones as they were shown kept, and
+  // his ankles in his own space, his shield's frame on his left hand)
+  thrownBack(agent, thrown) {
+    let H = this.thrownHeld;
+    if (!H) {
+      const bones = this.thrownBones();
+      H = this.thrownHeld = {
+        at: NaN,
+        bones,
+        held: bones.map(() => new THREE.Quaternion()),
+        live: bones.map(() => new THREE.Quaternion()),
+        pelvisHeld: new THREE.Vector3(),
+        pelvisLive: new THREE.Vector3(),
+        heldAnkle: [new THREE.Vector3(), new THREE.Vector3()],
+        liveFoot: [new THREE.Vector3(), new THREE.Vector3()],
+        liveFootQ: [new THREE.Quaternion(), new THREE.Quaternion()],
+        liveKnee: [new THREE.Vector3(), new THREE.Vector3()],
+        liveWrist: [new THREE.Vector3(), new THREE.Vector3()],
+        liveElbow: [new THREE.Vector3(), new THREE.Vector3()],
+        liveHand: [new THREE.Quaternion(), new THREE.Quaternion()],
+        legs0: [new Float64Array(3 * ITEM_HORSE.length), new Float64Array(3 * ITEM_HORSE.length)],
+        legC: [new THREE.Quaternion(), new THREE.Quaternion()],
+        handFree: [true, true],
+        footFree: [true, true],
+        shield: new THREE.Matrix4(),
+        shieldOn: false,
+        weaponQ: new THREE.Quaternion(),
+        weaponOn: false,
+        plant: { at: NaN, x: 0, z: 0, knee: [new THREE.Vector3(), new THREE.Vector3()], ankle: [new THREE.Vector3(), new THREE.Vector3()], hand: [new THREE.Vector3(), new THREE.Vector3()], foot: [new THREE.Vector3(), new THREE.Vector3()], footY: [0, 0] },
+        // (his arms' and legs' bones as last posed in the throw: thrown's
+        // turn limit)
+        arms: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(() => new THREE.Quaternion()),
+        armsAt: NaN,
+        armIndex: [UPPERARMS[0], LOWERARMS[0], UPPERARMS[1], LOWERARMS[1], HANDS[0], HANDS[1], THIGHS[0], CALVES[0], THIGHS[1], CALVES[1]].map((n) => FALL_BONES.indexOf(n)),
+        // (what he holds kept out of the ground: liftItem's, his weapon's
+        // and his shield's)
+        lift: [liftKeep(), liftKeep()],
+        // (his elbows' and knees' swing up, rad: jointUp)
+        swing: [0, 0, 0, 0],
+      };
+    }
+    const at = agent.throwPlan.at;
+    if (thrown && H.at !== at) {
+      H.at = at;
+      for (let i = 0; i < H.bones.length; i++) H.held[i].copy(H.bones[i].quaternion);
+      H.pelvisHeld.copy(this.bones.pelvis.position);
+      for (let i = 0; i < 2; i++) {
+        H.heldAnkle[i].setFromMatrixPosition(this.bones[FEET[i]].matrixWorld);
+        H.legs0[i].fill(NaN);
+        H.legC[i].identity();
+      }
+      for (let i = 0; i < 2; i++) H.lift[i].q.identity();
+      H.swing.fill(0);
+      H.weaponOn = !!agent.weaponMesh;
+      if (H.weaponOn) H.weaponQ.copy(agent.weaponMesh.quaternion);
+      H.shieldOn = !!(agent.shieldMesh && agent.activeShield());
+      if (H.shieldOn) {
+        agent.shieldMesh.updateWorldMatrix(true, false);
+        H.shield.copy(this.bones.hand_l.matrixWorld).invert().multiply(agent.shieldMesh.matrixWorld);
+      }
+      this.thrownKept = false;
+      return;
+    }
+    if (!this.thrownKept) return;
+    for (let i = 0; i < H.bones.length; i++) H.bones[i].quaternion.copy(H.live[i]);
+    this.bones.pelvis.position.copy(H.pelvisLive);
+    // (and what he holds turned back as it was held, once he is up)
+    if (!thrown && H.weaponOn && agent.weaponMesh) agent.weaponMesh.quaternion.copy(H.weaponQ);
+    this.thrownKept = false;
   }
 
   // Whether `agent` is in a blow, his body in it (stage 4.6): from its
@@ -2328,6 +3273,38 @@ export class SkinnedHuman {
       for (let i = LEGS; i < FALL_BONES.length; i++) f.bones[i].quaternion.copy(f.to[i]);
     } else if (plan) {
       this.rideOff(agent, plan, tau);
+    } else if (agent.lie.shown) {
+      // (thrown off his horse and dead in his throw: his legs from as they
+      // were shown, not standing on the ground, to how they lie; his hands
+      // and feet kept out of the ground as he comes down, as a rider's:
+      // liftOut)
+      for (let i = LEGS; i < FALL_BONES.length; i++) f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], wl);
+      const k = this.k;
+      b.pelvis.updateWorldMatrix(true, false);
+      for (let i = 0; i < 2; i++) {
+        refresh(b[CALVES[i]]);
+        if (this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], RIDE_FALL.foot * k, i, RIDE_FALL.share)) this.liftOut(agent, b[CALVES[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 1);
+        if (this.liftOut(agent, b[UPPERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, RIDE_FALL.share)) this.liftOut(agent, b[LOWERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, 1);
+      }
+      // (no bone of his turning faster than THROWN_DEAD_RATE from as it was
+      // shown: a limb kept out of the ground as it swings through it would
+      // come round it at once, liftOut)
+      const s = agent.fallS;
+      if (!f.prevQ) {
+        f.prevQ = f.bones.map((o, i) => f.from[i].clone());
+        f.prevS = 0;
+      }
+      const most = THROWN_DEAD_RATE * Math.max(0, s - f.prevS);
+      f.prevS = s;
+      for (let i = 0; i < f.bones.length; i++) f.bones[i].quaternion.copy(U.a.copy(f.prevQ[i]).rotateTowards(f.bones[i].quaternion, most));
+      // (and out of the ground again after: the ground first)
+      b.pelvis.updateWorldMatrix(true, false);
+      for (let i = 0; i < 2; i++) {
+        refresh(b[CALVES[i]]);
+        if (this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], RIDE_FALL.foot * k, i, RIDE_FALL.share)) this.liftOut(agent, b[CALVES[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 1);
+        if (this.liftOut(agent, b[UPPERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, RIDE_FALL.share)) this.liftOut(agent, b[LOWERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, 1);
+      }
+      for (let i = 0; i < f.bones.length; i++) f.prevQ[i].copy(f.bones[i].quaternion);
     } else {
       const terrain = agent.battle.terrain;
       const toLocalQ = U.c.copy(U.q).invert();
@@ -2403,8 +3380,8 @@ export class SkinnedHuman {
   // or down, about the body's own forward line, the way that turns it out to
   // its side (`i` 0: his left).
   // Whether it was turned (false: its end over the ground as it was).
-  liftOut(agent, upper, end, clear, i, share) {
-    const h = end.getWorldPosition(U.v1).applyQuaternion(U.q).add(U.p);
+  liftOut(agent, upper, end, clear, i, share, fresh = false) {
+    const h = (fresh ? U.v1.setFromMatrixPosition(end.matrixWorld) : end.getWorldPosition(U.v1)).applyQuaternion(U.q).add(U.p);
     const floor = agent.battle.terrain.heightAt(h.x, h.z) + clear;
     if (h.y >= floor) return false;
     // (its root's world matrix as fresh as its end's: on the way to it)
@@ -2454,15 +3431,16 @@ export class SkinnedHuman {
   // A leg (`i` 0: the left) of a rider falling from the saddle (`tau` s in)
   // out of the horse he fell from, RIDE_FALL.horse m off its body or no
   // deeper than as it first was (at0): turned up about the hip
-  // (falls.js legOutOfHorse; horseFrame worked out for tau).
-  legOut(plan, tau, i, at0) {
+  // (falls.js legOutOfHorse; horseFrame worked out for tau). (Or thrown
+  // off his horse as it dies, `thrown`: thrown.)
+  legOut(plan, tau, i, at0, thrown = false) {
     const b = this.bones;
     const chain = LEG_CHAIN[i];
     // (none if the horse is out of the leg's reach: its hip as keepDown left
     // it; else in the world: the chain's world matrices fresh from its hip,
     // keepDown's)
     const hip = U.v1.setFromMatrixPosition(b[chain[0]].matrixWorld).applyQuaternion(U.q).add(U.p);
-    if (!legNearHorse(plan, hip.x, hip.y, hip.z)) return;
+    if (!legNearHorse(plan, hip.x, hip.y, hip.z, thrown)) return;
     for (let j = 1; j < 4; j++) refresh(b[chain[j]]);
     for (let j = 0; j < 4; j++) {
       const v = U.v1.setFromMatrixPosition(b[chain[j]].matrixWorld).applyQuaternion(U.q).add(U.p);
@@ -2685,6 +3663,260 @@ const SL = scratch(['S', 'dir', 'p', 'E', 'T', 'n', 'h', 'axis', 'tmp'], ['q', '
 const OG = scratch(['w'], []);
 const HB = scratch(['v'], []);
 const SB = { m: new THREE.Matrix4() };
+
+// ---------------------------------------------------------------------------
+// A thrown rider's keys (SkinnedHuman.thrownRoot, thrown).
+// ---------------------------------------------------------------------------
+
+const JU = scratch(['j', 'w', 'a', 'n', 'u', 'v', 'up'], ['q', 'r']);
+const TH = scratch(['at', 'P', 'pivot', 'n', 'tgt', 'pole', 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9', 'v10', 'v11', 'v12'], ['q', 'q1', 'q2', 'q3', 'q4', 'kq', 'k'], { m: new THREE.Matrix4(), m2: new THREE.Matrix4(), e: new THREE.Euler(), bend: [0, 0, 0], head: [0, 0, 0] });
+
+// (when a key of the throw is, s: its moment (its second last number: 0 the
+// horse's death, 1 ts, 2 tl, 3 te, 4 the end), and s after it (its last);
+// both bodies' keys, agent.js's too)
+export function momentOf(p, key) {
+  const m = key[key.length - 2];
+  return (m === 0 ? 0 : m === 1 ? p.ts : m === 2 ? p.tl : m === 3 ? p.te : THROW.time) + key[key.length - 1];
+}
+
+// (a THROWN_HIGH key's height, m)
+function highOf(key, k, kneel, stand, p) {
+  const h = key[0];
+  return h === -1 ? kneel : h === -2 ? stand : h === -3 ? (p.slow ? THROW.kneel : FALL.touch) : h * k;
+}
+
+// What a thrown rider holds kept out of the ground (SkinnedHuman
+// thrownItems, Agent.lowLift): its box `box` placed by `M` in a space whose
+// world is (sq, sp) (the realistic body's own space; the procedural one's,
+// the world) turned about the point `g` (in that space) towards lying with
+// a face on the ground (its thinnest side square to the ground's up there),
+// as far as keeps its corners `clear` m over the ground (halved LIFT_STEPS
+// times; all the way if that does not). Of its two faces the one whose turn
+// is nearer the turn it has now (keep.q, on what holds it: its own frame),
+// so that it does not snap over as its thinnest side passes level; about
+// `axis` alone where given and that is enough (a strapped shield about its
+// forearm, kept on it). Its turn eased from the last no faster than
+// LIFT_RATE rad/s (`dt` s since; faster while it is deep: LIFT_BOOST);
+// `fade` of it gone (a shield coming to be held as standing), none of it
+// once the throw is over (`left` s on: LIFT_END). M turned so, the turn
+// (that space, about g) into `out`; false: none.
+export const LIFT_STEPS = 5;
+// (the ground rising no steeper than LIFT_SLOPE under it, for a look at
+// whether it is high over the ground: liftWant)
+export const LIFT_SLOPE = 1.5;
+// (its turn on what holds it changing no faster than LIFT_RATE rad/s; up
+// to LIFT_BOOST times that while its box is LIFT_DEEP m under the ground
+// and more)
+export const LIFT_RATE = 18;
+const LIFT_DEEP = 0.1;
+const LIFT_BOOST = 2;
+// (none of its turn left by the end of the throw: from LIFT_END s before it,
+// eased evenly to none)
+const LIFT_END = 0.06;
+// (about its axis only while the ground's up is this far off along it)
+const LIFT_ABOUT = 0.3;
+const LB = scratch(['c', 'w', 'v', 'up', 'len', 'a', 'b', 'bc', 'bx', 'by', 'bz', 'gw', 'tc', 'tx', 'ty', 'tz'], ['r', 'inv', 'best', 'mq', 'l', 'l2', 'rw'], { m: new THREE.Matrix4(), t: new THREE.Matrix4(), tm: new THREE.Matrix4(), rm: new THREE.Matrix4() });
+// (the lowest corner over the ground of the box whose middle is c and half
+// sides x, y, z (the world's), m)
+function boxLow(c, x, y, z, terrain) {
+  let low = Infinity;
+  for (let i = 0; i < 8; i++) {
+    const sx = i & 1 ? 1 : -1;
+    const sy = i & 2 ? 1 : -1;
+    const sz = i & 4 ? 1 : -1;
+    const wx = c.x + sx * x.x + sy * y.x + sz * z.x;
+    const wy = c.y + sx * x.y + sy * y.y + sz * z.y;
+    const wz = c.z + sx * x.z + sy * y.z + sz * z.z;
+    const h = wy - terrain.heightAt(wx, wz);
+    if (h < low) low = h;
+  }
+  return low;
+}
+// (the same of the box liftWant has (LB.bc, bx, by, bz) turned by R (its
+// space's) about its grip (LB.gw, the world's))
+function turnedLow(R, sq, terrain) {
+  const Rw = LB.rw.copy(sq).multiply(R).multiply(LB.inv);
+  const c = LB.tc.copy(LB.bc).sub(LB.gw).applyQuaternion(Rw).add(LB.gw);
+  return boxLow(c, LB.tx.copy(LB.bx).applyQuaternion(Rw), LB.ty.copy(LB.by).applyQuaternion(Rw), LB.tz.copy(LB.bz).applyQuaternion(Rw), terrain);
+}
+function turnAbout(M, g, R, out) {
+  LB.m.makeRotationFromQuaternion(R);
+  LB.t.makeTranslation(-g.x, -g.y, -g.z);
+  return out.copy(M).premultiply(LB.t).premultiply(LB.m).premultiply(LB.t.makeTranslation(g.x, g.y, g.z));
+}
+// (the turn wanted, into LB.best (identity: none); mq M's own turn)
+function liftWant(M, box, g, terrain, clear, sq, sp, axis, keep, mq) {
+  const flat = LB.best.identity();
+  // (its box in the world: its middle and half sides; high over the ground
+  // (its lowest corner over the ground under its middle, the ground rising
+  // no steeper than LIFT_SLOPE as far out as the box reaches): over it, no
+  // need to look at its corners)
+  const e = M.elements;
+  const c = LB.bc.set((box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2).applyMatrix4(M).applyQuaternion(sq).add(sp);
+  const sx = box.max.x - box.min.x;
+  const sy = box.max.y - box.min.y;
+  const sz = box.max.z - box.min.z;
+  const x = LB.bx.set(e[0], e[1], e[2]).multiplyScalar(sx / 2).applyQuaternion(sq);
+  const y = LB.by.set(e[4], e[5], e[6]).multiplyScalar(sy / 2).applyQuaternion(sq);
+  const z = LB.bz.set(e[8], e[9], e[10]).multiplyScalar(sz / 2).applyQuaternion(sq);
+  const down = Math.abs(x.y) + Math.abs(y.y) + Math.abs(z.y);
+  const out = Math.hypot(x.x, x.z) + Math.hypot(y.x, y.z) + Math.hypot(z.x, z.z);
+  LB.low = clear;
+  if (c.y - down - terrain.heightAt(c.x, c.z) - out * LIFT_SLOPE >= clear) return flat;
+  LB.low = boxLow(c, x, y, z, terrain);
+  if (LB.low >= clear) return flat;
+  // (its thinnest side's way; the ground's up at its grip, that space)
+  const thin = LB.len.set(sx <= sy && sx <= sz ? 1 : 0, sy < sx && sy <= sz ? 1 : 0, sz < sx && sz < sy ? 1 : 0).transformDirection(M);
+  const w = LB.gw.copy(g).applyQuaternion(sq).add(sp);
+  const d = THROWN_TILT;
+  LB.inv.copy(sq).invert();
+  const up = LB.up.set((terrain.heightAt(w.x - d, w.z) - terrain.heightAt(w.x + d, w.z)) / (2 * d), 1, (terrain.heightAt(w.x, w.z - d) - terrain.heightAt(w.x, w.z + d)) / (2 * d)).normalize().applyQuaternion(LB.inv);
+  // (the face whose turn is nearer the one it has: on its own frame)
+  flat.setFromUnitVectors(thin, up);
+  const near = LB.l.copy(mq).invert().multiply(flat).multiply(mq).angleTo(keep.q);
+  thin.negate();
+  const other = LB.r.setFromUnitVectors(thin, up);
+  if (LB.l.copy(mq).invert().multiply(other).multiply(mq).angleTo(keep.q) < near) flat.copy(other);
+  else thin.negate();
+  if (axis) {
+    // (about the axis, if that is enough: its thinnest side and the
+    // ground's up square to it)
+    const ua = LB.a.copy(up).addScaledVector(axis, -up.dot(axis));
+    const ta = LB.b.copy(thin).addScaledVector(axis, -thin.dot(axis));
+    if (ua.length() >= LIFT_ABOUT && ta.length() >= LIFT_ABOUT) {
+      ua.normalize();
+      ta.normalize();
+      LB.r.setFromAxisAngle(axis, Math.atan2(LB.c.crossVectors(ta, ua).dot(axis), ta.dot(ua)));
+      if (turnedLow(LB.r, sq, terrain) >= clear) flat.copy(LB.r);
+    }
+  }
+  // (as little of the way as keeps it over the ground: halved in turn)
+  let lo = 0;
+  let hi = 1;
+  if (turnedLow(flat, sq, terrain) >= clear) {
+    for (let it = 0; it < LIFT_STEPS; it++) {
+      const k = (lo + hi) / 2;
+      LB.r.identity().slerp(flat, k);
+      if (turnedLow(LB.r, sq, terrain) >= clear) hi = k;
+      else lo = k;
+    }
+  }
+  return flat.copy(LB.r.identity().slerp(flat, hi));
+}
+export function liftItem(M, box, g, terrain, clear, sq, sp, axis, keep, dt, out, fade = 0, left = Infinity) {
+  const mq = LB.mq.setFromRotationMatrix(LB.rm.extractRotation(M));
+  const want = liftWant(M, box, g, terrain, clear, sq, sp, axis, keep, mq);
+  // (`fade` of the way gone; all of it by the end, `left` s on)
+  if (left < LIFT_END) want.identity();
+  else if (fade > 0) want.slerp(LB.r.identity(), fade);
+  // (on its own frame: eased from the last; by the end evenly to none)
+  const local = LB.l2.copy(mq).invert().multiply(want).multiply(mq);
+  if (dt > 0) {
+    let step = LIFT_RATE * Math.min(LIFT_BOOST, 1 + Math.max(0, clear - LB.low) / LIFT_DEEP) * dt;
+    if (left < LIFT_END) step = Math.max(step, (keep.q.angleTo(local) * dt) / Math.max(left, dt));
+    keep.q.rotateTowards(local, step);
+  } else keep.q.copy(local);
+  if (keep.q.w > 1 - 1e-12) {
+    out.identity();
+    return false;
+  }
+  out.copy(mq).multiply(keep.q).multiply(LB.l.copy(mq).invert());
+  M.copy(turnAbout(M, g, out, LB.tm));
+  return true;
+}
+// (a new keep for liftItem: no turn)
+export function liftKeep() {
+  return { q: new THREE.Quaternion() };
+}
+
+// (a key of his frame, THROWN_FRAME (agent.js LOW_THROWN_FRAME): about the
+// horse's way `yaw`, leant out to his side `n`, pitched forward, turned
+// about his length to that side)
+function thrownKey(out, yaw, n, key) {
+  out.setFromAxisAngle(Y, yaw);
+  out.multiply(TH.k.setFromAxisAngle(Z, -n * key[2]));
+  out.multiply(TH.k.setFromAxisAngle(X, key[0]));
+  return out.multiply(TH.k.setFromAxisAngle(Y, -n * key[1]));
+}
+
+// A thrown rider's frame `tt` s into his throw (into `out`; the realistic
+// body's and the procedural one's, agent.js lowThrownFrame): from as shown
+// as the throw began (S: Agent.throwStart) through the keys K (THROWN_FRAME,
+// LOW_THROWN_FRAME) about his horse's way; on the ground (thrown fast: on
+// his side and on his hands and knees, from THROWN_GROUND[0] s before the
+// landing to as long after, gone from [1] to [2] s after te) tilted as the
+// ground is at (x, z) (looked at THROWN_TILT m about).
+export const THROWN_GROUND = [0.05, 0.02, 0.15];
+export function throwFrame(K, p, tt, S, out, terrain, x, z) {
+  const yaw = Math.atan2(p.fx, p.fz);
+  const n = p.side;
+  const t0 = momentOf(p, K[0]);
+  if (tt < t0) out.slerpQuaternions(S.q, thrownKey(TH.q1, yaw, n, K[0]), smoothstep(S.tc, t0, tt));
+  else {
+    let i = 0;
+    while (i < K.length - 1 && tt >= momentOf(p, K[i + 1])) i++;
+    if (i === K.length - 1) thrownKey(out, yaw, n, K[i]);
+    else out.slerpQuaternions(thrownKey(TH.q1, yaw, n, K[i]), thrownKey(TH.q2, yaw, n, K[i + 1]), smoothstep(momentOf(p, K[i]), momentOf(p, K[i + 1]), tt));
+  }
+  if (!p.slow) {
+    const G = THROWN_GROUND;
+    const wg = smoothstep(p.tl - G[0], p.tl + G[0], tt) * (1 - smoothstep(p.te + G[1], p.te + G[2], tt));
+    if (wg > 0) {
+      const d = THROWN_TILT;
+      TH.n.set((terrain.heightAt(x - d, z) - terrain.heightAt(x + d, z)) / (2 * d), 1, (terrain.heightAt(x, z - d) - terrain.heightAt(x, z + d)) / (2 * d)).normalize();
+      out.premultiply(TH.q3.identity().slerp(TH.q4.setFromUnitVectors(Y, TH.n), wg));
+    }
+  }
+  return out;
+}
+
+// (a landing cushioned (both bodies' pelvis): from the height y0 falling at
+// v0 m/s to y1 at rest over d s, x of the way; the fall's speed taken over
+// THROWN_DV s)
+export const THROWN_DV = 1e-3;
+export function cushion(y0, v0, y1, d, x) {
+  return (2 * x * x * x - 3 * x * x + 1) * y0 + (x * x * x - 2 * x * x + x) * v0 * d + (3 * x * x - 2 * x * x * x) * y1;
+}
+
+// (his trunk's `part` ('spine', 'head') `tt` s into the throw, its keys
+// eased one to the next: into `out`)
+function thrownMix(p, tt, part, out) {
+  const K = THROWN_TRUNK[p.slow ? 1 : 0];
+  let i = 0;
+  while (i < K.length - 1 && tt >= momentOf(p, K[i + 1])) i++;
+  const a = THROWN_POSE[K[i][0]][part];
+  if (i === K.length - 1 || tt <= momentOf(p, K[0])) {
+    out[0] = a[0];
+    out[1] = a[1];
+    out[2] = a[2];
+    return out;
+  }
+  const b = THROWN_POSE[K[i + 1][0]][part];
+  const w = smoothstep(momentOf(p, K[i]), momentOf(p, K[i + 1]), tt);
+  for (let j = 0; j < 3; j++) out[j] = a[j] + (b[j] - a[j]) * w;
+  return out;
+}
+
+// (a thrown limb's wrist or ankle (`tgt`, his own space) and the way its
+// elbow or knee bends (`pole`) `tt` s into the throw, by THROWN_POSE's
+// keys braced, in the air and on his side; `key` 'arm_n' .. 'leg_f', for
+// his side `n`, times his height `k`)
+const TL = new Float64Array(6);
+function thrownLimb(p, tt, key, n, k, tgt, pole) {
+  const leg = key[0] === 'l';
+  const a1 = leg ? smoothstep(p.ts + THROWN_WIDE, p.tl, tt) : smoothstep(p.ts, p.tl - THROWN_SIDE[0], tt);
+  const a2 = leg ? smoothstep(p.tl - THROWN_SIDE[3], p.tl + THROWN_SIDE[4], tt) : smoothstep(p.tl - THROWN_SIDE[0], p.tl + THROWN_SIDE[1], tt);
+  const A = THROWN_POSE.brace[key];
+  const B = THROWN_POSE.air[key];
+  const C = THROWN_POSE.side[key];
+  const V = TL;
+  for (let j = 0; j < 6; j++) {
+    const x = A[j] + (B[j] - A[j]) * a1;
+    V[j] = x + (C[j] - x) * a2;
+  }
+  tgt.set(n * V[0] * k, V[1] * k, V[2] * k);
+  pole.set(n * V[3], V[4], V[5]);
+}
 
 // A bone's inverse bind `m` followed by a scale by `f` along the unit axes
 // `axes` (square to each other, in the bone's space): the skin bound to it

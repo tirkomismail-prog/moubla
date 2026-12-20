@@ -226,6 +226,7 @@ function stubBattle(standard, h = () => 0, obstacles = []) {
     agents: [],
     looseHorses: [],
     deadHorses: [],
+    risen: [],
     props: {
       add(geo) {
         const o = new THREE.Object3D();
@@ -525,7 +526,7 @@ test('his own fall time, and men on foot\'s 0.8 s as they were: fallT the sum of
   });
 });
 
-test('his horse killed under him and he of the 5 hit points it takes: he falls from its saddle (root <= 3 cm, <= 3°), to the side it falls away from, off it as it lies; the instruments\' wrappers of die keep it so', { skip: !built && 'dist/characters.js not built' }, async () => {
+test('his horse killed under him and he of the 5 hit points it takes (step 5): thrown, alive until he lands, then dead of them there, falling on from the same arc (root <= 3 cm, <= 3° in the frame he dies), lying off his horse as it lies; the instruments\' wrappers of die keep it so', { skip: !built && 'dist/characters.js not built' }, async () => {
   await loadRealistic();
   for (const standard of [true, false]) {
     seeded(46414, () => {
@@ -533,7 +534,6 @@ test('his horse killed under him and he of the 5 hit points it takes: he falls f
         const battle = stubBattle(standard);
         const a = mount(battle, 0, 0, 1.1, v);
         ride(battle, a, v);
-        const pre = { root: a.rig.root.position.clone(), q: a.rig.root.quaternion.clone() };
         a.hp = 3;
         // (a wrapper as benchmodes.js puts on die: two arguments)
         const die = Agent.prototype.die;
@@ -541,18 +541,27 @@ test('his horse killed under him and he of the 5 hit points it takes: he falls f
           return die.call(this, killer, dtype);
         };
         a.killHorse(null);
-        delete a.die;
-        assert.ok(!a.alive);
-        const p = a.fallPlan;
         const h = battle.deadHorses[0];
-        assert.ok(p.kind > 0 && p.dead === 1, 'from the saddle');
-        assert.equal(p.side, h.fallDir);
+        const tp = a.throwPlan;
+        assert.ok(a.alive && a.action.s === 'thrown', `${v}: thrown, not dead at once`);
+        assert.equal(tp.n, h.fallDir);
         assert.ok(a.yaw === h.yaw);
         const frames = [];
-        follow(battle, a, Math.ceil(p.time / DT) + 2, (f, t) => frames.push({ t, root: a.rig.root.position.clone(), q: a.rig.root.quaternion.clone() }));
-        const v0 = frames[1].root.clone().sub(frames[0].root).divideScalar(DT);
-        assert.ok(frames[0].root.clone().addScaledVector(v0, -frames[0].t).distanceTo(pre.root) <= 0.03, `${standard} ${v}: the root jumped`);
-        assert.ok((frames[0].q.angleTo(pre.q) * 180) / Math.PI <= 3);
+        let diedAt = -1;
+        follow(battle, a, Math.ceil(2 / DT), (f, t) => {
+          if (!a.alive && diedAt < 0) diedAt = f;
+          frames.push({ t, alive: a.alive, root: a.rig.root.position.clone(), q: a.rig.root.quaternion.clone() });
+        });
+        delete a.die;
+        assert.ok(!a.alive && diedAt > 1, `${v}: dead of the fall`);
+        assert.ok(Math.abs(frames[diedAt].t - tp.tl) <= DT + 1e-9, `${v}: dead at ${frames[diedAt].t}, landing ${tp.tl}`);
+        const p = a.fallPlan;
+        assert.ok(p.kind > 0 && p.thrown === 1 && p.dead === 1, 'from the throw');
+        const [f0, f1, f2] = [frames[diedAt - 2], frames[diedAt - 1], frames[diedAt]];
+        const guess = f1.root.clone().multiplyScalar(2).sub(f0.root);
+        assert.ok(f2.root.distanceTo(guess) <= 0.03, `${standard} ${v}: the root jumped ${f2.root.distanceTo(guess)}`);
+        const turn = (f2.q.angleTo(f1.q) - f1.q.angleTo(f0.q)) * (180 / Math.PI);
+        assert.ok(turn <= 3, `${standard} ${v}: the root turned ${turn}° more`);
         for (let k = 0; k < 8; k++) assert.ok(!inDeadHorse(h, p.ex + Math.sin(k) * 0.8, p.ez + Math.cos(k) * 0.8, 0), 'lies on his horse');
       }
     });
@@ -851,13 +860,15 @@ test('the procedural rider (the lowest preset) at 0, 5, 10 and 14 m/s and killed
         let legs = [a.rig.legL.quaternion.clone(), a.rig.legR.quaternion.clone()];
         const feet = ['foot_l', 'foot_r'].map((n) => pointOf(a, n));
         if (horse) {
+          // (thrown, dead of the 5 hit points as he lands, step 5: followed
+          // until he lies)
           a.hp = 3;
           a.killHorse(null);
         } else a.die(foe(battle, a, [1, 0]), 'cut');
         const p = a.fallPlan;
         const name = `${slope ? '13°' : 'flat'} ${v} m/s${horse ? ' with his horse' : ''}`;
         const roots = [];
-        follow(battle, a, Math.ceil(p.time / DT) + 3, (f, t) => {
+        follow(battle, a, horse ? Math.ceil(2 / DT) : Math.ceil(p.time / DT) + 3, (f, t) => {
           roots.push(a.rig.root.position.clone());
           if (f % 2 === 1) {
             const now = [a.rig.legL.quaternion.clone(), a.rig.legR.quaternion.clone()];
@@ -1171,7 +1182,7 @@ function scripted(standard, pace, perFrame = 1) {
       // (the men on foot turning every step, the archer drawing)
       for (const m of foot) if (m.alive) m.faceYaw = m.yaw + 1;
       if (s === 3) foot[4].setAction('draw', 1);
-      for (const a of riders) if (a.alive) a.horse.speed = a.ride.throttle ? (a.id % 14) + 0.5 : 0;
+      for (const a of riders) if (a.alive && a.horse) a.horse.speed = a.ride.throttle ? (a.id % 14) + 0.5 : 0;
       battle.time += DT;
       for (const x of battle.agents) x.integrate(DT);
       battle.updateHorses(DT);

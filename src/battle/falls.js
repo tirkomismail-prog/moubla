@@ -46,8 +46,15 @@
 //
 // Agent.die plans the fall (planSaddleFall), Agent.integrate moves his pos
 // along it (groundAt: the ground under his pelvis), the pose follows it
-// (Agent.fallRoot, pathAt). A rider thrown (step 5) is to reuse the path's
-// parts, the landing's checks and the horses.
+// (Agent.fallRoot, pathAt).
+//
+// A rider whose horse is killed under him (step 5, at the end of the file):
+// the horse slides on and lies where its slide ends (planHorseSlide); he is
+// thrown off it over its shoulder, or slides off it slower, helpless
+// THROW.time s (planThrow: the path, its phases, where he lands and gets
+// up, from the simulation's state alone, with the same checks as the
+// landing's above); dead in his throw, he goes on along it to lie
+// (planThrownFall).
 
 export const FALL = {
   // the pelvis over the ground under the horse, in the saddle (horse.glb's
@@ -113,8 +120,10 @@ export const FALL = {
   headBack: 0.5,
 };
 
-// how the landing was found (plan.kind)
-export const KIND = { none: 0, away: 1, other: 2, shorter: 3, slide: 4 };
+// how the landing was found (plan.kind); a rider thrown as his horse dies
+// under him (planThrow): over its shoulder at its speed, shorter, slid off
+// it (slow, or no room for a throw), the last way left
+export const KIND = { none: 0, away: 1, other: 2, shorter: 3, slide: 4, thrown: 5, thrownShorter: 6, thrownSlow: 7, thrownOff: 8, thrownLast: 9 };
 
 // A horse's body in its own frame (x its left, y up, z ahead; horse.glb:
 // gauge.js HORSE_PARTS without the legs), as the pelvis keeps out of it: a
@@ -128,6 +137,14 @@ const HORSE_BODY = [
   [0, 1.6, 0.85, 0, 1.15, 1.05, 0.12],
 ];
 const PELVIS_R = 0.15;
+// (a ball round all of HORSE_BODY and the pelvis' radius: its middle, its
+// radius (m), worked out once: a pelvis outside it is out of the horse)
+const BODY_BALL = (() => {
+  const c = [0, 1.35, -0.075];
+  let r = 0;
+  for (const b of HORSE_BODY) for (const k of [0, 3]) r = Math.max(r, Math.hypot(b[k] - c[0], b[k + 1] - c[1], b[k + 2] - c[2]) + b[6]);
+  return [c[0], c[1], c[2], r + PELVIS_R + 0.01];
+})();
 // (his head in the air: HEAD[0] m from his pelvis, over to the side he falls
 // to by the time he touches the ground; HEAD[1] m off a trunk)
 const HEAD = [0.75, 0.2];
@@ -164,7 +181,10 @@ const HORSE_LOOK = 0.5;
 // as it lies on its barrel
 const FALL_RATE = 1.8;
 const DEAD_UP = 0.34;
-const LOW_DEAD = [0.35, 0.15];
+// (the procedural one: its root up LOW_DEAD[0] m on its barrel as it rolls
+// over (models.js: the barrel 0.29 m thick), its body sunk [1] m: none,
+// Battle.updateHorses)
+const LOW_DEAD = [-0.3, 0];
 // (the one killed under him counts as lying from this time into his fall
 // on (s): 0.72 of its fall's time (FALL_RATE), 81 % of the way down)
 const OWN_DOWN = 0.4;
@@ -249,6 +269,48 @@ export function fallPlan() {
     // his head goes to (rad)
     back: 0,
     head: 0,
+    // a rider thrown as his horse dies under him (planThrow; 1), or dead
+    // from such a throw (planThrownFall): the battle's time as it died (at),
+    // the throw's time as he died (t0: his fall's goes on from there; 0 for
+    // the throw itself); slid off it (slow 1); the 5 hit points taken (hit);
+    // the time he has been thrown, his pos put at it (now: Agent.integrate,
+    // a step's time at a time);
+    // when he leaves the saddle, lands (slow: on his knee), is on his hands
+    // and knees (slow: begins to rise) (ts, tl, te, s); the horse's slide
+    // along its way (hd m, signed: back for a horse backing) and its time
+    // (ht s), its nose down (pitch, 0..1); where he leaves the saddle (px,
+    // pz), his launch up (vy, from ys over the ground there, to yl at the
+    // landing), his slide's speed at the landing and its braking (w0, wd,
+    // along vx, vz: hv), the way he faces and goes on as he rises (gx, gz,
+    // rise m); slid off: to the side uo m, forward at vo m/s braking to
+    // rest by tl; whether the landing keeps off the living (living 1); the
+    // horse's side flipped for room (flip 1)
+    thrown: 0,
+    at: 0,
+    t0: 0,
+    now: 0,
+    slow: 0,
+    hit: 0,
+    ts: 0,
+    tl: 0,
+    te: 0,
+    hd: 0,
+    ht: 0,
+    pitch: 0,
+    px: 0,
+    pz: 0,
+    vy: 0,
+    ys: 0,
+    yl: 0,
+    w0: 0,
+    wd: 0,
+    gx: 0,
+    gz: 1,
+    rise: 0,
+    uo: 0,
+    vo: 0,
+    living: 0,
+    flip: 0,
   };
 }
 
@@ -361,6 +423,9 @@ export function finish(p, terrain) {
 // air as the blow left it, then along the ground slowing to where it lies.
 // (Agent.integrate: his pos on the ground under it.)
 export function groundAt(p, t, out) {
+  // (a rider thrown as his horse died under him, dead in the throw: along
+  // the rest of it, planThrownFall)
+  if (p.thrown) return throwAt(p, Math.min(p.t0 + t, p.te), out);
   if (t <= p.air) return airXZ(p, t, out);
   const hv = p.ease > 0 && p.ease <= p.air ? 0 : p.hv;
   if (hv <= 1e-9) {
@@ -378,6 +443,12 @@ export function groundAt(p, t, out) {
 // The pelvis t s into the fall (x, y, z into out): its height in the air
 // under gravity, then FALL.touch over the ground.
 export function pathAt(p, t, terrain, out) {
+  if (p.thrown) {
+    const tt = Math.min(p.t0 + t, p.te);
+    throwAt(p, tt, out);
+    out.y = throwY(p, tt, terrain, out.x, out.z);
+    return out;
+  }
   groundAt(p, t, out);
   out.y = t <= p.air ? p.y0 + FALL.up * t - 0.5 * FALL.g * t * t : terrain.heightAt(out.x, out.z) + FALL.touch;
   return out;
@@ -566,11 +637,9 @@ function lieRoom(x, z, need = false, obs = NEAR.obstacles, stop = need ? 0 : -In
 // from his pelvis toward his head, each FALL.lieClear from theirs; `than`:
 // no need to know it exactly if it is more than that)
 const BODY_ALONG = [HEAD[0], 0.4, 0, -0.45, -FOOT[3]];
-function bodyRoom(p, than) {
-  const hd = headOf(p);
+function bodyRoom(p, than, hd = headOf(p), bodies = NEAR.bodies) {
   const hx = Math.sin(hd);
   const hz = Math.cos(hd);
-  const bodies = NEAR.bodies;
   let room = Infinity;
   for (let a = 0; a < BODY_ALONG.length; a++) {
     const qx = p.ex + hx * BODY_ALONG[a];
@@ -660,14 +729,15 @@ export function horseClear(p, terrain, need = false) {
 }
 
 // The horse's frame every FALL.horseStep s while he may be in the air (the
-// same for every path tried: once a death): its place (x, y, z), its turn
-// about its way as it falls (cos, sin), its pitch (cos, sin).
+// same for every path tried: once a death; up to `most` s): its place (x,
+// y, z), its turn about its way as it falls (cos, sin), its pitch (cos,
+// sin).
 const HF_STRIDE = 8;
 const HF_MOST = 0.8;
 const HF = { n: 0, f: new Float64Array(HF_STRIDE * (Math.ceil(HF_MOST / FALL.horseStep) + 1)) };
-function horseFrames(p, terrain) {
+function horseFrames(p, terrain, most = HF_MOST) {
   const H = HF.f;
-  HF.n = Math.ceil(HF_MOST / FALL.horseStep) + 1;
+  HF.n = Math.ceil(most / FALL.horseStep) + 1;
   for (let i = 0; i < HF.n; i++) {
     const k = i * HF_STRIDE;
     const t = i * FALL.horseStep;
@@ -679,6 +749,13 @@ function horseFrames(p, terrain) {
     let cp = 1;
     let sp = 0;
     if (p.dead) {
+      // (sliding on along its way as it falls, a horse killed at speed under
+      // a living rider: planHorseSlide)
+      if (p.hd) {
+        const w = slideAt(p.hd, p.ht, t);
+        ox += p.fx * w;
+        oz += p.fz * w;
+      }
       const e = smooth(0, 1, Math.min(1, FALL_RATE * t));
       const a = (p.fallDir * Math.PI * e) / 2;
       ca = Math.cos(a);
@@ -1162,7 +1239,7 @@ const ITEM_DEEP = 1e-4;
 // for his legs and each thing he let fall. Keyed by the plan alone, every
 // field of it a number and one to a soldier, so on one battle's ground: no
 // terrain kept here past its battle)
-const HT = { ox: 0, oy: 0, oz: 0, ca: 1, sa: 0, cp: 1, sp: 0, sunk: 0, p: null, t: NaN, low: false };
+const HT = { ox: 0, oy: 0, oz: 0, ca: 1, sa: 0, cp: 1, sp: 0, hy: 0, hz: 0, sunk: 0, p: null, t: NaN, low: false };
 const HP = { x: 0, y: 0, z: 0 };
 export function horseFrame(p, t, terrain, low = false) {
   if (HT.p === p && HT.t === t && HT.low === low) return;
@@ -1178,13 +1255,29 @@ export function horseFrame(p, t, terrain, low = false) {
   let sp = 0;
   let sunk = 0;
   if (p.dead) {
-    const f = Math.min(1, FALL_RATE * t);
+    // (a thrown rider's dead in his throw: the horse's time from its death,
+    // its slide along its way: planThrownFall, planHorseSlide)
+    const th = p.thrown ? p.t0 + t : t;
+    if (p.hd) {
+      const w = slideAt(p.hd, p.ht, th);
+      ox += p.fx * w;
+      oz += p.fz * w;
+    }
+    const f = Math.min(1, FALL_RATE * th);
     const e = low ? f : smooth(0, 1, f);
     const a = (p.fallDir * Math.PI * e) / 2;
     ca = Math.cos(a);
     sa = Math.sin(a);
     oy = terrain.heightAt(ox, oz) + (low ? -LOW_DEAD[0] : DEAD_UP) * e;
     if (low) sunk = LOW_DEAD[1] * e;
+    // (the procedural one killed under a rider who is thrown: its head
+    // dropped, its body up off a slope, as Battle.updateHorses has it)
+    if (low && p.hd) {
+      const pitch = deadPitch(p.hv0, th);
+      cp = Math.cos(pitch);
+      sp = Math.sin(pitch);
+      oy += lowDeadLift(terrain, ox, oz, p.fx, p.fz, p.fallDir, e);
+    }
   } else {
     const w = horseWay(p, t);
     ox += p.fx * w;
@@ -1203,6 +1296,8 @@ export function horseFrame(p, t, terrain, low = false) {
   HT.sa = sa;
   HT.cp = cp;
   HT.sp = sp;
+  HT.hy = p.dead ? DEAD.lowHips[0] : HIPS[0];
+  HT.hz = p.dead ? DEAD.lowHips[1] : HIPS[1];
   HT.sunk = sunk;
 }
 
@@ -1217,20 +1312,20 @@ function toHorse(p, vx, vy, vz, out) {
   out.x = x1 * HT.ca + ry * HT.sa;
   out.y = -x1 * HT.sa + ry * HT.ca + HT.sunk;
   out.z = z1;
-  if (!p.dead) {
-    const yy = out.y - HIPS[0];
-    const zz = out.z - HIPS[1];
-    out.y = HIPS[0] + yy * HT.cp + zz * HT.sp;
-    out.z = HIPS[1] - yy * HT.sp + zz * HT.cp;
+  if (!p.dead || HT.sp !== 0) {
+    const yy = out.y - HT.hy;
+    const zz = out.z - HT.hz;
+    out.y = HT.hy + yy * HT.cp + zz * HT.sp;
+    out.z = HT.hz - yy * HT.sp + zz * HT.cp;
   }
   return out;
 }
 function fromHorse(p, x, y, z, out) {
-  if (!p.dead) {
-    const yy = y - HIPS[0];
-    const zz = z - HIPS[1];
-    y = HIPS[0] + yy * HT.cp - zz * HT.sp;
-    z = HIPS[1] + yy * HT.sp + zz * HT.cp;
+  if (!p.dead || HT.sp !== 0) {
+    const yy = y - HT.hy;
+    const zz = z - HT.hz;
+    y = HT.hy + yy * HT.cp - zz * HT.sp;
+    z = HT.hz + yy * HT.sp + zz * HT.cp;
   }
   y -= HT.sunk;
   const bx = x * HT.ca - y * HT.sa;
@@ -1305,7 +1400,7 @@ function segSegDist(ax, ay, az, bx, by, bz, c) {
 // that allowance gone by twice that. Whether it was turned. Only for a hip
 // within the leg's reach of the horse (legNearHorse, the caller's: never
 // off a horse killed under him, which falls away from him from under his
-// legs, and its rig jumps as it dies, horse.js fall: step 5's). (The leg
+// legs; a thrown rider's legs are posed apart, SkinnedHuman.thrown). (The leg
 // turns up out of the horse: he rolls over to his side with it level, not
 // straight up as it would go over the horse's back unless the horse is
 // there: Agent.rideRoot.)
@@ -1433,9 +1528,10 @@ export function legOutOfHorse(p, t, parts, clear, pts, n, at0) {
 }
 // Whether a leg whose hip is at (x, y, z) (the world's) may reach the
 // horse he fell from as horseFrame left it (legOutOfHorse: a horse killed
-// under him, never).
-export function legNearHorse(p, x, y, z) {
-  if (p.dead) return false;
+// under him, never; but one he is thrown off, `thrown`: character.js
+// SkinnedHuman.thrown, its rig no longer jumping as it dies).
+export function legNearHorse(p, x, y, z, thrown = false) {
+  if (p.dead && !thrown) return false;
   toHorse(p, x, y, z, HP);
   return Math.abs(HP.x) <= LEG_REACH[0] && HP.z >= -LEG_REACH[1] && HP.z <= LEG_REACH[2];
 }
@@ -1502,6 +1598,10 @@ export function planSaddleFall(p, r, terrain, battle) {
   // way first, off its back as it goes down)
   if (r.dead) n = r.fallDir || 1;
   p.on = true;
+  p.thrown = 0;
+  p.t0 = 0;
+  p.hd = 0;
+  p.ht = 0;
   p.n = n;
   p.f = f;
   p.u0 = FALL.across[0] + (((hash >>> 16) & 255) / 255) * (FALL.across[1] - FALL.across[0]);
@@ -1550,4 +1650,850 @@ export function planSaddleFall(p, r, terrain, battle) {
   bodies.length = 0;
   NEAR.own = null;
   return p;
+}
+
+// ---- a horse killed under a living rider, and the rider thrown (step 5,
+// docs/soldiers-plan.md "Кінь гине під живим вершником") ----
+
+// A horse killed under a living rider (Battle.addCorpseHorse,
+// planHorseSlide): at speed it slides on along its way (back, a horse
+// backing) braking evenly from its speed to rest (slideAt), DEAD.per m for
+// each m/s of it, at most DEAD.most m; shorter, as far as keeps its body as
+// it will lie (DEAD_ACROSS, DEAD_ALONG, on the side it falls to) DEAD.clear m
+// off every tree's and rock's trunk and on ground he could walk on (no map
+// edge or bank under its corners), looked at every DEAD.step m. Never a stop
+// dead: a slide cut short brakes harder, but over DEAD.least s at the least
+// (|v| DEAD.least / 2 m), on as far as that over ground it could walk on
+// even where a trunk is in its way (it runs into the tree and lies against
+// it: a horse at speed is not stopped by a tree in a frame, and he is
+// thrown on at its speed then). It lies where its slide ends from
+// its death on (h.pos: the place the falls of others look at). Its rig eased
+// from as it was last shown over DEAD.blend s (horse.js fall,
+// Battle.updateHorses: the procedural one up DEAD.lowUp m on its barrel as
+// it rolls over, LOW_DEAD).
+// At speed it drops its head as it slides (deadPitch): DEAD.pitch rad, all
+// of it from DEAD.pitchSpeed[1] m/s, none under [0]; from pitchAt[0] to [1]
+// s (as he leaves its saddle, out of his legs' way), gone again from [2] to
+// [3] s (the realistic horse its neck, horse.js fall; the
+// procedural one its body pitched nose down about its hind hips (lowHips:
+// up and along its body, m), its forelegs folded back as far again
+// (lowFold of it): Battle.updateHorses). The procedural one is up on the
+// ground under its barrel (its middle lowBarrel m out from its root as it
+// lies: lowDeadLift).
+export const DEAD = { per: 0.4, most: 6, step: 0.25, least: 0.25, clear: 0.1, blend: 0.2, rate: FALL_RATE, up: DEAD_UP, lowUp: -LOW_DEAD[0], pitch: 0.25, pitchSpeed: [2, 8], pitchAt: [0.12, 0.4, 0.5, 0.9], lowHips: [1.1, -0.58], lowFold: 2.2, lowBarrel: 1.3 };
+
+// How far (rad) a horse killed at `v` m/s has its head dropped `t` s after
+// (DEAD.pitch: the pose's; horseFrame's for the procedural one).
+export function deadPitch(v, t) {
+  const P = DEAD.pitchAt;
+  return DEAD.pitch * smooth(DEAD.pitchSpeed[0], DEAD.pitchSpeed[1], Math.abs(v)) * smooth(P[0], P[1], t) * (1 - smooth(P[2], P[3], t));
+}
+
+// How far (m) the procedural dead horse whose root is at (x, z) on the
+// ground, its way (fx, fz), falling to `fallDir`, `e` of the way over,
+// is lifted so that its barrel is no lower over the ground under it than
+// over the ground under its root: on a slope it lies up on the higher side.
+export function lowDeadLift(terrain, x, z, fx, fz, fallDir, e) {
+  if (e <= 0) return 0;
+  const bx = -Math.sin((fallDir * Math.PI * e) / 2) * DEAD.lowBarrel;
+  return Math.max(0, terrain.heightAt(x + fz * bx, z - fx * bx) - terrain.heightAt(x, z)) * e;
+}
+
+// How far (m, signed as d) a slide of d m braking evenly to rest in T s has
+// gone t s into it.
+export function slideAt(d, T, t) {
+  if (!d || !(T > 0)) return 0;
+  const x = t >= T ? 1 : t <= 0 ? 0 : t / T;
+  return d * x * (2 - x);
+}
+
+// (trees and rocks within reach of a horse's slide, m past its length: its
+// body's reach as it lies, DEAD.clear, and a big rock's radius)
+const SLIDE_NEAR = DEAD_REACH + 3;
+
+// Where a horse killed under a living rider slides to and lies (into it:
+// h.x0, h.z0 where it died, h.speed0 its speed then, both set by the
+// caller; its yaw and fallDir): h.slideD (m along its way, signed), h.slideT
+// (s), h.slideCrush (m of it past where it would stop clear of the trunks:
+// into a tree, DEAD.least), h.pos (where it lies, y on the ground), h.speed
+// 0. The same again with its fallDir flipped (planThrow).
+export function planHorseSlide(h, terrain, battle) {
+  const v = h.speed0;
+  const fx = Math.sin(h.yaw);
+  const fz = Math.cos(h.yaw);
+  const dir = v < 0 ? -1 : 1;
+  const want = Math.min(DEAD.per * Math.abs(v), DEAD.most);
+  let d = 0;
+  let clear = 0;
+  if (want > 0) {
+    const cx = h.x0 + (fx * dir * want) / 2;
+    const cz = h.z0 + (fz * dir * want) / 2;
+    const obs = battle && battle.obstaclesNear ? battle.obstaclesNear(cx, cz, want / 2 + SLIDE_NEAR) : NONE;
+    const fd = h.fallDir || 1;
+    // (no nearer a trunk than where it died, if that is too near already)
+    const least = Math.min(0, deadRoom(h.x0, h.z0, fx, fz, fd, terrain, obs));
+    const n = Math.ceil(want / DEAD.step - 1e-9);
+    let px = h.x0;
+    let pz = h.z0;
+    for (let i = 1; i <= n; i++) {
+      const dd = Math.min(want, i * DEAD.step);
+      const x = h.x0 + fx * dir * dd;
+      const z = h.z0 + fz * dir * dd;
+      if (!terrain.walkable(px, pz, x, z) || !(deadRoom(x, z, fx, fz, fd, terrain, obs) >= least - 1e-9)) break;
+      d = dd;
+      px = x;
+      pz = z;
+    }
+    // (braking over DEAD.least s at the least: on over ground it could walk
+    // on, trunks or not)
+    const brake = Math.min(want, (Math.abs(v) * DEAD.least) / 2);
+    clear = d;
+    while (d < brake - 1e-9) {
+      const dd = Math.min(brake, d + DEAD.step);
+      const x = h.x0 + fx * dir * dd;
+      const z = h.z0 + fz * dir * dd;
+      if (!terrain.walkable(px, pz, x, z)) break;
+      d = dd;
+      px = x;
+      pz = z;
+    }
+  }
+  h.slideD = dir * d;
+  h.slideT = d > 0 ? (2 * d) / Math.abs(v) : 0;
+  h.slideCrush = d - clear;
+  h.pos.x = h.x0 + fx * h.slideD;
+  h.pos.z = h.z0 + fz * h.slideD;
+  h.pos.y = terrain.heightAt(h.pos.x, h.pos.z);
+  h.speed = 0;
+  return h;
+}
+
+// (the room a dead horse lying at (x, z), its way (fx, fz), on its fallDir
+// side `fd`, has from the trunks `obs`: its body's least distance from them
+// less their radius and DEAD.clear (m); -Infinity: a corner of it not on
+// ground he could walk on from its middle)
+function deadRoom(x, z, fx, fz, fd, terrain, obs) {
+  const ca = fd * DEAD_ACROSS[0];
+  for (let k = 0; k < 4; k++) {
+    const lat = ca + (k & 1 ? DEAD_ACROSS[1] : -DEAD_ACROSS[1]);
+    const alg = DEAD_ALONG[0] + (k & 2 ? DEAD_ALONG[1] : -DEAD_ALONG[1]);
+    if (!terrain.walkable(x, z, x + lat * fz + alg * fx, z - lat * fx + alg * fz)) return -Infinity;
+  }
+  let room = Infinity;
+  for (let j = 0; j < obs.length; j++) {
+    const o = obs[j];
+    const rx = o.x - x;
+    const rz = o.z - z;
+    const lat = Math.abs(rx * fz - rz * fx - ca) - DEAD_ACROSS[1];
+    const alg = Math.abs(rx * fx + rz * fz - DEAD_ALONG[0]) - DEAD_ALONG[1];
+    // (inside it: as deep as to its nearer edge)
+    const d = lat > 0 || alg > 0 ? Math.hypot(Math.max(0, lat), Math.max(0, alg)) : Math.max(lat, alg);
+    room = Math.min(room, d - o.r - DEAD.clear);
+  }
+  return room;
+}
+
+// A rider whose horse dies under him (Agent.killHorse; the plan's rule,
+// "Скинутий вершник"): helpless THROW.time s at any speed, ended by nothing.
+// From THROW.least m/s of the horse (and its speed as he leaves the saddle
+// at least slowLeast): in the saddle `saddle` s while it brakes, then over
+// its shoulder forward (at its speed then, vf: no more than keeps his path
+// within pathMost m) and to the side away from the one it falls to
+// (across m/s, by his id) for `air` s, onto his shoulder and side; a roll
+// and slide braking hard to rest on his hands and knees by `roll` s more
+// (at most slideMost m); up, on `rise` m the way the horse went, by the
+// end. Slower (slow: its times): in the saddle slow[0] s, slid off to the
+// side onto a knee over slow[1] s (slideOff m: the farther tried after the
+// nearer, for room; the horse's forward speed then braking to rest), on it
+// for slow[2] s, up by the end. The 5
+// hit points of his fall are taken as he lands (tl). His landing (planThrow)
+// keeps `aside` m from the horse's way, his body deadClear m off the dead
+// horse (his pelvis body m more) as it slides and lies, his rise place
+// `trunk` m (past their radius) off trees and rocks, and, where it can, the
+// landing, the slide's end and the rise place `living` m off the living
+// (past their radius) where they will be then. Once he is up, separation
+// (Battle.separate) moves him no more than sepStep m a step for at least
+// sepBack s and while he overlaps anyone, at most sepMost s.
+export const THROW = {
+  time: 1.3,
+  least: 4,
+  slowLeast: 3.5,
+  saddle: 0.1,
+  air: 0.4,
+  roll: 0.4,
+  slow: [0.15, 0.45, 0.3],
+  across: [2.6, 2.9],
+  slideOff: [1.3, 1.6, 2],
+  slideMost: 2.5,
+  pathMost: 9,
+  aside: 1,
+  rise: 0.15,
+  kneel: 0.5,
+  deadClear: 0.3,
+  body: 0.25,
+  living: 0.5,
+  trunk: 0.41,
+  shorter: 0.5,
+  sepBack: 0.3,
+  sepStep: 0.03,
+  sepMost: 1.5,
+};
+// (the living looked at round where he dies, m: those within it and their
+// way over the throw's time)
+const LIVING_NEAR = 14;
+// (his path looked at in this many points at least and at most from
+// leaving the saddle to his hands and knees: FALL.sample m apart where he
+// goes fastest)
+const THROW_SAMPLES = [6, 32];
+// (at most this many ways tried before the last way left)
+const THROW_TRIES = 48;
+// (the rise place off a trunk: THROW.trunk past its radius)
+const THROW_RISE_REACH = 0.41;
+
+// The pelvis' horizontal place (x, z into out) t s into a throw (Agent's
+// pos while he is thrown): with the horse in the saddle, in the air, on the
+// ground sliding to rest, still on his hands and knees (slow: slid off onto
+// his knee), on along `rise` as he gets up; where he is up past the end.
+export function throwAt(p, t, out) {
+  if (t <= p.ts) {
+    const w = slideAt(p.hd, p.ht, t);
+    out.x = p.x0 + p.fx * w;
+    out.z = p.z0 + p.fz * w;
+    return out;
+  }
+  if (t <= p.tl) {
+    const tau = t - p.ts;
+    if (p.slow) {
+      const T = p.tl - p.ts;
+      const x = tau / T;
+      const fwd = p.vo * T * x * (1 - x / 2);
+      const side = p.uo * x * (2 - x);
+      out.x = p.px + p.fx * fwd + p.sx * side;
+      out.z = p.pz + p.fz * fwd + p.sz * side;
+    } else {
+      out.x = p.px + p.vx * tau;
+      out.z = p.pz + p.vz * tau;
+    }
+    return out;
+  }
+  if (t <= p.te) {
+    if (!p.slow && p.hv > 1e-9) {
+      const tau = t - p.tl;
+      const k = (p.w0 * tau - 0.5 * p.wd * tau * tau) / p.hv;
+      out.x = p.lx + p.vx * k;
+      out.z = p.lz + p.vz * k;
+    } else {
+      out.x = p.lx;
+      out.z = p.lz;
+    }
+    return out;
+  }
+  const s = smooth(p.te, THROW.time, t);
+  out.x = p.ex + p.gx * p.rise * s;
+  out.z = p.ez + p.gz * p.rise * s;
+  return out;
+}
+
+// The pelvis' planned height t s into a throw at (x, z) on it (m): in the
+// saddle; in the air from the saddle's height as he leaves it, up or down
+// at vy, under gravity, to FALL.touch over the ground where he lands, in
+// exactly the air's time; on the ground that high (slid off: down to
+// THROW.kneel over it as on a knee). The rest of how high it is (on his
+// hands and knees, getting up) is the pose's.
+export function throwY(p, t, terrain, x, z) {
+  if (t <= p.ts) return terrain.heightAt(x, z) + FALL.saddle;
+  if (t <= p.tl) {
+    const tau = t - p.ts;
+    if (p.slow) {
+      const k = tau / (p.tl - p.ts);
+      return p.ys + (p.yl - p.ys) * k * k;
+    }
+    return p.ys + p.vy * tau - 0.5 * FALL.g * tau * tau;
+  }
+  return terrain.heightAt(x, z) + (p.slow ? THROW.kneel : FALL.touch);
+}
+
+// (the horse's speed along its way t s after it died: braking evenly over
+// its slide)
+function horseSpeedAt(p, v0, t) {
+  if (!(p.ht > 0) || t >= p.ht) return 0;
+  return v0 * (1 - t / p.ht);
+}
+
+// (a throw's way shaped into the plan: fast (vf forward, u sideways) or
+// slid off (uo sideways, vo forward), to side n; its places and times)
+const PT = { x: 0, z: 0 };
+function shapeThrow(p, terrain, slow, n, vf, u, uo, vo) {
+  p.slow = slow ? 1 : 0;
+  p.n = n;
+  p.side = n;
+  p.sx = p.fz * n;
+  p.sz = -p.fx * n;
+  if (slow) {
+    p.ts = THROW.slow[0];
+    p.tl = THROW.slow[0] + THROW.slow[1];
+    p.te = p.tl + THROW.slow[2];
+  } else {
+    p.ts = THROW.saddle;
+    p.tl = THROW.saddle + THROW.air;
+    p.te = p.tl + THROW.roll;
+  }
+  const w = slideAt(p.hd, p.ht, p.ts);
+  p.px = p.x0 + p.fx * w;
+  p.pz = p.z0 + p.fz * w;
+  p.ys = terrain.heightAt(p.px, p.pz) + FALL.saddle;
+  p.uo = slow ? uo : 0;
+  p.vo = slow ? vo : 0;
+  p.vf = slow ? vo : vf;
+  p.u = slow ? uo : u;
+  if (slow) {
+    p.vx = 0;
+    p.vz = 0;
+    p.hv = 0;
+    p.w0 = 0;
+    p.wd = 0;
+    throwAt(p, p.tl, PT);
+    p.lx = PT.x;
+    p.lz = PT.z;
+    p.ex = PT.x;
+    p.ez = PT.z;
+    p.yl = terrain.heightAt(p.lx, p.lz) + THROW.kneel;
+    p.vy = 0;
+  } else {
+    p.vx = p.fx * vf + p.sx * u;
+    p.vz = p.fz * vf + p.sz * u;
+    p.hv = Math.hypot(p.vx, p.vz);
+    const air = p.tl - p.ts;
+    const roll = p.te - p.tl;
+    p.lx = p.px + p.vx * air;
+    p.lz = p.pz + p.vz * air;
+    p.w0 = Math.min(p.hv, (2 * THROW.slideMost) / roll);
+    p.wd = p.w0 / roll;
+    const d = p.hv > 1e-9 ? (0.5 * p.w0 * roll) / p.hv : 0;
+    p.ex = p.lx + p.vx * d;
+    p.ez = p.lz + p.vz * d;
+    p.yl = terrain.heightAt(p.lx, p.lz) + FALL.touch;
+    p.vy = (p.yl - p.ys + 0.5 * FALL.g * air * air) / air;
+  }
+  p.air = p.tl;
+  p.slide = p.te - p.tl;
+  p.time = THROW.time;
+  const rx = p.ex - p.x0;
+  const rz = p.ez - p.z0;
+  p.along = rx * p.fx + rz * p.fz;
+  p.aside = Math.abs(rx * p.fz - rz * p.fx);
+}
+
+// (how long his path is, m: with the horse, in the air or slid off, on the
+// ground, getting up)
+function throwLength(p) {
+  const saddle = Math.abs(slideAt(p.hd, p.ht, p.ts));
+  if (p.slow) return saddle + Math.hypot(p.lx - p.px, p.lz - p.pz) + p.rise;
+  return saddle + p.hv * (p.tl - p.ts) + Math.hypot(p.ex - p.lx, p.ez - p.lz) + p.rise;
+}
+
+// (the speed through the air whose path is `len` m long: saddle, air and
+// slide as shapeThrow has them)
+function throwSpeedFor(p, len) {
+  const saddle = Math.abs(slideAt(p.hd, p.ht, THROW.saddle));
+  const rest = len - saddle - THROW.rise;
+  const most = (2 * THROW.slideMost) / THROW.roll;
+  const k = THROW.air + THROW.roll / 2;
+  if (rest <= k * most) return Math.max(0, rest / k);
+  return (rest - THROW.slideMost) / THROW.air;
+}
+
+// (the trees and rocks, dead horses and bodies lying near, and the living:
+// each one's place where it will be at the landing, the slide's end and the
+// rise (x, z each), its radius; LIVING_STRIDE numbers each)
+const LIVING_STRIDE = 7;
+const NEAR_LIVING = [];
+const NEAR_AGENTS = [];
+const NEAR_BODIES = [];
+const LIVING_AT = [THROW.saddle + THROW.air, THROW.saddle + THROW.air + THROW.roll, THROW.time];
+const TA = { x: 0, z: 0 };
+
+// (how far a point is from the own horse's body as it lies, sliding to its
+// place: its depth with `pad` (m; <= 0 not in it) t s after it died)
+function ownDepth(p, x, z, pad, t) {
+  const w = slideAt(p.hd, p.ht, t);
+  const rx = x - (p.hx + p.fx * w);
+  const rz = z - (p.hz + p.fz * w);
+  const ca = p.fallDir * DEAD_ACROSS[0];
+  const lat = rx * p.fz - rz * p.fx - ca;
+  const alg = rx * p.fx + rz * p.fz - DEAD_ALONG[0];
+  const dx = Math.max(0, Math.abs(lat) - DEAD_ACROSS[1]);
+  const dz = Math.max(0, Math.abs(alg) - DEAD_ALONG[1]);
+  if (dx > 0 || dz > 0) return pad - Math.hypot(dx, dz);
+  return pad + Math.min(DEAD_ACROSS[1] - Math.abs(lat), DEAD_ALONG[1] - Math.abs(alg));
+}
+
+// Whether the pelvis keeps out of the dead horse sliding under him, from as
+// he leaves the saddle until he lands (horseFrames: the plan's frames): no
+// deeper in it than as he left (by HORSE_DEEPER), out of it by HORSE_OUT s
+// after. Returns the worst depth that breaks it (m; 0: clear).
+function throwClear(p, terrain) {
+  const lx = p.fz;
+  const lz = -p.fx;
+  const H = HF.f;
+  let start = -Infinity;
+  for (let i = 0; i < HF.n; i++) {
+    const k = i * HF_STRIDE;
+    const t = H[k];
+    if (t < p.ts - 1e-9) continue;
+    if (t > p.tl + 1e-9) break;
+    throwAt(p, t, AT);
+    const ry = throwY(p, t, terrain, AT.x, AT.z) - H[k + 2];
+    const rx = AT.x - H[k + 1];
+    const rz = AT.z - H[k + 3];
+    const x1 = rx * lx + rz * lz;
+    const z = rx * p.fx + rz * p.fz;
+    const ca = H[k + 4];
+    const sa = H[k + 5];
+    const x = x1 * ca + ry * sa;
+    const y = -x1 * sa + ry * ca;
+    // (farther from the horse's body than any of it reaches: out of it, as
+    // deep as at least BODY_BALL[3] m out, which breaks nothing once he has
+    // left the saddle)
+    if (start !== -Infinity) {
+      const bx = x - BODY_BALL[0];
+      const by = y - BODY_BALL[1];
+      const bz = z - BODY_BALL[2];
+      if (bx * bx + by * by + bz * bz > BODY_BALL[3] * BODY_BALL[3]) continue;
+    }
+    let depth = -Infinity;
+    for (let j = 0; j < HORSE_BODY.length; j++) {
+      const c = HORSE_BODY[j];
+      const d = PELVIS_R + c[6] - segDist(x, y, z, c);
+      if (d > depth) depth = d;
+    }
+    if (start === -Infinity) start = Math.max(0, depth);
+    else if (depth > start + HORSE_DEEPER || (t >= p.ts + HORSE_OUT - 1e-9 && depth > 0)) return depth;
+  }
+  return 0;
+}
+
+// The room a throw shaped has (m; < 0 none; NaN: a step of it not walkable
+// or a bump in the air): its limits; the rise place off trees and rocks; room
+// to lie at the slide's end (if the fall kills him: lieRoom, bodyRoom);
+// at points from the saddle on (THROW_SAMPLES) walkable, the pelvis off trees and
+// rocks, off the dead horses lying once on the ground, off his own as it
+// slides and lies from the landing on; clear of it in the air (throwClear).
+// The rise from the slide's end to where he is up walkable too (no map edge
+// or bank on it). `trunks`: the room from trees and rocks alone (the last
+// way left; a rise not walkable there is none: p.rise 0).
+function throwRoom(p, terrain, trunks = false) {
+  if (!trunks) {
+    if (throwLength(p) > THROW.pathMost + 1e-9) return -1;
+    if (p.slow ? p.aside < THROW.aside - 1e-9 : Math.abs((p.lx - p.x0) * p.fz - (p.lz - p.z0) * p.fx) < THROW.aside - 1e-9) return -1;
+  }
+  if (p.rise > 0 && !terrain.walkable(p.ex, p.ez, p.ex + p.gx * p.rise, p.ez + p.gz * p.rise)) {
+    if (!trunks) return NaN;
+    p.rise = 0;
+  }
+  const obs = throwNear(p);
+  let room = Infinity;
+  const rx = p.ex + p.gx * p.rise;
+  const rz = p.ez + p.gz * p.rise;
+  for (let j = 0; j < obs.length; j++) {
+    const o = obs[j];
+    room = Math.min(room, Math.hypot(rx - o.x, rz - o.z) - o.r - THROW.trunk);
+  }
+  if (room < 0 && !trunks) return room;
+  if (!trunks) {
+    room = Math.min(room, lieRoom(p.ex, p.ez, true, obs, 0));
+    if (room < 0) return room;
+    if (NEAR.bodies.length) {
+      // (those lying within reach of where he would lie: their pelvis
+      // within his length and theirs, BODY_REACH)
+      const near = NEAR_BODIES;
+      near.length = 0;
+      const all = NEAR.bodies;
+      const r = Math.max(HEAD[0], FOOT[3]) + BODY_REACH + FALL.lieClear;
+      for (let i = 0; i < all.length; i++) {
+        const pts = all[i];
+        if (!SEARCH.prefilter || (pts[2 * BODY_PELVIS] - p.ex) ** 2 + (pts[2 * BODY_PELVIS + 1] - p.ez) ** 2 < r * r) near.push(pts);
+      }
+      if (near.length) {
+        const hd = p.slow ? Math.atan2(p.sx, p.sz) : Math.atan2(p.vx, p.vz);
+        room = Math.min(room, bodyRoom(p, 0, hd, near));
+        if (room < 0) return room;
+      }
+    }
+  }
+  let px = p.px;
+  let pz = p.pz;
+  const dead = NEAR.dead;
+  // (as many points as keep them FALL.sample m apart where he goes fastest)
+  const fast = p.slow ? Math.hypot(p.lx - p.px, p.lz - p.pz) * 2 : p.hv * (p.te - p.ts);
+  const n = Math.max(THROW_SAMPLES[0], Math.min(THROW_SAMPLES[1], Math.ceil(fast / FALL.sample)));
+  for (let i = 1; i <= n; i++) {
+    const t = p.ts + ((p.te - p.ts) * i) / n;
+    throwAt(p, t, AT);
+    if (!terrain.walkable(px, pz, AT.x, AT.z)) return NaN;
+    const ground = terrain.heightAt(AT.x, AT.z);
+    const air = t < p.tl;
+    if (air && !p.slow && throwY(p, t, terrain, AT.x, AT.z) < ground + FALL.touch - FALL.bump) return NaN;
+    for (let j = 0; j < obs.length; j++) {
+      const o = obs[j];
+      const d = dist(AT.x - o.x, AT.z - o.z, o.r + FALL.clear, room);
+      if (d < room) {
+        room = d;
+        if (room < 0 && !trunks) return room;
+      }
+    }
+    if (!trunks && !air) {
+      for (let j = 0; j < dead.length; j++) {
+        const h = dead[j];
+        if (h === NEAR.own) continue;
+        room = Math.min(room, -deadDepth(h, AT.x, AT.z, FALL.clear));
+        if (room < 0) return room;
+      }
+      room = Math.min(room, -ownDepth(p, AT.x, AT.z, THROW.deadClear + THROW.body, t));
+      if (room < 0) return room;
+    }
+    px = AT.x;
+    pz = AT.z;
+  }
+  if (!trunks && throwClear(p, terrain) > 0) return -1;
+  return room;
+}
+
+// (the trees and rocks near enough to a throw tried to matter: within its
+// box from leaving the saddle to getting up, and the lying ring's reach
+// round its end, and their radius (SEARCH.prefilter false: all of them,
+// the same plans))
+const THROW_REACH = Math.max(FALL.clear, THROW_RISE_REACH, FALL.lieR + FALL.lieClear) + 0.05;
+function throwNear(p) {
+  if (!SEARCH.prefilter) return NEAR.obstacles;
+  const out = NEAR.path;
+  out.length = 0;
+  const rx = p.ex + p.gx * p.rise;
+  const rz = p.ez + p.gz * p.rise;
+  const xa = Math.min(p.px, p.lx, p.ex, rx) - THROW_REACH;
+  const xb = Math.max(p.px, p.lx, p.ex, rx) + THROW_REACH;
+  const za = Math.min(p.pz, p.lz, p.ez, rz) - THROW_REACH;
+  const zb = Math.max(p.pz, p.lz, p.ez, rz) + THROW_REACH;
+  const obs = NEAR.obstacles;
+  for (let j = 0; j < obs.length; j++) {
+    const o = obs[j];
+    if (o.x > xa - o.r && o.x < xb + o.r && o.z > za - o.r && o.z < zb + o.r) out.push(o);
+  }
+  return out;
+}
+
+// (whether the landing, the slide's end and the rise place each keep
+// THROW.living m off the living (past their radius) where they will be)
+function livingClear(p) {
+  const L = NEAR_LIVING;
+  const rx = p.ex + p.gx * p.rise;
+  const rz = p.ez + p.gz * p.rise;
+  for (let i = 0; i < L.length; i += LIVING_STRIDE) {
+    const r = L[i + 6] + THROW.living;
+    const r2 = r * r;
+    if ((p.lx - L[i]) ** 2 + (p.lz - L[i + 1]) ** 2 < r2) return false;
+    if ((p.ex - L[i + 2]) ** 2 + (p.ez - L[i + 3]) ** 2 < r2) return false;
+    if ((rx - L[i + 4]) ** 2 + (rz - L[i + 5]) ** 2 < r2) return false;
+  }
+  return true;
+}
+
+// (the way taken, or the first with room but by the living: planThrow)
+const TW = { found: 0, side: 0, slow: 0, vf: 0, uo: 0, vo: 0, kind: 0, living: 0, best: -Infinity, rise: THROW.rise };
+const TW_FIRST = { found: 0, side: 0, slow: 0, vf: 0, uo: 0, vo: 0, kind: 0 };
+
+// (the horse he is thrown from into the plan: its slide and side)
+function horseOf(p, h, terrain) {
+  p.hd = h.slideD;
+  p.ht = h.slideT;
+  p.fallDir = h.fallDir || 1;
+  horseFrames(p, terrain, THROW_AIR_MOST);
+}
+// The search (planHorseSlide, planThrow) run WARM_TIMES times as a battle
+// begins (Battle's constructor, once its ground and its trees' grid are
+// built): the browser compiles it then, on the battle's own ground and trees
+// (its terrain, obstaclesNear: what the search calls in the battle), not at
+// the first horse killed under a living rider, where a search not yet
+// compiled takes some 0.1-0.3 ms (the first 3 ms). A made-up horse by the
+// battle's first tree or rock (or at its middle), a dead horse, a body lying
+// and a man of its own about it: it reads the battle's ground and trees and
+// writes nothing of it (its own horse, plan and lists; no random number,
+// nothing of three.js), once a page.
+const WARM_TIMES = 120;
+let warmed = false;
+export function warmThrow(battle, times = WARM_TIMES) {
+  if (warmed) return;
+  warmed = true;
+  const terrain = battle.terrain;
+  const obs = terrain.obstacles;
+  const cx = obs && obs.length ? obs[0].x - 3 : 0;
+  const cz = obs && obs.length ? obs[0].z - 5 : 0;
+  const dead = [{ pos: { x: cx + 3.5, y: 0, z: cz + 3 }, yaw: 1, fallDir: 1 }];
+  const pts = new Float64Array(2 * BODY_PELVIS + 12);
+  for (let i = 0; i < pts.length; i += 2) {
+    pts[i] = cx - 3 + 0.1 * i;
+    pts[i + 1] = cz + 5 + 0.05 * i;
+  }
+  const corpses = [{ lieAt: pts, disposed: false }];
+  const living = [{ alive: true, id: -2, pos: { x: cx + 1.2, y: 0, z: cz + 7 }, vel: { x: 0.5, y: 0, z: 0 }, radius: 0.36, throwPlan: null }];
+  // (the battle seen through: its trees as it has them, the rest its own)
+  const view = Object.create(battle);
+  view.deadHorses = dead;
+  view.corpses = corpses;
+  view.nearby = (x, z, r, out) => {
+    out.length = 0;
+    out.push(living[0]);
+    return out;
+  };
+  const p = fallPlan();
+  const h = { pos: { x: cx, y: 0, z: cz }, yaw: 0, speed: 0, fallDir: 1, x0: cx, z0: cz, speed0: 0, slideD: 0, slideT: 0, slideCrush: 0 };
+  for (let i = 0; i < times; i++) {
+    const v = WARM_SPEEDS[i % WARM_SPEEDS.length];
+    h.yaw = 0.3 * (i % 7) - 0.9;
+    h.fallDir = i & 1 ? 1 : -1;
+    h.speed0 = v;
+    h.x0 = cx;
+    h.z0 = cz;
+    planHorseSlide(h, terrain, view);
+    planThrow(p, { x: cx, z: cz, yaw: h.yaw, speed: v, id: -1 - i, horse: h, at: 0 }, terrain, view);
+  }
+}
+const WARM_SPEEDS = [12, 6, 3, 14, 9, 0];
+
+// (the latest a thrown rider lands, s: throwClear looks no further)
+const THROW_AIR_MOST = Math.max(THROW.saddle + THROW.air, THROW.slow[0] + THROW.slow[1]);
+
+// (a way tried: shaped, with room, off the living; TW, TW_FIRST)
+function tryThrow(p, terrain, h, side, slow, vf, u, uo, vo, kind) {
+  p.tries++;
+  shapeThrow(p, terrain, slow, h.fallDir || 1, vf, u, uo, vo);
+  // (the living first: cheap, and once a way with room is found, one by
+  // them is no better)
+  const living = livingClear(p);
+  if (!living && TW_FIRST.found) return false;
+  const room = throwRoom(p, terrain);
+  if (!(room >= 0)) return false;
+  const W = living ? TW : TW_FIRST;
+  W.found = 1;
+  W.side = side;
+  W.slow = slow;
+  W.vf = vf;
+  W.uo = uo;
+  W.vo = vo;
+  W.kind = kind;
+  return living;
+}
+
+// A rider thrown as his horse dies under him, planned (into the plan `p`):
+// `r` { x, z: his horse's place as it dies (his own); yaw, speed: its heading
+// and speed; id: his; horse: it (its slide planned, Battle.addCorpseHorse:
+// its fallDir the side he goes to; flipped, its slide planned again, when
+// only the other side has room for him); at: the battle's time }; the
+// battle's terrain and its trees, rocks, dead horses, bodies lying and the
+// living (nearby). The ways tried in turn: over its shoulder at full speed,
+// shorter (THROW.shorter m at a time, down to slowLeast m/s), slid off
+// (THROW.slideOff, FALL.slideOn); the same on the other side; the first
+// with room taken, off the living where one is; else, of those slid off,
+// the one with most room from trees and rocks. From the simulation's state
+// alone, no random number. Returns p.
+export function planThrow(p, r, terrain, battle) {
+  const h = r.horse;
+  const v0 = r.speed;
+  p.on = true;
+  p.thrown = 1;
+  p.at = r.at || 0;
+  p.t0 = 0;
+  p.now = 0;
+  p.hit = 0;
+  p.tries = 0;
+  p.flip = 0;
+  p.living = 0;
+  p.kind = KIND.thrownLast;
+  p.dead = 1;
+  p.hx = r.x;
+  p.hz = r.z;
+  p.hv0 = v0;
+  p.hStop = Infinity;
+  p.x0 = r.x;
+  p.z0 = r.z;
+  p.y0 = terrain.heightAt(r.x, r.z) + FALL.saddle;
+  p.fx = Math.sin(r.yaw);
+  p.fz = Math.cos(r.yaw);
+  p.gx = p.fx;
+  p.gz = p.fz;
+  p.rise = THROW.rise;
+  p.back = 0;
+  p.head = 0;
+  p.f = 1;
+  p.vf0 = 0;
+  p.u0 = 0;
+  p.ease = 0;
+  p.pitch = smooth(2, 8, Math.abs(v0));
+  const hash = hashOf(r.id);
+  const u = THROW.across[0] + (((hash >>> 16) & 255) / 255) * (THROW.across[1] - THROW.across[0]);
+  // what is near (once): trees and rocks, dead horses (his own too: its
+  // place as it will lie), bodies lying, the living where they will be
+  const reach = Math.min(DEAD.most, Math.abs(v0)) + THROW.pathMost;
+  const obs = NEAR.obstacles;
+  obs.length = 0;
+  if (battle.obstaclesNear) {
+    const list = battle.obstaclesNear(r.x + p.fx * reach * 0.5, r.z + p.fz * reach * 0.5, reach * 0.5 + 4);
+    for (let i = 0; i < list.length; i++) obs.push(list[i]);
+  }
+  const dead = NEAR.dead;
+  dead.length = 0;
+  NEAR.own = h;
+  const all = battle.deadHorses || [];
+  for (let i = 0; i < all.length; i++) {
+    const d = all[i];
+    if (Math.hypot(d.pos.x - r.x, d.pos.z - r.z) < reach + DEAD_REACH + 2) dead.push(d);
+  }
+  const bodies = NEAR.bodies;
+  bodies.length = 0;
+  const corpses = battle.corpses || [];
+  for (let i = 0; i < corpses.length; i++) {
+    const c = corpses[i];
+    const pts = c.lieAt;
+    if (c.disposed || !pts || pts.length < 2 * BODY_PELVIS + 2) continue;
+    if (Math.hypot(pts[2 * BODY_PELVIS] - r.x, pts[2 * BODY_PELVIS + 1] - r.z) < reach + BODY_REACH + 2) bodies.push(pts);
+  }
+  const L = NEAR_LIVING;
+  L.length = 0;
+  if (battle.nearby) {
+    const near = battle.nearby(r.x, r.z, LIVING_NEAR, NEAR_AGENTS);
+    for (let i = 0; i < near.length; i++) {
+      const a = near[i];
+      if (!a.alive || a.id === r.id) continue;
+      const tp = a.throwPlan;
+      if (tp && tp.on) {
+        // (another thrown: where his throw has him then)
+        const t = tp.now;
+        for (let k = 0; k < 3; k++) {
+          throwAt(tp, Math.min(THROW.time, t + LIVING_AT[k]), TA);
+          L.push(TA.x, TA.z);
+        }
+      } else {
+        const vx = a.vel ? a.vel.x : 0;
+        const vz = a.vel ? a.vel.z : 0;
+        for (let k = 0; k < 3; k++) L.push(a.pos.x + vx * LIVING_AT[k], a.pos.z + vz * LIVING_AT[k]);
+      }
+      L.push(a.radius || 0.36);
+    }
+    near.length = 0;
+  }
+  TW.found = 0;
+  TW.rise = THROW.rise;
+  TW_FIRST.found = 0;
+  // (the side drawn first; the other first where the horse is driven less
+  // far into a tree there (DEAD.least))
+  const drawn = h.fallDir || 1;
+  let n0 = drawn;
+  if (h.slideCrush > 0) {
+    const crush = h.slideCrush;
+    h.fallDir = -drawn;
+    planHorseSlide(h, terrain, battle);
+    if (h.slideCrush < crush - 1e-9) n0 = -drawn;
+    else {
+      h.fallDir = drawn;
+      planHorseSlide(h, terrain, battle);
+    }
+  }
+  for (let side = 0; side < 2 && !TW.found && p.tries < THROW_TRIES; side++) {
+    if (side) {
+      h.fallDir = -n0;
+      planHorseSlide(h, terrain, battle);
+    }
+    horseOf(p, h, terrain);
+    const vh = horseSpeedAt(p, v0, THROW.saddle);
+    if (Math.abs(v0) >= THROW.least && vh >= THROW.slowLeast) {
+      // over its shoulder: at its speed then, within pathMost; shorter
+      const most = throwSpeedFor(p, THROW.pathMost);
+      let V = Math.min(Math.hypot(vh, u), most);
+      let vf = Math.sqrt(Math.max(0, V * V - u * u));
+      let kind = KIND.thrown;
+      let len = 0;
+      while (vf >= THROW.slowLeast - 1e-9 && !TW.found && p.tries < THROW_TRIES) {
+        if (tryThrow(p, terrain, h, side, 0, vf, u, 0, 0, kind)) break;
+        if (!len) len = throwLength(p);
+        len -= THROW.shorter;
+        V = throwSpeedFor(p, len);
+        vf = Math.sqrt(Math.max(0, V * V - u * u));
+        kind = KIND.thrownShorter;
+      }
+    }
+    // slid off it onto a knee
+    const vs = horseSpeedAt(p, v0, THROW.slow[0]);
+    const kind = Math.abs(v0) >= THROW.least ? KIND.thrownOff : KIND.thrownSlow;
+    for (let v = 0; v < FALL.slideOn.length && !TW.found && p.tries < THROW_TRIES; v++) {
+      for (let k = 0; k < THROW.slideOff.length && !TW.found; k++) {
+        if (tryThrow(p, terrain, h, side, 1, 0, 0, THROW.slideOff[k], vs + FALL.slideOn[v], kind)) break;
+      }
+    }
+  }
+  let W = TW.found ? TW : TW_FIRST.found ? TW_FIRST : null;
+  if (!W) {
+    // the last way left: of those slid off on either side, the one with the
+    // most room from trees and rocks
+    W = TW;
+    W.best = -Infinity;
+    for (let side = 0; side < 2; side++) {
+      h.fallDir = side ? -n0 : n0;
+      planHorseSlide(h, terrain, battle);
+      horseOf(p, h, terrain);
+      const vs = horseSpeedAt(p, v0, THROW.slow[0]);
+      for (let k = 0; k < THROW.slideOff.length; k++) {
+        p.tries++;
+        p.rise = THROW.rise;
+        shapeThrow(p, terrain, 1, h.fallDir, 0, 0, THROW.slideOff[k], vs);
+        let room = throwRoom(p, terrain, true);
+        if (Number.isNaN(room)) room = -1e9;
+        if (room > W.best + 1e-9) {
+          W.best = room;
+          W.side = side;
+          W.slow = 1;
+          W.vf = 0;
+          W.uo = THROW.slideOff[k];
+          W.vo = vs;
+          W.kind = KIND.thrownLast;
+          W.rise = p.rise;
+        }
+      }
+    }
+    W.found = 1;
+  }
+  // the way taken, the horse on its side for it
+  const fd = W.side ? -n0 : n0;
+  if ((h.fallDir || 1) !== fd) {
+    h.fallDir = fd;
+    planHorseSlide(h, terrain, battle);
+  }
+  horseOf(p, h, terrain);
+  p.rise = W === TW ? TW.rise : THROW.rise;
+  shapeThrow(p, terrain, W.slow, fd, W.vf, u, W.uo, W.vo);
+  p.kind = W.kind;
+  p.living = W === TW && W.kind !== KIND.thrownLast ? 1 : 0;
+  p.flip = fd !== drawn ? 1 : 0;
+  obs.length = 0;
+  dead.length = 0;
+  bodies.length = 0;
+  L.length = 0;
+  NEAR.own = null;
+  return p;
+}
+
+// A rider dead in his throw, tt s into it (Agent.die): his fall planned
+// (into `d`) as the rest of the throw's path to the end of its slide, where
+// he lies (no getting up), on his face, his head the way he slid (slid off:
+// to the side he went); its time from now. (A death on his hands and knees
+// or getting up is a fall on foot: Agent.die.)
+export function planThrownFall(d, p, tt) {
+  for (const k in p) d[k] = p[k];
+  d.on = true;
+  d.thrown = 1;
+  d.t0 = tt;
+  d.time = Math.max(p.te - tt, 0) + FALL.settle;
+  d.air = Math.max(p.tl - tt, 0.05);
+  d.back = 0;
+  d.head = p.slow ? Math.atan2(p.sx, p.sz) : Math.atan2(p.vx, p.vz);
+  return d;
 }

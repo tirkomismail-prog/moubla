@@ -144,6 +144,7 @@ const battle = {
   agents: [],
   looseHorses: [],
   deadHorses: [],
+  risen: [],
   props: {
     add(geo) {
       const h = new THREE.Object3D();

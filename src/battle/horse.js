@@ -9,6 +9,7 @@ import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { bytesOf, decodeLayers, lodMesh, ownSpaceSkeleton, partLook, poolBones, posed, shadowStandIn, simplified, surface, tiled } from './partmat.js';
 import { clamp, smoothstep, wrapAngle } from '../core/util.js';
+import { DEAD, slideAt, deadPitch } from './falls.js';
 
 let T = null;
 
@@ -258,6 +259,9 @@ const TAU = Math.PI * 2;
 // scratch
 const _q = new THREE.Quaternion();
 const _q2 = new THREE.Quaternion();
+// (a dead horse's neck dropped forward at most this far as it slides at
+// speed, rad: fall)
+const NECK_DROP = 0.6;
 const _v = new THREE.Vector3();
 const _t = new THREE.Vector3();
 
@@ -328,6 +332,11 @@ export class SkinnedHorse {
       this.chain.push([b, this.D[name], r.parent ? this.D[r.parent] : null, r]);
     }
     this.offset = new THREE.Vector3();
+    // dead: its bones' rotations and its body's bob as last shown alive
+    // (fall eases from them), whether it lies still (fall over)
+    this.fromD = null;
+    this.fromOffset = new THREE.Vector3();
+    this.lain = false;
     // for the rider: how far the seat moved from its rest height, the
     // pitch and roll of the back, the stirrups (model space)
     this.seatY = T.seat.y;
@@ -355,11 +364,12 @@ export class SkinnedHorse {
 
   // h: the horse's state (pos, yaw, speed, alive, fallT, fallDir)
   update(h, dt, battle) {
-    // (a dead horse is placed by fall())
+    // (a dead horse placed as it slides and falls every frame, its bones
+    // posed by the level of detail: place, fall)
     if (h.alive) {
       this.root.position.copy(h.pos);
       this.root.rotation.set(0, h.yaw, 0);
-    }
+    } else if (!this.lain) this.place(h, battle.terrain);
     // turning rate
     if (this.prevYaw === null) this.prevYaw = h.yaw;
     if (dt > 0) this.turn += (clamp(wrapAngle(h.yaw - this.prevYaw) / dt, -3, 3) - this.turn) * Math.min(1, dt * 6);
@@ -375,9 +385,9 @@ export class SkinnedHorse {
     dt = this.pending;
     this.pending = 0;
     if (h.alive) this.stride(h, dt, battle.terrain);
-    else if (this.fallen !== h.fallT) {
+    else if (!this.lain) {
       this.fall(h);
-      this.fallen = h.fallT;
+      this.lain = h.fallT >= 1 && h.deadT >= Math.max(h.slideT, DEAD.blend, Math.abs(h.speed0) > DEAD.pitchSpeed[0] ? DEAD.pitchAt[3] : 0);
     }
   }
 
@@ -530,19 +540,43 @@ export class SkinnedHorse {
 
   // ---- falling dead ------------------------------------------------------------------------
 
+  // Where a dead horse is (h: its slide, falls.js planHorseSlide; deadT,
+  // fallT: Battle.updateHorses): on along its way, rolled onto its side,
+  // up on the side of its barrel, not in the ground (falls.js horseFrame
+  // has it so).
+  place(h, terrain) {
+    const f = h.fallT || 0;
+    const e = f * f * (3 - 2 * f);
+    const w = slideAt(h.slideD, h.slideT, h.deadT);
+    const x = h.x0 + Math.sin(h.yaw) * w;
+    const z = h.z0 + Math.cos(h.yaw) * w;
+    this.root.rotation.set(0, h.yaw, 0);
+    this.root.rotateZ((h.fallDir || 1) * (Math.PI / 2) * e);
+    this.root.position.set(x, (terrain ? terrain.heightAt(x, z) : h.pos.y) + DEAD.up * e, z);
+  }
+
+  // A dead horse's bones as it falls: onto its side, its legs folding, its
+  // head dropping; eased from as they were last shown alive (fromD, taken at
+  // its first dead pose) over DEAD.blend s.
   fall(h) {
     const f = h.fallT || 0;
     const e = f * f * (3 - 2 * f);
     const D = this.D;
+    if (!this.fromD) {
+      this.fromD = {};
+      for (const name in D) this.fromD[name] = D[name].clone();
+      this.fromOffset.copy(this.offset);
+    }
     // onto its side, legs folding, the head dropping
-    this.root.rotation.set(0, h.yaw, 0);
-    this.root.rotateZ((h.fallDir || 1) * (Math.PI / 2) * e);
     this.offset.set(0, -0.1 * e, 0);
     D.root.identity();
     D.spine.identity();
-    // the neck bends down to the ground (the side it lies on) and back
+    // the neck bends down to the ground (the side it lies on) and back; at
+    // speed dropped forward as it slides first (falls.js deadPitch: NECK_DROP
+    // times its share)
     const down = -(h.fallDir || 1);
-    D.neck.setFromAxisAngle(Y, down * 0.45 * e).multiply(_q.setFromAxisAngle(X, -0.15 * e));
+    const drop = (NECK_DROP * deadPitch(h.speed0, h.deadT)) / DEAD.pitch;
+    D.neck.setFromAxisAngle(Y, down * 0.45 * e).multiply(_q.setFromAxisAngle(X, -0.15 * e + drop));
     D.head.copy(D.neck).multiply(_q.setFromAxisAngle(Y, down * 0.3 * e));
     D.ear_l.copy(D.head);
     D.ear_r.copy(D.head);
@@ -554,8 +588,11 @@ export class SkinnedHorse {
       D[`${leg}_2`].setFromAxisAngle(X, (front ? -0.3 : 0.1) * e);
       D[`${leg}_3`].setFromAxisAngle(X, (front ? 0.5 : -0.4) * e);
     }
+    const b = smoothstep(0, DEAD.blend, h.deadT);
+    if (b < 1) {
+      for (const name in D) D[name].slerpQuaternions(this.fromD[name], _q.copy(D[name]), b);
+      this.offset.lerpVectors(this.fromOffset, this.offset, b);
+    }
     this.apply();
-    // lying on the side of the barrel, not in the ground
-    this.root.position.set(h.pos.x, h.pos.y, h.pos.z).addScaledVector(Y, 0.34 * e);
   }
 }

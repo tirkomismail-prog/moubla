@@ -69,6 +69,11 @@ const PELVIS_DOWN = 0.25;
 // how long a fall is followed (s), how long a rider who lost his horse
 const FALL_WATCH = 1.5;
 const THROWN_WATCH = 1.3;
+// (a thrown rider once he is up, before step 5: separation watched this
+// long, s, as long as step 5 brings it back slowly at least; dead in his
+// throw, his root followed this much longer, s)
+const THROWN_SEP = 0.3;
+const THROWN_DEAD = 0.1;
 const DEATH_WATCH = 3;
 
 // ---- statistics --------------------------------------------------------------------------
@@ -682,6 +687,9 @@ async function meleeMode(game, show, ctx) {
     contactAt,
     simulatedSeconds: +fought.toFixed(1),
     ended,
+    // (horses killed under living riders: Agent.killHorse, each a dead horse
+    // lying; stage 4.6 step 5 changed what follows one)
+    horseDeaths: b.deadHorses.length,
     results,
     blows,
     drawn,
@@ -800,15 +808,43 @@ function fallWatch(b, track) {
   proto.killHorse = function (attacker) {
     if (this.battle !== b) return killHorse.call(this, attacker);
     const h = this.horse;
-    const e = { a: this, h, speed: h.speed, yaw: h.yaw, at: this.pos.clone(), hAt: h.pos.clone(), ...ctx(this), frames: [], diedAt: null };
+    // (stage 4.6 step 5: his root as last shown, at the end of the frame
+    // before; blows on him while he is thrown and whether they ended it)
+    const e = { a: this, h, speed: h.speed, yaw: h.yaw, at: this.pos.clone(), hAt: h.pos.clone(), ...ctx(this), frames: [], diedAt: null, pre: { root: this.rig.root.position.clone(), rootQ: this.rig.root.quaternion.clone(), at: rec.frameEnd }, blows: 0, blowsEnded: 0, helpless: null, upAt: null, sepMax: 0, sepSteps: 0 };
     rec.thrown.push(e);
     killHorse.call(this, attacker);
-    // (the 5 hit points of the fall can kill him at once)
+    const p = this.throwPlan;
+    if (p && p.thrown) e.plan = { kind: p.kind, tries: p.tries, living: p.living, flip: p.flip, slow: p.slow, ts: p.ts, tl: p.tl, te: p.te, lx: p.lx, lz: p.lz, ex: p.ex, ez: p.ez };
+    // (the 5 hit points of the fall could kill him at once: before step 5)
     if (!this.alive && e.diedAt == null) e.diedAt = 0;
+  };
+  const takeDamage = proto.takeDamage;
+  proto.takeDamage = function (amount, attacker, dtype, opts) {
+    const was = this.alive && this.battle === b && (this.action.s === 'thrown' || this.action.s === 'stun') ? rec.thrown.find((x) => x.a === this && x.diedAt == null && x.helpless == null) : null;
+    const r = takeDamage.call(this, amount, attacker, dtype, opts);
+    if (was) {
+      was.blows++;
+      if (this.alive && !this.busy()) was.blowsEnded++;
+    }
+    return r;
+  };
+  // (separation's move of a thrown rider in a step once he is up, while it
+  // comes back (Agent.sepOn; before step 5, THROWN_SEP s): the most)
+  const separate = b.separate;
+  b.separate = function () {
+    const up = rec.thrown.filter((x) => x.upAt != null && x.a.alive && (x.a.sepOn === undefined ? b.time - x.upAt <= THROWN_SEP : x.a.sepOn));
+    const was = up.map((x) => [x.a.pos.x, x.a.pos.z]);
+    separate.call(this);
+    up.forEach((x, i) => {
+      x.sepMax = Math.max(x.sepMax, Math.hypot(x.a.pos.x - was[i][0], x.a.pos.z - was[i][1]));
+      x.sepSteps++;
+    });
   };
   rec.restore = () => {
     proto.die = die;
     proto.killHorse = killHorse;
+    proto.takeDamage = takeDamage;
+    delete b.separate;
     for (const e of [...rec.saddle, ...rec.horseFalls]) if (e.unwatch) e.unwatch();
   };
   // after each (simulated) frame: the falls and the thrown riders followed
@@ -842,14 +878,65 @@ function fallWatch(b, track) {
     }
     for (const e of rec.thrown) {
       const t = b.time - e.t0;
-      if (t > THROWN_WATCH || !e.a.alive) continue;
-      const near = closest(limbsOf(e.a), horseParts(e.h));
+      if (e.a.alive && e.helpless == null && !e.a.busy()) {
+        e.helpless = t;
+        e.upAt = b.time;
+      }
+      // (dead in his throw: followed THROWN_DEAD s more, his root, for its
+      // jump as he dies)
+      const dead = e.diedAt != null && t <= e.diedAt + THROWN_DEAD;
+      if (t > THROWN_WATCH + THROWN_DEAD || (!e.a.alive && !dead)) continue;
+      // (the horse as drawn: dead, sliding and falling, horsePartsPosed)
+      const near = closest(limbsOf(e.a), e.h.rig ? horsePartsPosed(e.h) : horseParts(e.h));
       const pelvis = pelvisAt(e.a, new THREE.Vector3());
-      e.frames.push({ t, pos: e.a.pos.clone(), pelvis, gap: near.gap, near: `${near.of}/${near.to}`, pelvisH: pelvis.y - b.terrain.heightAt(pelvis.x, pelvis.z) });
+      e.frames.push({ t, alive: e.a.alive, pos: e.a.pos.clone(), pelvis, root: e.a.rig.root.position.clone(), rootQ: e.a.rig.root.quaternion.clone(), gap: near.gap, near: `${near.of}/${near.to}`, pelvisH: pelvis.y - b.terrain.heightAt(pelvis.x, pelvis.z) });
       poseNext(e.a);
     }
   };
   return rec;
+}
+
+// (stage 4.6 step 5) What a thrown rider's throw came to (`f` his frames
+// alive): how long he was helpless (s) and the blows on him then; the plan's
+// way; his path (pos, m) and how far to the side of the horse's way he is
+// as he lands and as he is up (m); his body's least gap to the dead horse as
+// drawn from his landing to 1.3 s (m); his pos off his pelvis from his
+// leaving the saddle until he gets up (m); separation's most in a step once
+// he is up (cm); the root's jump as he is thrown (his first frame against
+// the last shown, carried on at the horse's speed: cm); dead in his throw,
+// the root's step as he dies less the larger of those either side (cm).
+function thrownMore(e, f) {
+  const out = { helpless: e.helpless == null ? null : r3(e.helpless), blows: e.blows, blowsEnded: e.blowsEnded, sepMaxCm: e.upAt == null || !e.sepSteps ? null : cm(e.sepMax) };
+  const p = e.plan;
+  if (p) Object.assign(out, { kind: p.kind, tries: p.tries, living: p.living, flip: p.flip, slow: p.slow });
+  if (!f.length) return out;
+  const fx = Math.sin(e.yaw);
+  const fz = Math.cos(e.yaw);
+  const aside = (q) => Math.abs((q.x - e.hAt.x) * fz - (q.z - e.hAt.z) * fx);
+  let path = f[0].pos.distanceTo(e.at);
+  for (let i = 1; i < f.length; i++) path += f[i].pos.distanceTo(f[i - 1].pos);
+  out.pathM = r3(path);
+  const tl = p ? p.tl : 0.5;
+  const ts = p ? p.ts : 0.1;
+  const te = p ? p.te : 0.9;
+  const at = (tt) => f.reduce((x, y) => (Math.abs(y.t - tt) < Math.abs(x.t - tt) ? y : x));
+  out.asideLandM = r3(aside(at(tl).pos));
+  out.asideUpM = r3(aside(at(1.3).pos));
+  const land = f.filter((x) => x.t >= tl - 1e-9 && x.t <= 1.3 + 1e-9);
+  out.gapFromLand = land.length ? r3(Math.min(...land.map((x) => x.gap))) : null;
+  const mid = f.filter((x) => x.t >= ts - 1e-9 && x.t < te - 1e-9);
+  out.posOffPelvis = mid.length ? r3(Math.max(...mid.map((x) => Math.hypot(x.pelvis.x - x.pos.x, x.pelvis.z - x.pos.z)))) : null;
+  if (e.pre && f[0].root) {
+    const carried = e.pre.root.clone().add(new THREE.Vector3(fx, 0, fz).multiplyScalar(e.speed * (e.t0 - e.pre.at)));
+    out.throwRootJumpCm = cm(Math.max(0, f[0].root.distanceTo(carried) - e.speed * Math.max(0, f[0].t)));
+  }
+  const all = e.frames;
+  const d = all.findIndex((x) => x.alive === false);
+  if (d >= 2 && d + 1 < all.length) {
+    const step = (i) => all[i].root.distanceTo(all[i - 1].root);
+    out.deathRootStepCm = cm(Math.max(0, step(d) - Math.max(step(d - 1), step(d + 1))));
+  }
+  return out;
 }
 
 // What the watched falls came to
@@ -928,13 +1015,14 @@ function fallSummary(rec, until) {
     return out;
   });
   const thrown = rec.thrown.map((e) => {
-    const f = e.frames;
+    const f = e.frames.filter((x) => x.alive !== false);
     const out = { forced: e.forced, speed: r3(e.speed), every: e.every, diedAt: e.diedAt == null ? null : r3(e.diedAt), watched: r3(until - e.t0) };
-    // where he lands (the first frame his pelvis is down; on his feet at
-    // once: the first frame) against where the horse was at its death, along
-    // its way and across, in its frame then
+    Object.assign(out, thrownMore(e, f));
+    // where he lands (the first frame his pelvis is down, thrown: from his
+    // plan's landing on; on his feet at once: the first frame) against where
+    // the horse was at its death, along its way and across, in its frame then
     if (f.length) {
-      const k = f.findIndex((x) => x.pelvisH < PELVIS_DOWN);
+      const k = e.plan ? f.findIndex((x) => x.t >= e.plan.tl - 1e-9) : f.findIndex((x) => x.pelvisH < PELVIS_DOWN);
       const land = f[Math.max(0, k)];
       const dx = land.pelvis.x - e.hAt.x;
       const dz = land.pelvis.z - e.hAt.z;
@@ -988,6 +1076,25 @@ function fallSummary(rec, until) {
       gapMin: stats(thrown.map((x) => x.gapMin)),
       pelvisHFirst: stats(thrown.map((x) => x.pelvisHFirst)),
       speed: stats(thrown.map((x) => x.speed)),
+      // (stage 4.6 step 5: the throw, falls.js planThrow)
+      helpless: stats(thrown.map((x) => x.helpless)),
+      helpless13: thrown.filter((x) => x.helpless != null && Math.abs(x.helpless - 1.3) <= 0.03).length,
+      blows: thrown.reduce((n, x) => n + x.blows, 0),
+      blowsEnded: thrown.reduce((n, x) => n + x.blowsEnded, 0),
+      pathM: stats(thrown.map((x) => x.pathM)),
+      asideLandM: stats(thrown.map((x) => x.asideLandM)),
+      asideUpM: stats(thrown.map((x) => x.asideUpM)),
+      gapFromLand: stats(thrown.map((x) => x.gapFromLand)),
+      gapFromLandUnder30cm: thrown.filter((x) => x.gapFromLand != null && x.gapFromLand < 0.3).length,
+      // (the least of each: to the side as he lands, off his dead horse)
+      asideLandMin: thrown.reduce((m, x) => (x.asideLandM == null ? m : m == null ? x.asideLandM : Math.min(m, x.asideLandM)), null),
+      gapFromLandMin: thrown.reduce((m, x) => (x.gapFromLand == null ? m : m == null ? x.gapFromLand : Math.min(m, x.gapFromLand)), null),
+      posOffPelvis: stats(thrown.map((x) => x.posOffPelvis)),
+      sepMaxCm: stats(thrown.map((x) => x.sepMaxCm)),
+      throwRootJumpCm: stats(thrown.map((x) => x.throwRootJumpCm)),
+      deathRootStepCm: stats(thrown.map((x) => x.deathRootStepCm)),
+      kinds: thrown.reduce((m, x) => (x.kind != null && (m[x.kind] = (m[x.kind] || 0) + 1), m), {}),
+      living0: thrown.filter((x) => x.living === 0).length,
     },
     // (stage 4.6 step 4: the falls from the saddle against their plans,
     // falls.js; those of the 5 hit points a horse's death took apart)
@@ -1191,6 +1298,7 @@ async function fallsMode(game, show, ctx) {
       `Стрибок кореня на початку падіння: p50 ${f.rootJumpCm.p50} см (униз ${f.rootJumpDownCm.p50}, убік ${f.rootJumpSideCm.p50}; у мить смерті проти сідла ${f.rootJumpAtDeathCm.p50}), поворот ${num(f.rootTurnDeg.p50)}°`,
       `Таз: швидкість у першому кадрі p50 ${num(f.pelvisV0.p50)} м/с, на землі через ${num(f.pelvisDownAt.p50, 2)} с; тіло торкається коня, що біжить, у ${f.horseTouched} з ${traced.saddleDeaths}`,
       `Скинутий: приземляється поперек коня p50 ${traced.thrown.acrossCm.p50} см, тіло від мертвого коня p50 ${cm(traced.thrown.landGap.p50)} см (щонайменше 30 см — ${traced.thrown.landedOver30cm} з ${traced.horseDeaths})`,
+      `Скинутий (крок 5): безпорадний p50 ${traced.thrown.helpless.p50} с (рівно 1,3 — ${traced.thrown.helpless13}), ударів по ньому ${traced.thrown.blows}, обірвали ${traced.thrown.blowsEnded}; шлях макс ${traced.thrown.pathM.max} м, убік мін ${traced.thrown.asideLandMin} м; від мертвого коня мін ${traced.thrown.gapFromLandMin} м (ближче 0,3 — ${traced.thrown.gapFromLandUnder30cm}); розштовхування макс ${traced.thrown.sepMaxCm.max} см за крок`,
       camera ? `Камера гравця, коли гине кінь (60 Гц): точка, за якою вона йде, за кадр — висота до ${cm(camera.maxPivotStep)} см, швидкість до ${num(camera.maxSpeedStep)} м/с; відстань ${num(camera.distFrom)} → ${num(camera.distTo)} м за ${num(camera.distChangeS, 2)} с` : 'Камера гравця: гравець не верхи',
     ],
   };
@@ -2284,6 +2392,7 @@ async function balanceMode(game, show, ctx) {
       killsPerMinFight: firstKill == null ? null : r3(kills / Math.max(1e-3, (duration - firstKill) / 60)),
       winner: decidedAt == null ? null : alive[0] > 0 ? 0 : 1,
       alive,
+      horseDeaths: b.deadHorses.length,
       checks: sum.checks,
       ...sum.shares,
       defence: sum.defence,

@@ -90,6 +90,18 @@ function slotTarget(battle, a) {
 
 export function aiControl(battle, a, dt) {
   const ai = a.ai;
+  // thrown off his dying horse (Agent.killHorse): he does nothing till he is
+  // up (no thought, no defence, no aim: none of their random numbers), his
+  // next blow's wait running down
+  if (a.action.s === 'thrown') {
+    a.move.x = 0;
+    a.move.z = 0;
+    a.move.walk = false;
+    a.ride.throttle = 0;
+    a.ride.turn = 0;
+    if (ai.attackCd > 0) ai.attackCd -= dt;
+    return;
+  }
   if (battle.time >= ai.nextThink) aiThink(battle, a);
   if (ai.attackCd > 0) ai.attackCd -= dt;
   const t = ai.target && ai.target.alive ? ai.target : null;
