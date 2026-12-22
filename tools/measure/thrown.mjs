@@ -73,7 +73,27 @@
 // the men's, how he lies), and of all of them: equal for two trees whose
 // simulation is the same, whatever their poses.
 //
-//   node tools/measure/thrown.mjs [--low] [--out FILE] [--seed N] [--root DIR] [--only i,j]
+// --kgrid (step 5 part 3): in place of these, a blow killing him every 0.05
+// s from te to the end of his throw (and before te, a step before it, at it,
+// in the throw's last step, a step after it, up again) by a man from eight
+// sides about the throw's heading or an arrow, flat and on a 13° slope, at
+// 12, 6 and 3 m/s; and turned off a tree, a dead horse, bodies or a ring of
+// trees ahead of where he gets up. Its gauges a death (out.k, out.kb; by
+// phase in summary.k: before te, from te on, up again): on his back or face
+// as the simulation has it and as drawn, his head's way against the
+// throw's heading (fallHeading's turn), his head's rise and his trunk's
+// pitch up after his death, through upright, over his head, his trunk's
+// turn about the upright beyond that turn, the root's jump, kink and turn
+// at death (and the living throw's own kink) and the drawn pelvis' (the
+// realistic pelvis bone, the procedural hips), bones' rate, dead feet and
+// knees, points under the ground, the lying rules; the drawn hips' pitch
+// up, the pelvis' rise, the skull's, neck's, chest's and pelvis' break of
+// speed at death (and the living's before), how soon the pelvis and head go
+// down, how far the pelvis and the skull come back up over their lowest
+// since he died. --hz N (steps of 1/N s) and --pace N (his body posed every Nth step)
+// for the same at other frame rates and levels of detail of poses.
+//
+//   node tools/measure/thrown.mjs [--low] [--out FILE] [--seed N] [--root DIR] [--only i,j] [--grid | --kgrid] [--hz N] [--pace N]
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -269,6 +289,50 @@ if (process.argv.includes('--grid')) {
   }
 }
 
+// (--kgrid, step 5 part 3: a blow killing him every 0.05 s from te to the
+// end of the throw and some before and after, by killers from eight sides
+// about the throw's heading (0 in front, 90 his left, 180 behind) and an
+// arrow from 20 m front-left; flat and 13 degree slope; 12, 6 and 3 m/s
+// (slid off); and turned by what lies ahead of where he gets up: a tree, a
+// dead horse, bodies, a ring of trees with room only behind him. A blow
+// `at` s lands in the step that begins at - 1/60 s into the throw (before
+// that step moves it on): at 0.9 he dies a step before te (planThrownFall),
+// at 0.9 + 1/60 at te exactly, at 1.3 in the throw's last step, at 1.3 +
+// 1/60 up, a man on foot again)
+const KILLERS = [0, 45, 90, 135, 180, 225, 270, 315, 'arrow'];
+const KTIMES = [0.3, 0.6, 0.85, 0.9, 0.9 + 1 / 60, 0.92, 0.97, 1.02, 1.07, 1.12, 1.17, 1.22, 1.27, 1.3, 1.3 + 1 / 60, 1.4];
+if (process.argv.includes('--kgrid')) {
+  cases.length = 0;
+  let kn = 0;
+  const only = arg('ktimes') ? arg('ktimes').split(',').map(Number) : KTIMES;
+  for (const kind of ['flat', 'slope']) {
+    for (const v of [12, 6, 3]) {
+      for (const side of KILLERS) {
+        for (const at of KTIMES) {
+          const c = base(kn++, 'kgrid', kind, v);
+          if (!only.some((x) => Math.abs(x - at) < 1e-6)) continue;
+          c.blows.push({ at, dmg: 1000, arrow: side === 'arrow' });
+          c.killer = side;
+          cases.push(c);
+        }
+      }
+    }
+  }
+  for (const v of [12, 3]) {
+    for (const side of [0, 180]) {
+      for (const at of [0.92, 1.07, 1.27]) {
+        for (const ahead of ['tree', 'horse', 'bodies', 'treeBodies', 'ring']) {
+          const c = base(kn++, 'kturn', 'flat', v);
+          c.blows.push({ at, dmg: 1000 });
+          c.killer = side;
+          c.ahead = ahead;
+          cases.push(c);
+        }
+      }
+    }
+  }
+}
+
 function setGround(c) {
   if (c.kind === 'slope') {
     const g = Math.tan((13 * Math.PI) / 180);
@@ -296,13 +360,17 @@ function turners(a) {
   const r = a.rig;
   return [r.torso, r.neck, r.legL, r.legR, r.armL, r.armR];
 }
-function poseAll(a) {
+function poseAll(a, dt = DT) {
   if (a.body) a.body.frameNo = 0;
-  a.animate(DT);
+  a.animate(dt);
   a.rig.root.updateMatrixWorld(true);
 }
-const DT = 1 / 60;
-const FRAMES = 132;
+// (--hz N: steps of 1/N s, 60 by default; --pace N: his body posed (and
+// measured) every Nth step of his throw, on by the time since: as a battle
+// poses those far off, Battle.animateAgents)
+const DT = 1 / (Number(arg('hz')) || 60);
+const FRAMES = Math.round(2.2 / DT);
+const PACE = Number(arg('pace')) || 1;
 const mean = (xs) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null);
 const r3 = (x) => (x == null || !Number.isFinite(x) ? x ?? null : +x.toFixed(3));
 // (the way a horse's root points about the upright: its forward along the
@@ -368,6 +436,7 @@ function bodyPoints(a, fr) {
     fr.wrist = [fr.hand_l, fr.hand_r];
     fr.ankle = [fr.foot_l, fr.foot_r];
     fr.knuck = [at('middle_01_l'), at('middle_01_r')];
+    fr.hipUp = at('spine_01').sub(fr.pelvis).normalize();
     if (!headAxes) {
       const inv = a.body.t.headRestQ.clone().invert();
       headAxes = { f: new THREE.Vector3(0, 0, 1).applyQuaternion(inv), u: new THREE.Vector3(0, 1, 0).applyQuaternion(inv) };
@@ -375,6 +444,9 @@ function bodyPoints(a, fr) {
     HM.multiplyMatrices(a.body.object.matrixWorld, a.body.bones.head.matrixWorld).decompose(HV, HQ, HS);
     fr.headF = headAxes.f.clone().applyQuaternion(HQ);
     fr.headU = headAxes.u.clone().applyQuaternion(HQ);
+    // (the pelvis bone's turn in the world as drawn)
+    HM.multiplyMatrices(a.body.object.matrixWorld, a.body.bones.pelvis.matrixWorld).decompose(HV, HQ, HS);
+    fr.pq = HQ.clone();
   } else {
     const r = a.rig;
     const w = (o, p) => (p ? p.clone().applyMatrix4(o.matrixWorld) : v3().setFromMatrixPosition(o.matrixWorld));
@@ -385,6 +457,8 @@ function bodyPoints(a, fr) {
     fr.hip = [w(r.legL), w(r.legR)];
     fr.knee = [w(r.legL, LOW_LEG[0]), w(r.legR, LOW_LEG[0])];
     fr.elbow = null;
+    fr.hipUp = v3().set(0, 1, 0).applyQuaternion(r.hips.getWorldQuaternion(HQ));
+    fr.pq = HQ.clone();
     fr.wrist = [fr.hand_l, fr.hand_r];
     fr.ankle = [fr.foot_l, fr.foot_r];
   }
@@ -445,6 +519,113 @@ const unwrap = (xs) => {
   }
   return u;
 };
+
+// The part-3 gauges of a death (out.k): what the simulation has (on his
+// back or face, the way his head goes against the throw's heading, where
+// his pelvis lies from where he died), the drawn body as it lies (its
+// trunk's roll: 0 face down, 180 on the back; the way its head goes), its
+// trunk's pitch in the plane of its lean as he died (signed: down forward
+// is up to 90) and its heading's travel about the upright.
+const ANG = (x) => Math.atan2(Math.sin(x), Math.cos(x));
+const DEG = 180 / Math.PI;
+function partThree(a, c, tp, frames, out) {
+  const d = frames.findIndex((f) => !f.alive);
+  if (d < 1 || !tp) return;
+  const ref = frames[d - 1];
+  const last = frames[frames.length - 1];
+  const fwd = Math.atan2(tp.fx, tp.fz);
+  const K = {};
+  out.k = K;
+  K.side = c.killer ?? null;
+  K.ahead = c.ahead ?? null;
+  K.tt = c.diedTT != null ? r3(c.diedTT) : null;
+  // (by the moment of his throw the blow found him in: before te, from te
+  // while still thrown, or up again; as Agent.die tells them)
+  const tt = c.diedTT ?? ref.t;
+  K.phase = c.diedOn === false || tt >= 1.3 - 1e-9 ? 'after' : tt < tp.te ? 'before' : 'rise';
+  K.slow = tp.slow;
+  K.simBack = a.fallDir > 0;
+  K.variant = a.lie ? a.lie.variant : null;
+  K.simHeadDeg = a.lie ? r3(ANG(Math.atan2(a.lie.dx, a.lie.dz) - fwd) * DEG) : null;
+  K.fallTime = r3(a.fallTime);
+  K.planned = !!(a.fallPlan && a.fallPlan.kind && a.fallPlan.thrown);
+  if (a.lie && c.diedPos) {
+    const gx = a.lie.g.x - c.diedPos[0];
+    const gz = a.lie.g.z - c.diedPos[1];
+    K.lieAlongM = r3(gx * tp.fx + gz * tp.fz);
+    K.lieAcrossM = r3(gx * tp.fz - gz * tp.fx);
+  }
+  const up = (f) => f.neck.clone().sub(mid(f, 'hip')).normalize();
+  const T1 = trunkOf(last);
+  K.drawnRoll = T1.roll == null ? null : r3(T1.roll);
+  K.drawnBack = T1.roll != null && Math.abs(T1.roll) > 90;
+  const u1 = up(last);
+  K.drawnHeadDeg = r3(ANG(Math.atan2(u1.x, u1.z) - fwd) * DEG);
+  // (the plane of his lean as he died: his trunk's up over the level, or
+  // the throw's heading if he was near upright)
+  const u0 = up(ref);
+  let lx = u0.x;
+  let lz = u0.z;
+  const lh = Math.hypot(lx, lz);
+  if (lh < Math.sin(10 / DEG)) {
+    lx = tp.fx;
+    lz = tp.fz;
+  } else {
+    lx /= lh;
+    lz /= lh;
+  }
+  const th = (u) => Math.atan2(u.x * lx + u.z * lz, u.y) * DEG;
+  const elevOf = (u) => Math.asin(Math.max(-1, Math.min(1, u.y))) * DEG;
+  const th0 = th(u0);
+  let thMin = th0;
+  let elevMax = elevOf(u0);
+  let elevMin = elevOf(u0);
+  // (the way his body heads about the upright: his trunk's up as it lies
+  // (whatever its roll), its front as it stands, between as it tips)
+  const headingOf = (f) => {
+    const T = trunkOf(f);
+    const w = Math.abs(T.up.y);
+    const v = T.up.clone().multiplyScalar(1 - w).addScaledVector(T.front, w);
+    return Math.atan2(v.x, v.z);
+  };
+  // (and the way his trunk's length points over the level while it is not
+  // near upright: its turn about the upright, frame by frame, all of it and
+  // net, from the first such frame dead; his roll about his length does not
+  // turn it)
+  let hPrev = null;
+  let h0 = null;
+  let travel = 0;
+  for (let j = d - 1; j < frames.length; j++) {
+    const u = up(frames[j]);
+    if (j >= d) {
+      thMin = Math.min(thMin, th(u));
+      elevMax = Math.max(elevMax, elevOf(u));
+      elevMin = Math.min(elevMin, elevOf(u));
+    }
+    if (Math.abs(u.y) > 0.7) continue;
+    const h = Math.atan2(u.x, u.z);
+    if (hPrev != null) travel += Math.abs(ANG(h - hPrev));
+    else h0 = h;
+    hPrev = h;
+  }
+  if (h0 == null) {
+    h0 = 0;
+    hPrev = 0;
+  }
+  K.pitch0Deg = r3(th0);
+  K.pitchUpSignedDeg = r3(th0 - thMin);
+  K.elev0Deg = r3(elevOf(u0));
+  K.elevMaxDeg = r3(elevMax);
+  K.elevMinDeg = r3(elevMin);
+  K.passVert = thMin < -5 && elevMax > 80;
+  K.overHead = elevMin < -40;
+  K.yawTravelDeg = r3(travel * DEG);
+  // (the living throw's own root second difference in its last frames)
+  let ak = 0;
+  for (let j = Math.max(2, d - 4); j < d; j++) ak = Math.max(ak, frames[j].root.distanceTo(frames[j - 1].root.clone().multiplyScalar(2).sub(frames[j - 2].root)));
+  K.aliveKinkCm = r3(ak * 100);
+  K.yawNetDeg = r3(ANG(hPrev - h0) * DEG);
+}
 
 // The part-2 gauges of a case (out.x): the body dead in his throw (its
 // feet over the ground and over his pelvis against as they were as he died,
@@ -891,6 +1072,44 @@ function runCase(c) {
   a.killHorse(k);
   const killUs = (performance.now() - t0) * 1000;
   const tp = STEP5 && a.throwPlan && a.throwPlan.thrown ? { ...a.throwPlan } : null;
+  if (c.ahead && tp) {
+    const rx = tp.ex + tp.gx * tp.rise;
+    const rz = tp.ez + tp.gz * tp.rise;
+    const ax = tp.fx;
+    const az = tp.fz;
+    const bx = az;
+    const bz = -ax;
+    if (c.ahead === 'tree' || c.ahead === 'treeBodies') {
+      c.obstacles.push({ x: rx + ax * 1.0, z: rz + az * 1.0, r: 0.3 });
+      terrain.obstacles = c.obstacles;
+      battle.buildObstacleGrid();
+    }
+    if (c.ahead === 'ring') {
+      // (trunks all round where he gets up but behind him: room only that way)
+      for (let d = -110; d <= 110; d += 20) {
+        const r = (d * Math.PI) / 180;
+        const dx = Math.cos(r) * ax + Math.sin(r) * bx;
+        const dz = Math.cos(r) * az + Math.sin(r) * bz;
+        c.obstacles.push({ x: rx + dx * 1.3, z: rz + dz * 1.3, r: 0.25 });
+      }
+      terrain.obstacles = c.obstacles;
+      battle.buildObstacleGrid();
+    }
+    if (c.ahead === 'horse') battle.deadHorses.push({ pos: { x: rx + ax * 1.2, y: 0, z: rz + az * 1.2 }, yaw: Math.atan2(bx, bz), fallDir: 1, deadT: 10, fallT: 1, rig: { skinned: false, body: null }, fake: true });
+    if (c.ahead === 'bodies' || c.ahead === 'treeBodies') {
+      for (const along of [0.8, 1.4]) {
+        const pts = new Float64Array(2 * 12);
+        for (let j = 0; j < 12; j++) {
+          const w = -1 + (2 * j) / 11;
+          pts[2 * j] = rx + ax * along + bx * w;
+          pts[2 * j + 1] = rz + az * along + bz * w;
+        }
+        const lx0 = rx + ax * along;
+        const lz0 = rz + az * along;
+        battle.corpses.push({ lieAt: pts, disposed: false, lieX: () => lx0, lieZ: () => lz0, fake: true });
+      }
+    }
+  }
   const out = { i: c.i, group: c.group, kind: c.kind, v: r3(c.v), killUs: +killUs.toFixed(1), rideClean };
   if (tp) {
     out.plan = { kind: tp.kind, tries: tp.tries, slow: tp.slow, living: tp.living, flip: tp.flip, ts: r3(tp.ts), air: r3(tp.tl - tp.ts), roll: r3(tp.te - tp.tl), rise: r3(1.3 - tp.te), sum: tp.ts + (tp.tl - tp.ts) + (tp.te - tp.tl) + (1.3 - tp.te), slideM: r3(Math.hypot(tp.ex - tp.lx, tp.ez - tp.lz)), vf: r3(tp.vf), u: r3(tp.u), vy: r3(tp.vy), hd: r3(tp.hd), ht: r3(tp.ht), n: tp.n };
@@ -936,6 +1155,17 @@ function runCase(c) {
       if (!b.done && t + DT >= b.at - 1e-9 && a.alive) {
         b.done = true;
         const was = a.action.s;
+        if (c.killer != null && tp) {
+          const ang = c.killer === 'arrow' ? Math.PI / 4 : (c.killer * Math.PI) / 180;
+          const dist = c.killer === 'arrow' ? 20 : 1.2;
+          const dx = Math.cos(ang) * tp.fx + Math.sin(ang) * tp.fz;
+          const dz = Math.cos(ang) * tp.fz - Math.sin(ang) * tp.fx;
+          k.pos.set(a.pos.x + dx * dist, 0, a.pos.z + dz * dist);
+          k.pos.y = ground.f(k.pos.x, k.pos.z);
+          c.diedTT = a.throwPlan ? a.throwPlan.now : null;
+          c.diedOn = a.throwPlan ? a.throwPlan.on : null;
+          c.diedPos = [a.pos.x, a.pos.z];
+        }
         a.takeDamage(b.dmg, k, b.arrow ? 'pierce' : 'cut', b.arrow ? {} : { push: [lx * 1.1, lz * 1.1] });
         if (a.alive && was === 'thrown' && a.action.s !== 'thrown') blowsShortened = true;
         if (a.alive && !STEP5 && a.action.s === 'stun') blowsShortened = true;
@@ -959,8 +1189,9 @@ function runCase(c) {
     for (const m of men) sim += `,${m.pos.x},${m.pos.z}`;
     if (a.alive && busyUntil == null && !a.busy()) busyUntil = t;
     if (!a.alive && diedAt == null) diedAt = t;
+    if ((f + 1) % PACE) continue;
     const p0 = performance.now();
-    poseAll(a);
+    poseAll(a, DT * PACE);
     if (a.alive || !a.settled) {
       poseUs += (performance.now() - p0) * 1000;
       poseN++;
@@ -1192,6 +1423,13 @@ function runCase(c) {
       out.deathRootSpinDeg = r3((f2.q.angleTo(f1.q) * 180) / Math.PI);
       out.deathRootKinkCm = r3(f2.root.distanceTo(f1.root.clone().multiplyScalar(2).sub(f0.root)) * 100);
       out.deathRootKinkDeg = r3((Math.abs(f2.q.angleTo(f1.q) - f1.q.angleTo(f0.q)) * 180) / Math.PI);
+      if (f3) out.deathRootKinkNextCm = r3(f3.root.distanceTo(f2.root.clone().multiplyScalar(2).sub(f1.root)) * 100);
+      // (the same of the body as drawn: its pelvis, and its turn)
+      if (f3) out.deathPelvisJumpCm = r3(f2.pelvis.clone().sub(f3.pelvis).add(f2.pelvis).distanceTo(f1.pelvis) * 100);
+      out.deathPelvisKinkCm = r3(f2.pelvis.distanceTo(f1.pelvis.clone().multiplyScalar(2).sub(f0.pelvis)) * 100);
+      if (f3) out.deathPelvisKinkNextCm = r3(f3.pelvis.distanceTo(f2.pelvis.clone().multiplyScalar(2).sub(f1.pelvis)) * 100);
+      const spunP = f1.pq.clone().multiply(f0.pq.clone().invert()).multiply(f1.pq);
+      out.deathPelvisTurnDeg = r3((f2.pq.angleTo(spunP) * 180) / Math.PI);
     }
   }
   if (!a.alive) {
@@ -1340,6 +1578,8 @@ function runCase(c) {
     out.horseHeadDropM = r3(Math.max(...frames.filter((x) => x.t <= 0.6 + 1e-9).map((x) => frames[0].horseHead - x.horseHead)));
   }
   partTwo(a, c, tp, frames, out, h, place, deadTurn);
+  partThree(a, c, tp, frames, out);
+  partThreeBody(a, c, tp, frames, out);
   if (!a.alive) sim += `;${planVals(a.fallPlan)};${a.fallTime};${a.lieAt ? Array.from(a.lieAt).join(',') : ''}`;
   if (h.slideTurn) sim += `;T${h.slideTurn}`;
   let hash = 0x811c9dc5;
@@ -1485,7 +1725,189 @@ const summary = {
   killUs: spread(vals('killUs')),
   poseUs: spread(vals('poseUs')),
   x: partTwoSummary(),
+  k: partThreeSummary(),
 };
+
+
+// The drawn body about his death (out.kb, deaths in a throw): the hips'
+// own pitch up after it (in the plane of the throw's heading, degrees: his
+// pelvis' up, hips to spine_01 (the procedural hips' up); and the rig's
+// root's, which carries on unseen), the thighs' swing (degrees, 0.5 s), the
+// second difference of the skull, the neck, the chest and the pelvis (cm;
+// the most over the first 8 frames dead, and the living's over the 6
+// before), the pelvis' rise over its height as he died (cm), and how long
+// until the pelvis is 5 cm lower and the skull 10 cm (s).
+function partThreeBody(a, c, tp, frames, out) {
+  const d = frames.findIndex((f) => !f.alive);
+  if (d < 2 || !tp || !out.k) return;
+  const R = {};
+  out.kb = R;
+  const ref = frames[d - 1];
+  const fx = tp.fx;
+  const fz = tp.fz;
+  const pitchOf = (u) => (Math.atan2(u.x * fx + u.z * fz, u.y) * 180) / Math.PI;
+  const rootUp = (f) => new THREE.Vector3(0, 1, 0).applyQuaternion(f.q);
+  let hipUp = -Infinity;
+  let rootUpMost = -Infinity;
+  const h0 = pitchOf(ref.hipUp);
+  const r0 = pitchOf(rootUp(ref));
+  for (let j = d; j < frames.length; j++) {
+    hipUp = Math.max(hipUp, h0 - pitchOf(frames[j].hipUp));
+    rootUpMost = Math.max(rootUpMost, r0 - pitchOf(rootUp(frames[j])));
+  }
+  R.hipPitchUpDeg = r3(hipUp);
+  R.rootPitchUpDeg = r3(rootUpMost);
+  const thigh = (f, i) => {
+    const v = f.knee[i].clone().sub(f.hip[i]).normalize();
+    return (Math.atan2(v.x * fx + v.z * fz, -v.y) * 180) / Math.PI;
+  };
+  let th = 0;
+  for (let i = 0; i < 2; i++) {
+    const t0 = thigh(ref, i);
+    for (let j = d; j < frames.length && frames[j].t <= ref.t + 0.5 + 1e-9; j++) th = Math.max(th, Math.abs(thigh(frames[j], i) - t0));
+  }
+  R.thighSwingDeg = r3(th);
+  const k2 = (key, j) => frames[j][key].distanceTo(frames[j - 1][key].clone().multiplyScalar(2).sub(frames[j - 2][key])) * 100;
+  for (const key of ['skull', 'neck', 'chest', 'pelvis']) {
+    let m = 0;
+    for (let j = d; j < Math.min(frames.length, d + 8); j++) m = Math.max(m, k2(key, j));
+    R[`${key}KinkCm`] = r3(m);
+    let la = 0;
+    for (let j = Math.max(2, d - 6); j < d; j++) la = Math.max(la, k2(key, j));
+    R[`${key}AliveKinkCm`] = r3(la);
+  }
+  const y0 = gy(ref.pelvis);
+  const j5 = frames.findIndex((f, j) => j >= d && gy(f.pelvis) < y0 - 0.05);
+  R.pelvisDrop5S = j5 < 0 ? null : r3(frames[j5].t - ref.t);
+  let pr = -Infinity;
+  for (let j = d; j < frames.length; j++) pr = Math.max(pr, gy(frames[j].pelvis) - y0);
+  R.pelvisRiseCm = r3(pr * 100);
+  const s0 = gy(ref.skull);
+  const j10 = frames.findIndex((f, j) => j >= d && gy(f.skull) < s0 - 0.1);
+  R.headDrop10S = j10 < 0 ? null : r3(frames[j10].t - ref.t);
+  // (his knees (their joints' middles) at their lowest over the ground dead,
+  // cm)
+  let kl = Infinity;
+  for (let j = d; j < frames.length; j++) for (let i = 0; i < 2; i++) kl = Math.min(kl, gy(frames[j].knee[i]));
+  R.kneeLowCm = r3(kl * 100);
+  // (the pelvis' and skull's rise over their lowest since he died: down
+  // through where they lie and back up, cm)
+  for (const key of ['pelvis', 'skull']) {
+    let lo = Infinity;
+    let rb = 0;
+    for (let j = d; j < frames.length; j++) {
+      const y = gy(frames[j][key]);
+      lo = Math.min(lo, y);
+      rb = Math.max(rb, y - lo);
+    }
+    R[`${key}ReboundCm`] = r3(rb * 100);
+  }
+}
+
+// (the part-3 gauges: deaths by phase (before te, from te to the end of
+// the throw, after it), how many miss each target, the most)
+function partThreeSummary() {
+  const xs = ok.filter((r) => r.k);
+  const by = {};
+  for (const ph of ['before', 'rise', 'after']) {
+    const rs = xs.filter((r) => r.k.phase === ph);
+    if (!rs.length) continue;
+    const mx = (f) => {
+      const v = rs.map(f).filter((x) => x != null && Number.isFinite(x));
+      return v.length ? r3(Math.max(...v)) : null;
+    };
+    const mn = (f) => {
+      const v = rs.map(f).filter((x) => x != null && Number.isFinite(x));
+      return v.length ? r3(Math.min(...v)) : null;
+    };
+    const n = (f) => rs.filter(f).length;
+    const med = (v) => {
+      const w = v.filter((x) => x != null && Number.isFinite(x)).sort((p, q) => p - q);
+      return w.length ? r3(w[Math.floor(w.length / 2)]) : null;
+    };
+    by[ph] = {
+      n: rs.length,
+      simBack: n((r) => r.k.simBack),
+      drawnBack: n((r) => r.k.drawnBack),
+      simHeadAbsMaxDeg: mx((r) => Math.abs(r.k.simHeadDeg)),
+      simHeadOff10: n((r) => Math.abs(r.k.simHeadDeg) > 10),
+      drawnVsSimMaxDeg: mx((r) => Math.abs(ANG((r.k.drawnHeadDeg - r.k.simHeadDeg) / DEG) * DEG)),
+      lieAlongM: [mn((r) => r.k.lieAlongM), mx((r) => r.k.lieAlongM)],
+      lieAcrossAbsMaxM: mx((r) => Math.abs(r.k.lieAcrossM)),
+      headRiseMaxCm: mx((r) => r.x && r.x.deadHeadRiseCm),
+      headRiseOver3: n((r) => r.x && r.x.deadHeadRiseCm > 3),
+      pitchUpMaxDeg: mx((r) => r.x && r.x.deadPitchUpDeg),
+      pitchUpOver5: n((r) => r.x && r.x.deadPitchUpDeg > 5),
+      pitchUpSignedMaxDeg: mx((r) => r.k.pitchUpSignedDeg),
+      passVert: n((r) => r.k.passVert),
+      overHead: n((r) => r.k.overHead),
+      spinMaxDeg: mx((r) => r.k.yawTravelDeg - Math.abs(r.k.yawNetDeg)),
+      yawTravelOverTurn: mx((r) => r.k.yawTravelDeg - Math.abs(r.k.simHeadDeg)),
+      yawNetVsSimMaxDeg: mx((r) => Math.abs(ANG((r.k.yawNetDeg - r.k.simHeadDeg) / DEG) * DEG)),
+      yawOverTurn10: n((r) => r.k.yawTravelDeg - Math.abs(r.k.simHeadDeg) > 10),
+      turnOver90: n((r) => Math.abs(r.k.simHeadDeg) > 90 + 1e-6),
+      hipPitchUpMaxDeg: mx((r) => r.kb && r.kb.hipPitchUpDeg),
+      hipPitchUpOver5: n((r) => r.kb && r.kb.hipPitchUpDeg > 5),
+      rootFramePitchUpMaxDeg: mx((r) => r.kb && r.kb.rootPitchUpDeg),
+      thighSwingMaxDeg: mx((r) => r.kb && r.kb.thighSwingDeg),
+      skullKinkMaxCm: mx((r) => r.kb && r.kb.skullKinkCm),
+      skullKinkMedCm: med(rs.map((r) => r.kb && r.kb.skullKinkCm)),
+      skullAliveKinkMaxCm: mx((r) => r.kb && r.kb.skullAliveKinkCm),
+      neckKinkMaxCm: mx((r) => r.kb && r.kb.neckKinkCm),
+      chestKinkMaxCm: mx((r) => r.kb && r.kb.chestKinkCm),
+      pelvisKinkMaxCm: mx((r) => r.kb && r.kb.pelvisKinkCm),
+      pelvisAliveKinkMaxCm: mx((r) => r.kb && r.kb.pelvisAliveKinkCm),
+      pelvisRiseMaxCm: mx((r) => r.kb && r.kb.pelvisRiseCm),
+      pelvisRiseOver3: n((r) => r.kb && r.kb.pelvisRiseCm > 3),
+      pelvisDrop5MaxS: mx((r) => r.kb && r.kb.pelvisDrop5S),
+      pelvisDrop5MedS: med(rs.map((r) => r.kb && r.kb.pelvisDrop5S)),
+      headDrop10MaxS: mx((r) => r.kb && r.kb.headDrop10S),
+      kneeOverLieMaxRad: mx((r) => r.x && r.x.deadKneeOverLieRad),
+      kneeOverLie03: n((r) => r.x && r.x.deadKneeOverLieRad > 0.3),
+      kneeLowMinCm: mn((r) => r.kb && r.kb.kneeLowCm),
+      kneeUnder5: n((r) => r.kb && r.kb.kneeLowCm < -5),
+      jumpMaxCm: mx((r) => r.deathRootJumpCm),
+      jumpOver3: n((r) => r.deathRootJumpCm > 3),
+      kinkMaxCm: mx((r) => r.deathRootKinkCm),
+      kinkOver3: n((r) => r.deathRootKinkCm > 3),
+      kinkNextMaxCm: mx((r) => r.deathRootKinkNextCm),
+      kinkNextOver3: n((r) => r.deathRootKinkNextCm > 3),
+      aliveKinkMaxCm: mx((r) => r.k.aliveKinkCm),
+      kinkOverAlive: n((r) => Math.max(r.deathRootKinkCm || 0, r.deathRootKinkNextCm || 0) > Math.max(3, r.k.aliveKinkCm + 0.3)),
+      turnMaxDeg: mx((r) => r.deathRootTurnDeg),
+      turnOver3: n((r) => r.deathRootTurnDeg > 3),
+      kinkDegMax: mx((r) => r.deathRootKinkDeg),
+      pelvisJumpMaxCm: mx((r) => r.deathPelvisJumpCm),
+      pelvisJumpOver3: n((r) => r.deathPelvisJumpCm > 3),
+      pelvisKinkAtMaxCm: mx((r) => Math.max(r.deathPelvisKinkCm ?? 0, r.deathPelvisKinkNextCm ?? 0)),
+      pelvisKinkAtOver3: n((r) => Math.max(r.deathPelvisKinkCm ?? 0, r.deathPelvisKinkNextCm ?? 0) > 3),
+      pelvisTurnMaxDeg: mx((r) => r.deathPelvisTurnDeg),
+      pelvisTurnOver3: n((r) => r.deathPelvisTurnDeg > 3),
+      pelvisKinkOver3: n((r) => r.kb && r.kb.pelvisKinkCm > 3),
+      skullKinkOver5: n((r) => r.kb && r.kb.skullKinkCm > 5),
+      pelvisReboundMaxCm: mx((r) => r.kb && r.kb.pelvisReboundCm),
+      pelvisReboundOver2: n((r) => r.kb && r.kb.pelvisReboundCm > 2),
+      pelvisReboundOver4: n((r) => r.kb && r.kb.pelvisReboundCm > 4),
+      skullReboundMaxCm: mx((r) => r.kb && r.kb.skullReboundCm),
+      boneRateMax: mx((r) => r.x && r.x.deadTurnMax),
+      boneRateOver: n((r) => r.x && r.x.deadTurnMax > 14 / 60 + 0.005),
+      pelvisKink2MaxCm: mx((r) => r.x && r.x.deadPelvisKink2Cm),
+      rootTurn2MaxDeg: mx((r) => r.x && r.x.deadRootTurn2Deg),
+      footRiseMaxCm: mx((r) => r.x && r.x.deadFootRiseCm),
+      footRiseOver5: n((r) => r.x && r.x.deadFootRiseCm > 5),
+      footReboundOver1: n((r) => r.x && r.x.deadFootReboundCm > 1),
+      lowMinCm: mn((r) => Math.min(...POINTS.map((p) => r.lowCm[p]))),
+      lowUnder5: n((r) => POINTS.some((p) => r.lowCm[p] < -5)),
+      lowShapeMinCm: mn((r) => r.lowShapeCm),
+      lieInTrunk: n((r) => r.lieInTrunk),
+      lieOnDeadHorse: n((r) => r.lieOnDeadHorse),
+      lieUnder3: n((r) => r.lieOverCm && ['head', 'pelvis', 'foot_l', 'foot_r'].some((p) => r.lieOverCm[p] < -3)),
+      lieSlopeOff: n((r) => r.lieOverCm && r.kind === 'slope' && POINTS.some((p) => r.lieOverCm[p] < (p.startsWith('hand') ? -5 : -3) || r.lieOverCm[p] > 30)),
+      touchLateS: mx((r) => r.x && r.x.deadTouchT - r.diedAt - r.k.fallTime),
+    };
+  }
+  return by;
+}
 
 // (the part-2 gauges' spread, and how many cases miss each target)
 function partTwoSummary() {

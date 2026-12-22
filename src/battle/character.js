@@ -1150,6 +1150,17 @@ const THROWN_DEAD_RATE = 14;
 // (dead in his throw, his legs from as shown to how they lie by this long
 // after his death, s: limp at once (fall))
 const THROWN_LIMP = 0.35;
+// (dead on his hands and knees or getting up, his arms limp by this share of
+// his fall: fall)
+const RISE_ARMS = 0.6;
+// (a knee this low over the ground as he died, m times his height, is on
+// it; his knees bent no more than this more than as he died or lies, rad:
+// riseLegs)
+const RISE_KNEE_DOWN = 0.15;
+const RISE_BEND = 0.15;
+// (and his feet no more than this higher than as he died, m times his
+// height)
+const RISE_FOOT_UP = 0.03;
 // (and kept no deeper in the ground than [0] after it, as far as their
 // turn's limit leaves room for, and no deeper than [1] whatever it takes, m
 // times his height)
@@ -1219,6 +1230,7 @@ const UPPERARMS = ['upperarm_l', 'upperarm_r'];
 const LOWERARMS = ['lowerarm_l', 'lowerarm_r'];
 const CALVES = ['calf_l', 'calf_r'];
 const HANDS = ['hand_l', 'hand_r'];
+const LEG_LIMBS = ['leg_l', 'leg_r'];
 
 // The ways of lying, in the soldier's own space (x his left, y up his body,
 // z forward), the right and left as given for `mirror` 1 (-1 swaps them):
@@ -3343,8 +3355,11 @@ export class SkinnedHuman {
     // (a rider's by the time into his fall: falls.js, RIDE_FALL)
     const plan = agent.lie.ride ? agent.fallPlan : null;
     const tau = plan ? Math.min(agent.fallS, plan.time) : 0;
+    // (dead getting up from his throw (Agent.riseRoot): his arms limp at
+    // once)
+    const rise = !!agent.lie.rise;
     const wt = plan ? smoothstep(0, plan.air + RIDE_FALL.trunk, tau) : smoothstep(0, 0.9, g);
-    const wa = plan ? smoothstep(RIDE_FALL.arms[0], plan.air + RIDE_FALL.arms[1], tau) : smoothstep(0.1, 1, g);
+    const wa = plan ? smoothstep(RIDE_FALL.arms[0], plan.air + RIDE_FALL.arms[1], tau) : rise ? smoothstep(0, RISE_ARMS, g) : smoothstep(0.1, 1, g);
     const wl = smoothstep(agent.fallDir > 0 ? 0.4 : 0.3, 0.95, g);
     for (let i = 0; i < LEGS; i++) f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], i < TRUNK ? wt : wa);
     b.pelvis.position.lerpVectors(f.pelvisFrom, this.t.pelvisRest, wt);
@@ -3357,7 +3372,8 @@ export class SkinnedHuman {
       for (let i = 1; i < 4; i++) rotateWorld(f.bones[i], U.a);
     }
 
-    if (g >= 1) {
+    // (dead getting up, as he lies too: his legs as riseLegs keeps them)
+    if (g >= 1 && !rise) {
       for (let i = LEGS; i < FALL_BONES.length; i++) f.bones[i].quaternion.copy(f.to[i]);
     } else if (plan) {
       this.rideOff(agent, plan, tau);
@@ -3370,16 +3386,21 @@ export class SkinnedHuman {
       // foot higher over the ground than it has been since he died
       // (footDown: a dead leg falls))
       const s = agent.fallS;
-      const limp = smoothstep(0, THROWN_LIMP, s);
-      for (let i = LEGS; i < FALL_BONES.length; i++) f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], limp);
+      // (dead getting up, his legs by the IK as his pelvis comes down over
+      // them: riseLegs)
+      if (rise) this.riseLegs(agent, agent.lie.rise.down);
+      else {
+        const limp = smoothstep(0, THROWN_LIMP, s);
+        for (let i = LEGS; i < FALL_BONES.length; i++) f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], limp);
+      }
       const k = this.k;
       this.deadLimbsFresh(f);
       for (let i = 0; i < 2; i++) {
-        if (this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 1, true)) {
+        if (!rise && this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 1, true)) {
           refresh(b[CALVES[i]]);
           refresh(b[FEET[i]]);
         }
-        this.footDown(agent, b[THIGHS[i]], b[CALVES[i]], b[FEET[i]], f.footTop[i], Infinity, Infinity);
+        if (!rise) this.footDown(agent, b[THIGHS[i]], b[CALVES[i]], b[FEET[i]], f.footTop[i], Infinity, Infinity);
         if (this.liftOut(agent, b[UPPERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, RIDE_FALL.share, true)) {
           refresh(b[LOWERARMS[i]]);
           refresh(b[HANDS[i]]);
@@ -3429,26 +3450,95 @@ export class SkinnedHuman {
         f.footTop[i] = Math.max(RIDE_FALL.foot * k, Math.min(f.footTop[i], FD_HIGH[0]));
       }
       for (let i = 0; i < f.bones.length; i++) f.prevQ[i].copy(f.bones[i].quaternion);
-    } else {
-      const terrain = agent.battle.terrain;
-      const toLocalQ = U.c.copy(U.q).invert();
-      for (let k = 0; k < 2; k++) {
-        const s = k ? 'r' : 'l';
-        // the foot as it stood on the ground (in the world), turning to how
-        // it lies; the ankle from where it stood to where it lies, as high as
-        // keeps it and the toes (as the foot turns) out of the ground
-        const footQ = U.d.copy(toLocalQ).multiply(f.feetQFrom[k]).slerp(f.feetQTo[k], wl);
-        const toe = U.v4.copy(b[`ball_${s}`].position).multiplyScalar(this.k).applyQuaternion(footQ).applyQuaternion(U.q);
-        const foot = U.v1.lerpVectors(f.feetFrom[k], f.feetTo[k], wl);
-        foot.y = Math.max(foot.y, terrain.heightAt(foot.x, foot.z) + 0.06 * this.k, terrain.heightAt(foot.x + toe.x, foot.z + toe.z) + 0.02 - toe.y);
-        foot.applyMatrix4(U.toLocal);
-        const hip = b[`thigh_${s}`].getWorldPosition(U.v2);
-        const pole = U.v3.lerpVectors(f.polesFrom[k], f.polesTo[k], wl).add(hip);
-        solveLimb(b[`thigh_${s}`], b[`calf_${s}`], b[`foot_${s}`], this.limbs[`leg_${s}`], foot, pole);
-        setWorldQuat(b[`foot_${s}`], footQ);
-        const i = LEGS + 3 + 4 * k;
-        f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], wl);
+    } else this.fallLegs(agent, wl);
+  }
+
+  // His legs as he falls on foot (fall; `wl` of the way): the foot as it
+  // stood on the ground (in the world), turning to how it lies; the ankle
+  // from where it stood to where it lies, as high as keeps it and the toes
+  // (as the foot turns) out of the ground; the knee between by the IK.
+  fallLegs(agent, wl) {
+    const f = this.fallen;
+    const b = this.bones;
+    const terrain = agent.battle.terrain;
+    const toLocalQ = U.c.copy(U.q).invert();
+    for (let k = 0; k < 2; k++) {
+      const s = k ? 'r' : 'l';
+      const footQ = U.d.copy(toLocalQ).multiply(f.feetQFrom[k]).slerp(f.feetQTo[k], wl);
+      const toe = U.v4.copy(b[`ball_${s}`].position).multiplyScalar(this.k).applyQuaternion(footQ).applyQuaternion(U.q);
+      const foot = U.v1.lerpVectors(f.feetFrom[k], f.feetTo[k], wl);
+      foot.y = Math.max(foot.y, terrain.heightAt(foot.x, foot.z) + 0.06 * this.k, terrain.heightAt(foot.x + toe.x, foot.z + toe.z) + 0.02 - toe.y);
+      foot.applyMatrix4(U.toLocal);
+      const hip = b[`thigh_${s}`].getWorldPosition(U.v2);
+      const pole = U.v3.lerpVectors(f.polesFrom[k], f.polesTo[k], wl).add(hip);
+      solveLimb(b[`thigh_${s}`], b[`calf_${s}`], b[`foot_${s}`], this.limbs[`leg_${s}`], foot, pole);
+      setWorldQuat(b[`foot_${s}`], footQ);
+      const i = LEGS + 3 + 4 * k;
+      f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], wl);
+    }
+  }
+
+  // Dead on his hands and knees or getting up (Agent.riseRoot), his legs
+  // (`wl` of the way: as far as his pelvis has come down): each ankle from
+  // where it was to where it lies, no higher over the ground than it was or
+  // will lie (a dead leg does not lift; and no more than RISE_FOOT_UP higher
+  // than it was: a foot in the ground as he died lies a little lower) nor
+  // lower than it was (if it was under 6 cm), within the leg's reach of the
+  // hip (THROWN_REACH of its length); a knee on the ground (RISE_KNEE_DOWN)
+  // bent towards where it was (it stays there as he goes down over it), any
+  // knee then as it lies; the foot turning to how it lies.
+  riseLegs(agent, wl) {
+    const f = this.fallen;
+    const b = this.bones;
+    const terrain = agent.battle.terrain;
+    const toLocalQ = U.c.copy(U.q).invert();
+    // (the pelvis' world matrix and turn once for both legs; each thigh's
+    // fresh from it: legIK's)
+    b.pelvis.updateWorldMatrix(true, false);
+    const P = worldQuat(b.pelvis, LK.p);
+    for (let k = 0; k < 2; k++) {
+      const info = this.limbs[LEG_LIMBS[k]];
+      const from = f.feetFrom[k];
+      const to = f.feetTo[k];
+      const thigh = b[THIGHS[k]];
+      refresh(thigh);
+      const hip = U.v2.setFromMatrixPosition(thigh.matrixWorld);
+      const H = U.v3.copy(hip).applyQuaternion(U.q).add(U.p);
+      const foot = U.v1.lerpVectors(from, to, wl);
+      const top = Math.min(Math.max(from.y, to.y), from.y + RISE_FOOT_UP * this.k);
+      foot.y = Math.min(top, Math.max(foot.y, terrain.heightAt(foot.x, foot.z) + f.footLift[k]));
+      const reach = (info.a + info.b) * THROWN_REACH;
+      const dy = foot.y - H.y;
+      const far = Math.hypot(foot.x - H.x, foot.z - H.z);
+      if (far * far + dy * dy > reach * reach && far > 1e-6) {
+        const most = Math.sqrt(Math.max(0, reach * reach - dy * dy)) / far;
+        foot.x = H.x + (foot.x - H.x) * most;
+        foot.z = H.z + (foot.z - H.z) * most;
       }
+      // (and no nearer it than leaves the knee bent as f.bends has it: slid
+      // back along the ground the way his feet will lie)
+      const near = Math.sqrt(info.a * info.a + info.b * info.b + 2 * info.a * info.b * Math.cos(f.bends[k]));
+      if (far * far + dy * dy < near * near) {
+        const lie = agent.lie;
+        const bx = -lie.dx;
+        const bz = -lie.dz;
+        // (how far back: the root of (rx + bx s)^2 + (rz + bz s)^2 = near^2 - dy^2)
+        const rx = foot.x - H.x;
+        const rz = foot.z - H.z;
+        const pb = rx * bx + rz * bz;
+        const w = near * near - dy * dy - (rx * rx + rz * rz) + pb * pb;
+        if (w > 0) {
+          const back = Math.sqrt(w) - pb;
+          foot.x += bx * back;
+          foot.z += bz * back;
+          foot.y = Math.min(foot.y, top);
+        }
+      }
+      foot.applyMatrix4(U.toLocal);
+      const pole = f.kneesDown[k] ? U.v4.copy(f.kneesFrom[k]).applyMatrix4(U.toLocal).sub(hip).lerp(f.polesTo[k], wl).add(hip) : U.v4.lerpVectors(f.polesFrom[k], f.polesTo[k], wl).add(hip);
+      legIK(P, thigh, b[CALVES[k]], b[FEET[k]], info, foot, pole, U.d.copy(toLocalQ).multiply(f.feetQFrom[k]).slerp(f.feetQTo[k], wl));
+      const i = LEGS + 3 + 4 * k;
+      f.bones[i].quaternion.slerpQuaternions(f.from[i], f.to[i], wl);
     }
   }
 
@@ -3727,6 +3817,10 @@ export class SkinnedHuman {
     const pelvisFrom = b.pelvis.position.clone();
     // where his feet stood, and where his knees pointed
     const feetFrom = ['l', 'r'].map((s) => b[`foot_${s}`].getWorldPosition(new THREE.Vector3()).applyQuaternion(lie.q0).add(lie.r0));
+    // (dead getting up, his knees too, and how far each knee is bent:
+    // riseLegs)
+    const kneesFrom = lie.rise ? ['l', 'r'].map((s) => b[`calf_${s}`].getWorldPosition(new THREE.Vector3()).applyQuaternion(lie.q0).add(lie.r0)) : null;
+    const bends = lie.rise ? ['l', 'r'].map((s) => kneeBend(b[`thigh_${s}`], b[`calf_${s}`], b[`foot_${s}`])) : null;
     const feetQFrom = ['l', 'r'].map((s) => b[`foot_${s}`].getWorldQuaternion(new THREE.Quaternion()).premultiply(lie.q0));
     const polesFrom = [new THREE.Vector3(0.2, 0, 1), new THREE.Vector3(-0.2, 0, 1)];
     // (a rider's hips and feet in the stirrups, in his own space: his legs
@@ -3777,6 +3871,9 @@ export class SkinnedHuman {
     // where his bones will lie, in his own space
     this.space.updateMatrixWorld(true);
     const lying = CLEAR_BONES.map((n) => new THREE.Vector3().setFromMatrixPosition(b[n].matrixWorld));
+    // (dead getting up: each knee bent no more than as he died or as he
+    // lies, and a little: riseLegs)
+    if (bends) for (let i = 0; i < 2; i++) bends[i] = Math.max(bends[i], kneeBend(b[THIGHS[i]], b[CALVES[i]], b[FEET[i]])) + RISE_BEND;
     bones.forEach((o, i) => o.quaternion.copy(from[i]));
     b.pelvis.position.copy(pelvisFrom);
     this.space.updateMatrixWorld(true);
@@ -3805,7 +3902,11 @@ export class SkinnedHuman {
     // (thrown and dead in his throw: his bones as last posed in his fall and
     // when (fall's turn limit), his feet no higher over the ground than this
     // (footDown))
-    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity] };
+    // (dead getting up: how far over the ground under it each foot may stay,
+    // and whether each knee was on the ground: riseLegs)
+    const footLift = lie.rise ? feetFrom.map((p) => Math.min(0.06 * this.k, p.y - terrain.heightAt(p.x, p.z))) : null;
+    const kneesDown = lie.rise ? kneesFrom.map((p) => p.y - terrain.heightAt(p.x, p.z) < RISE_KNEE_DOWN * this.k) : null;
+    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown };
   }
 
   // Where his body will lie on the ground (once layDown has worked it out),
@@ -4276,6 +4377,17 @@ function twistY(q) {
   return 2 * Math.atan2(q.w < 0 ? -q.y : q.y, Math.abs(q.w));
 }
 
+// (a leg's knee bent from straight, rad: its hip, knee and ankle bones' world
+// matrices as they are)
+function kneeBend(thigh, calf, foot) {
+  const u = KB.h.setFromMatrixPosition(thigh.matrixWorld);
+  const k = KB.k.setFromMatrixPosition(calf.matrixWorld);
+  const w = KB.a.setFromMatrixPosition(foot.matrixWorld).sub(k).normalize();
+  u.subVectors(k, u).normalize();
+  return Math.acos(clamp(u.dot(w), -1, 1));
+}
+const KB = { h: new THREE.Vector3(), k: new THREE.Vector3(), a: new THREE.Vector3() };
+
 // rotate a bone by the world rotation R about its own pivot
 function rotateWorld(bone, R) {
   worldQuat(bone.parent, RW.p);
@@ -4384,6 +4496,54 @@ function solveLimb(upper, lower, end, info, target, pole, fresh = false) {
   }
   aim(lower, info.endDir, T);
 }
+
+// solveLimb for a leg off a parent whose world turn is `P` (fresh, as the
+// upper bone's world matrix is), and its end bone then turned to `endQ` in
+// the world (setWorldQuat): the same turns, worked out from P and the bones'
+// own turns, not read back from their world matrices after each (no scale
+// in the leg: a dead body's legs, posed every frame it falls,
+// SkinnedHuman.riseLegs); the end bone's world matrix left stale.
+function legIK(P, upper, lower, end, info, target, pole, endQ) {
+  const S = SL.S.setFromMatrixPosition(upper.matrixWorld);
+  const { a, b } = info;
+  const dir = SL.dir.subVectors(target, S);
+  let d = dir.length();
+  if (d < 1e-4) return;
+  dir.divideScalar(d);
+  d = clamp(d, Math.abs(a - b) + 1e-3, (a + b) * 0.999);
+  const cosA = clamp((a * a + d * d - b * b) / (2 * a * d), -1, 1);
+  const sinA = Math.sqrt(1 - cosA * cosA);
+  const p = SL.p.subVectors(pole, S);
+  p.addScaledVector(dir, -p.dot(dir));
+  if (p.lengthSq() < 1e-8) p.set(0, -1, 0).addScaledVector(dir, -dir.y);
+  p.normalize();
+  const E = SL.E.copy(S).addScaledVector(dir, a * cosA).addScaledVector(p, a * sinA);
+  const T = SL.T.copy(S).addScaledVector(dir, d);
+  // (the upper bone aimed at the knee, then rolled about its length until
+  // its hinge is square to the bend's plane)
+  const Wu = LK.wu.copy(P).multiply(upper.quaternion);
+  const axis = SL.axis.subVectors(E, S).normalize();
+  Wu.premultiply(LK.r.setFromUnitVectors(LK.from.copy(info.lowerDir).applyQuaternion(Wu).normalize(), axis));
+  const n = SL.n.subVectors(E, S).cross(SL.tmp.subVectors(T, E));
+  if (n.lengthSq() > 1e-10) {
+    n.normalize();
+    const h = SL.h.copy(info.hinge).applyQuaternion(Wu);
+    h.addScaledVector(axis, -h.dot(axis)).normalize();
+    n.addScaledVector(axis, -n.dot(axis)).normalize();
+    const ang = Math.atan2(SL.tmp.crossVectors(h, n).dot(axis), h.dot(n));
+    Wu.premultiply(LK.r.setFromAxisAngle(axis, ang));
+  }
+  upper.quaternion.copy(LK.inv.copy(P).invert()).multiply(Wu);
+  refresh(upper);
+  // (the lower one from where the upper puts it, aimed at the end)
+  const Wl = LK.wl.copy(Wu).multiply(lower.quaternion);
+  const at = LK.pos.copy(lower.position).applyMatrix4(upper.matrixWorld);
+  Wl.premultiply(LK.r.setFromUnitVectors(LK.from.copy(info.endDir).applyQuaternion(Wl).normalize(), LK.to.subVectors(T, at).normalize()));
+  lower.quaternion.copy(LK.inv.copy(Wu).invert()).multiply(Wl);
+  refresh(lower);
+  end.quaternion.copy(Wl.invert()).multiply(endQ);
+}
+const LK = { p: new THREE.Quaternion(), wu: new THREE.Quaternion(), wl: new THREE.Quaternion(), inv: new THREE.Quaternion(), r: new THREE.Quaternion(), from: new THREE.Vector3(), to: new THREE.Vector3(), pos: new THREE.Vector3() };
 
 // How far a hand or foot on the ground follows the ground below and above
 // the plane the body lies on, at most (m): onGround.
