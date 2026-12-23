@@ -153,7 +153,9 @@ export class BattleHud {
     const ctx = this.mctx;
     const W = 160;
     ctx.clearRect(0, 0, W, W);
-    const p = b.player && b.player.alive ? b.player : b.camTarget;
+    // (about whom the camera follows: the player, his body while it stays
+    // on it, the ally he watches)
+    const p = b.camFocus || (b.player && b.player.alive ? b.player : b.camTarget);
     const range = b.config.kind === 'arena' ? 35 : 120;
     const cx = p ? p.pos.x : 0;
     const cz = p ? p.pos.z : 0;
@@ -179,7 +181,8 @@ export class BattleHud {
       ctx.stroke();
     }
     for (const a of b.agents) {
-      if (!a.alive) continue;
+      // (the living, and the player's body while the camera is on it)
+      if (!a.alive && a !== b.camFocus) continue;
       const [x, y] = toMap(a.pos.x, a.pos.z);
       if (x < 0 || y < 0 || x > W || y > W) continue;
       ctx.fillStyle = a.isPlayer ? '#fff' : b.config.kind === 'arena' ? '#ffb070' : a.team === 0 ? '#6fb8ff' : '#ff6a5a';

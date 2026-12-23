@@ -33,6 +33,7 @@ import { T, isBlocked, pickMeleeTarget, requiredBlock } from './battle/combat.js
 import { meleeWant } from './battle/ai.js';
 import { trackStrike, strikeHit, blowSide } from './battle/strike.js';
 import { Agent } from './battle/agent.js';
+import { FRAME_SPLIT } from './battle/camera.js';
 import { armsGauge, bladeOf, blowGauge, bodyGauge, bodyOf, closest, crossGauge, gaps, riderGauge, handOf, horseParts, horsePartsPosed, horseRule, limbsOf, pairGaps, updateWorld } from './battle/gauge.js';
 import {
   ARMY, ATTACKING, BATTLE_SEED, BUILD, MEASURE, ORBIT_SPEED, WARMUP,
@@ -158,7 +159,7 @@ function simulateOnly(b) {
   };
 }
 function simFrame(b, view, dt = SIM_DT) {
-  const steps = dt > 0.025 ? 2 : 1;
+  const steps = dt > FRAME_SPLIT ? 2 : 1;
   for (let i = 0; i < steps && !b.ended; i++) b.step(dt / steps);
   if (b.ended) return false;
   if (view) view(dt);
@@ -1299,16 +1300,27 @@ async function fallsMode(game, show, ctx) {
       `Таз: швидкість у першому кадрі p50 ${num(f.pelvisV0.p50)} м/с, на землі через ${num(f.pelvisDownAt.p50, 2)} с; тіло торкається коня, що біжить, у ${f.horseTouched} з ${traced.saddleDeaths}`,
       `Скинутий: приземляється поперек коня p50 ${traced.thrown.acrossCm.p50} см, тіло від мертвого коня p50 ${cm(traced.thrown.landGap.p50)} см (щонайменше 30 см — ${traced.thrown.landedOver30cm} з ${traced.horseDeaths})`,
       `Скинутий (крок 5): безпорадний p50 ${traced.thrown.helpless.p50} с (рівно 1,3 — ${traced.thrown.helpless13}), ударів по ньому ${traced.thrown.blows}, обірвали ${traced.thrown.blowsEnded}; шлях макс ${traced.thrown.pathM.max} м, убік мін ${traced.thrown.asideLandMin} м; від мертвого коня мін ${traced.thrown.gapFromLandMin} м (ближче 0,3 — ${traced.thrown.gapFromLandUnder30cm}); розштовхування макс ${traced.thrown.sepMaxCm.max} см за крок`,
-      camera ? `Камера гравця, коли гине кінь (60 Гц): точка, за якою вона йде, за кадр — висота до ${cm(camera.maxPivotStep)} см, швидкість до ${num(camera.maxSpeedStep)} м/с; відстань ${num(camera.distFrom)} → ${num(camera.distTo)} м за ${num(camera.distChangeS, 2)} с` : 'Камера гравця: гравець не верхи',
+      camera ? `Камера гравця, коли гине кінь (60 Гц): точка, за якою вона йде, за кадр — висота до ${cm(camera.maxPivotStep)} см, швидкість до ${num(camera.maxSpeedStep)} м/с, зламів ${camera.kinks}; сама камера до ${num(camera.camSpeedStep)} м/с, зламів ${camera.camKinks}; відстань ${num(camera.distFrom)} → ${num(camera.distTo)} м: 10–90 % за ${num(camera.dist1090S, 2)} с (до 5 см за ${num(camera.distChangeS, 2)} с); тіло в кадрі ${Math.round(camera.inView * 100)} %; убитий пішим — камера на тілі ${num(camera.holdS, 2)} с, ${camera.holdEndsLying ? 'доки не ляже' : 'не дочекавшись'} (лягло за ${num(camera.lieS, 2)} с)` : 'Камера гравця: гравець не верхи',
     ],
   };
 }
 
 // The player's horse killed under him (if he rides; kept alive), his camera
 // as he plays (not the benchmark's), simulated frames at 60 Hz from 0.2 s
-// before for 1.5 s: the point it follows (Battle.camProbe: as updateCamera
-// puts it) over the ground under him, its speed and how much that changes
-// in a frame, the camera's distance from it and the distance it wants
+// before, through his throw until he is on foot again and the camera is
+// settled (3.5 s); then killed where he stands (on foot: he has no horse
+// any more), until the camera leaves his body. Frame by frame: the point it
+// follows (Battle.camProbe: as updateCamera puts it) over the ground under
+// it and under him, its velocity's change in a frame (its acceleration
+// between the frames' middles over 60) and the change of that over a frame
+// (more than CAM_KINK m/s^2: a kink, a corner in its velocity; as
+// tools/measure/camera.mjs and tests/camera.test.js count them), the
+// camera's own, its distance from the point (camProbe's: the filtered
+// distance the camera stands at, not the target it goes for), his pelvis on
+// the screen; then how long from his death until the camera leaves his
+// body, and how long until he lay (Agent.fallT, the simulation's): the same
+// when it leaves him in the frame he comes to lie.
+const CAM_KINK = 8;
 function playerHorseDeath(b) {
   const p = b.player;
   if (!p || !p.alive || !p.horse) return null;
@@ -1320,17 +1332,19 @@ function playerHorseDeath(b) {
   let seen = null;
   b.camProbe = (pivot, dist) => (seen = { pivot: pivot.clone(), dist });
   const rows = [];
-  let prev = null;
-  let v0 = null;
+  const pel = new THREE.Vector3();
   const at = () => {
     const ground = b.terrain.heightAt(p.pos.x, p.pos.z);
-    const v = prev ? seen.pivot.clone().sub(prev).divideScalar(dt) : null;
-    const dv = v && v0 ? v.distanceTo(v0) : null;
-    prev = seen.pivot;
-    v0 = v;
-    rows.push([r3(b.time), r3(seen.pivot.y - ground), v && r3(v.length()), r3(dv), r3(b.camera.position.distanceTo(seen.pivot)), seen.dist]);
+    const gp = b.terrain.heightAt(seen.pivot.x, seen.pivot.z);
+    b.camera.updateMatrixWorld();
+    if (p.body) boneAt(p, 'pelvis', pel);
+    else pel.setFromMatrixPosition(p.rig.hips.matrixWorld);
+    const n = pel.project(b.camera);
+    const on = b.camFocus === p;
+    rows.push({ t: b.time, h: seen.pivot.y - gp, hb: seen.pivot.y - ground, pivot: seen.pivot, cam: b.camera.position.clone(), dist: seen.dist, camDist: b.camera.position.distanceTo(seen.pivot), on, alive: p.alive, thrown: p.action.s === 'thrown', fallT: p.fallT, inView: Math.abs(n.x) <= 1 && Math.abs(n.y) <= 1 && n.z < 1, y: n.y });
   };
   let killedAt = 0;
+  let diedAt = 0;
   try {
     for (let i = 0; i < 12 && !b.ended; i++) {
       simFrame(b, null, dt);
@@ -1338,37 +1352,104 @@ function playerHorseDeath(b) {
     }
     killedAt = rows.length;
     p.killHorse(null);
-    for (let i = 0; i < 90 && !b.ended; i++) {
+    for (let i = 0; i < 210 && !b.ended; i++) {
       simFrame(b, null, dt);
       at();
+    }
+    diedAt = rows.length;
+    if (p.alive && !b.ended) {
+      p.die(null, 'cut');
+      for (let i = 0; i < 120 && !b.ended; i++) {
+        simFrame(b, null, dt);
+        at();
+        if (!rows[rows.length - 1].on) break;
+      }
     }
   } finally {
     b.camProbe = null;
     back();
     b.debugCam = keep;
   }
+  // (velocities at the frames' middles, accelerations between: m/s a frame)
+  const motion = (key, from, to) => {
+    let most = 0;
+    let kinks = 0;
+    let kink = 0;
+    let v0 = null;
+    let a0 = null;
+    for (let i = Math.max(1, from - 1); i < to; i++) {
+      if (!rows[i].on || !rows[i - 1].on) {
+        v0 = a0 = null;
+        continue;
+      }
+      const v = rows[i][key].clone().sub(rows[i - 1][key]).divideScalar(dt);
+      if (v0) {
+        const a = v.clone().sub(v0).divideScalar(dt);
+        if (i >= from) most = Math.max(most, a.length() / 60);
+        if (a0 && i > from) {
+          // (the acceleration's change over the frame, a 1/60 s's)
+          const k = (a.distanceTo(a0) / dt) * (1 / 60);
+          kink = Math.max(kink, k);
+          if (k > CAM_KINK) kinks++;
+        }
+        a0 = a;
+      }
+      v0 = v;
+    }
+    return { most, kinks, kink };
+  };
   let maxPivot = 0;
-  let maxDv = 0;
-  for (let i = 1; i < rows.length; i++) {
-    maxPivot = Math.max(maxPivot, Math.abs(rows[i][1] - rows[i - 1][1]));
-    if (rows[i][3] != null) maxDv = Math.max(maxDv, rows[i][3]);
+  let maxPivotBody = 0;
+  for (let i = killedAt; i < rows.length; i++) {
+    if (!rows[i].on || !rows[i - 1].on) continue;
+    maxPivot = Math.max(maxPivot, Math.abs(rows[i].h - rows[i - 1].h));
+    maxPivotBody = Math.max(maxPivotBody, Math.abs(rows[i].hb - rows[i - 1].hb));
   }
-  // the camera's distance from the point: from before to the end, and how
-  // long it took from the death to come within 5 cm of where it ends
-  const dists = rows.map((r) => r[4]);
+  const piv = motion('pivot', killedAt, rows.length);
+  const cam = motion('cam', killedAt, rows.length);
+  // the distance: from before to where it ends, from 10 to 90 % of the way,
+  // and until within 5 cm of where it ends, from the horse's death
+  const dists = rows.slice(0, diedAt).map((r) => r.camDist);
   const distFrom = dists[Math.max(0, killedAt - 1)];
   const distTo = dists[dists.length - 1];
   let settled = dists.length - 1;
   while (settled > killedAt && Math.abs(dists[settled - 1] - distTo) <= 0.05) settled--;
+  const filt = rows.slice(killedAt - 1, diedAt).map((r) => r.dist);
+  const cross = (f) => {
+    const x = filt[0] + (filt[filt.length - 1] - filt[0]) * f;
+    return filt.findIndex((d) => (filt[filt.length - 1] - filt[0]) * (d - x) >= 0);
+  };
+  const upAt = rows.findIndex((r, i) => i >= killedAt && !r.thrown && r.alive);
+  const thrown = rows.slice(killedAt, diedAt);
+  // the hold on his body once he is killed: until the camera follows
+  // someone else, his fallT then (row r is (r - diedAt + 1) frames after
+  // his death, as his fall's own clock counts: Agent.fallS)
+  const off = rows.findIndex((r, i) => i >= diedAt && !r.on);
+  const lie = rows.findIndex((r, i) => i >= diedAt && r.fallT >= 1);
+  const held = rows.slice(diedAt, off < 0 ? rows.length : off);
   return {
-    frames: rows,
+    frames: rows.map((r) => [r3(r.t), r3(r.h), r3(r.hb), r3(r.dist), r3(r.camDist), r.on ? 1 : 0, r3(r.y)]),
     killedAtFrame: killedAt,
+    diedAtFrame: diedAt,
     maxPivotStep: r3(maxPivot),
-    maxSpeedStep: r3(maxDv),
+    maxPivotStepBody: r3(maxPivotBody),
+    maxSpeedStep: r3(piv.most),
+    maxKink: r3(piv.kink),
+    kinks: piv.kinks,
+    camSpeedStep: r3(cam.most),
+    camKinks: cam.kinks,
     distFrom,
     distTo,
     distChangeS: r3((settled - killedAt + 1) * dt),
-    note: '[time, the followed point over the ground under him, its speed (m/s), how much its velocity changed in the frame (m/s), the camera from it, the distance updateCamera wants] (m), 60 Hz; the horse killed after killedAtFrame frames',
+    dist1090S: r3((cross(0.9) - cross(0.1)) * dt),
+    onFootAfterS: upAt < 0 ? null : r3((upAt - killedAt + 1) * dt),
+    inView: r3(thrown.filter((r) => r.inView).length / Math.max(1, thrown.length)),
+    lowestOnScreen: r3(Math.min(...thrown.map((r) => r.y))),
+    holdS: off < 0 ? null : r3((off - diedAt + 1) * dt),
+    lieS: lie < 0 ? null : r3((lie - diedAt + 1) * dt),
+    holdEndsLying: off < 0 ? null : rows[off].fallT >= 1,
+    holdInView: r3(held.filter((r) => r.inView).length / Math.max(1, held.length)),
+    note: '[time, the followed point over the ground under it, over the ground under him, the distance updateCamera stands the camera at behind it (filtered), the camera from the point (m), the camera on him (1), his pelvis on the screen (-1 its bottom)], 60 Hz; his horse killed after killedAtFrame frames, he killed on foot after diedAtFrame; holdS from his death to the frame the camera leaves him, lieS to the frame he lies',
   };
 }
 

@@ -21,6 +21,7 @@ import { flushBones, SHADOW_LAYER } from './partmat.js';
 import { T, findMeleeTarget, isBlocked, attackDamage, computeDamage, speedBonus, requiredBlock } from './combat.js';
 import { trackStrike, strikeHit } from './strike.js';
 import { DEAD, THROW, planHorseSlide, slideAt, slideTurn, deadPitch, deadSettledAt, lowDeadLift, warmThrow } from './falls.js';
+import { CAM, CS, FRAME_SPLIT, camState, followCamera } from './camera.js';
 import { autoResolve } from '../world/autoresolve.js';
 import { h } from '../ui/dom.js';
 
@@ -68,6 +69,10 @@ export class Battle {
     this.camYaw = 0;
     this.camPitch = 0.12;
     this.camTarget = null;
+    // (updateCamera's own: camera.js)
+    this.cam = camState();
+    // whom the camera follows (the minimap is about him: hud.js)
+    this.camFocus = null;
     this.teamAiT = 0;
     this.extraLosses = [new Map(), new Map()];
     // a measurement's look at every melee hit check (benchmodes.js): called as
@@ -1206,6 +1211,8 @@ export class Battle {
     if (!allies.length) return;
     const i = allies.indexOf(this.camTarget);
     this.camTarget = allies[(i + 1) % allies.length];
+    // (on his body still: to the ally at once)
+    this.cam.holdOff = true;
   }
 
   controlPlayer(dt) {
@@ -1262,42 +1269,66 @@ export class Battle {
   // ---- camera ------------------------------------------------------------------------------------------
 
   updateCamera(dt) {
+    const C = this.cam;
+    const cam = this.camera;
     if (this.debugCam) {
       const d = this.debugCam;
-      this.camera.position.set(d.x, d.y, d.z);
-      this.camera.lookAt(d.tx, d.ty, d.tz);
-      this.env.follow(new THREE.Vector3(d.tx, d.ty, d.tz), this.camera);
+      cam.position.set(d.x, d.y, d.z);
+      cam.lookAt(d.tx, d.ty, d.tz);
+      this.env.follow(C.look.set(d.tx, d.ty, d.tz), cam);
+      // (followed again later: from there at once)
+      C.focus = null;
+      this.camFocus = null;
       return;
     }
-    let focus = this.player && this.player.alive ? this.player : null;
-    if (!focus) {
-      if (!this.camTarget || !this.camTarget.alive) {
-        this.camTarget = this.agents.find((a) => a.alive && a.team === 0) || this.agents.find((a) => a.alive) || this.player;
-      }
-      focus = this.camTarget;
-    }
+    // whom it follows, the point it follows (the pivot) and how far behind
+    // it (camera.js: as his horse dies under him, he is thrown, mounts or
+    // dismounts, they go there smoothly; killed, it stays on his body
+    // until it lies)
+    const focus = followCamera(this);
+    this.camFocus = focus;
     if (!focus) return;
-    const mounted = !!focus.horse;
-    // (above his head, as tall as he is: Agent.bodyY)
-    const pivot = new THREE.Vector3(focus.pos.x, focus.pos.y + focus.bodyY(mounted ? 2.85 : 1.65), focus.pos.z);
+    const pivot = C.pivot;
     const y = this.camYaw;
     const pch = this.camPitch;
-    const dist = focus === this.player ? (mounted ? 5.4 : 3.1) : 6;
+    const dist = C.s[CS.D];
     const fx = Math.sin(y) * Math.cos(pch);
     const fy = Math.sin(pch);
     const fz = Math.cos(y) * Math.cos(pch);
     // shoulder offset to the right
-    const rx = -Math.cos(y) * 0.45;
-    const rz = Math.sin(y) * 0.45;
-    const cam = this.camera;
-    const target = new THREE.Vector3(pivot.x - fx * dist + rx, pivot.y - fy * dist + 0.35, pivot.z - fz * dist + rz);
-    const gh = this.terrain.heightAt(target.x, target.z) + 0.4;
-    if (target.y < gh) target.y = gh;
+    const rx = -Math.cos(y) * CAM.shoulder;
+    const rz = Math.sin(y) * CAM.shoulder;
+    const target = C.target.set(pivot.x - fx * dist + rx, pivot.y - fy * dist + CAM.rise, pivot.z - fz * dist + rz);
+    const gh = this.terrain.heightAt(target.x, target.z) + CAM.clear;
+    // (following the player's body, thrown or killed, eased onto the
+    // ground's height over CAM.edge m either side of it, so that coming onto
+    // it is no corner in the camera's way, never lower than the hard edge,
+    // coming in smoothly and going once he is up, the channel E; and as
+    // much higher as dead horses lying where it goes need, the channel L,
+    // camera.js cameraLiftAhead. Thrown or dead he cannot shoot: his aim,
+    // cameraAimPoint, has them only as they go)
+    const k = C.s[CS.E] < 1 ? C.s[CS.E] : 1;
+    if (k > 0) {
+      const w = CAM.edge * k;
+      if (target.y < gh + w) target.y = target.y <= gh - w ? gh : gh + ((target.y - gh + w) * (target.y - gh + w)) / (4 * w);
+    } else if (target.y < gh) target.y = gh;
+    const lift = C.s[CS.L];
+    if (lift !== 0) target.y += lift;
     if (!this.camInit) {
       cam.position.copy(target);
       this.camInit = true;
     } else cam.position.lerp(target, 1 - Math.exp(-dt * 25));
-    cam.lookAt(pivot.x + fx * 30 + rx, pivot.y + fy * 30 + 0.35, pivot.z + fz * 30 + rz);
+    // (turned down to keep the player's body in the picture while it stays
+    // on it once he is killed: camera.js cameraTilt)
+    const tilt = C.s[CS.K];
+    if (tilt === 0) cam.lookAt(pivot.x + fx * 30 + rx, pivot.y + fy * 30 + CAM.rise, pivot.z + fz * 30 + rz);
+    else {
+      // (the way from where it goes to what it looks at turned down: the
+      // point as far again along the turned way)
+      const lp = pch - tilt;
+      const far = 30 + dist;
+      cam.lookAt(pivot.x + fx * 30 + rx + (Math.sin(y) * Math.cos(lp) - fx) * far, pivot.y + fy * 30 + CAM.rise + (Math.sin(lp) - fy) * far, pivot.z + fz * 30 + rz + (Math.cos(y) * Math.cos(lp) - fz) * far);
+    }
     // shadows follow the camera focus
     this.env.follow(pivot, cam);
     if (this.camProbe) this.camProbe(pivot, dist);
@@ -1379,7 +1410,7 @@ export class Battle {
     this.stepMs = 0;
     if (!this.paused && !this.ended) {
       const t0 = performance.now();
-      const steps = dt > 0.025 ? 2 : 1;
+      const steps = dt > FRAME_SPLIT ? 2 : 1;
       for (let i = 0; i < steps && !this.ended; i++) this.step(dt / steps);
       this.stepMs = performance.now() - t0;
     }
