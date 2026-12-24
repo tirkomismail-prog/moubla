@@ -702,6 +702,8 @@ async function blowOf(battle, A, B, dir, { hold = 0, frames = 150, each = () => 
   const dt = 1 / 60;
   place(A, 0, 0, 0);
   place(B, 0, meleeWant(A.weapon, B.radius, false), Math.PI);
+  // (the clips' feet read every frame: worked out every stance's pose)
+  A.body.clipEager = true;
   steadyIdles([A, B]);
   for (let i = 0; i < 40; i++) {
     battle.time += dt;
@@ -833,6 +835,140 @@ test('the stance\'s rules (stance.js, the realistic body): a foot steps again, o
     // (the walk's own swing of the thigh 0.29 rad; turned with the pelvis
     // too, 0.48)
     assert.ok(range('thigh') <= 0.7 * range('pelvis'), `the thigh turns ${range('thigh').toFixed(3)} rad against his body as his pelvis turns ${range('pelvis').toFixed(3)}`);
+  } finally {
+    Math.random = keep;
+  }
+});
+
+test('mounting in the middle of a blow ends the realistic body\'s stance, as the low graphics\' rig ends it (Agent.lowBody): on foot again his legs are on the clips\' feet, not on feet planted where he mounted (8d51144: the ankles 0.86 m off him, a foot sliding 14 m back to him)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  const { bodyGauge, updateWorld } = await import('../src/battle/gauge.js');
+  const keep = Math.random;
+  try {
+    Math.random = mulberry32(46513);
+    const battle = stubBattle(true);
+    battle.looseHorses = [];
+    const A = man(battle, 0, 'sword_arming');
+    const B = man(battle, 1, 'sword_arming', null, 10, 10);
+    A.isPlayer = true;
+    battle.player = A;
+    place(A, 0, 0, 0);
+    place(B, 0, meleeWant(A.weapon, B.radius, false), Math.PI);
+    const dt = 1 / 60;
+    const frame = () => {
+      battle.time += dt;
+      A.action.t += dt;
+      A.animate(dt);
+      B.animate(dt);
+    };
+    for (let i = 0; i < 40; i++) frame();
+    // holding a cut, in the stance
+    const sp = A.weapon.speed * A.atkSpeed;
+    const id = ++battle.attackSeq;
+    A.setAction('windup', T.windup / sp, { dir: 'right', id, release: false, holdFor: 10 });
+    for (let i = 0; i < 30; i++) {
+      if (A.action.s === 'windup' && A.action.t >= A.action.dur) A.setAction('hold', 0, { dir: 'right', id, holdFor: 10 });
+      trackStrike(battle, A, dt);
+      frame();
+    }
+    assert.ok(A.body.legs.on && A.body.legs.ik, 'in the stance as he mounts');
+    // mounted as Battle.toggleMount does, the blow cut short; 15 m ridden
+    const h = A.makeHorse('courser', { colors: null });
+    h.pos = new THREE.Vector3(0.5, 0, 0.5);
+    A.mountHorse(h);
+    A.setupMeshes();
+    A.setAction('idle');
+    for (let i = 0; i < 180; i++) {
+      A.pos.z -= 15 / 180;
+      frame();
+    }
+    assert.ok(!A.body.legs.on && A.body.legs.w === 0, 'his stance over on the horse');
+    // and off it again (Battle.toggleMount)
+    h.speed = 0;
+    h.rider = null;
+    A.horse = null;
+    A.radius = 0.36;
+    A.pos = A.pos.clone();
+    A.pos.x += 1.1;
+    A.vel.set(0, 0, 0);
+    A.setupMeshes();
+    let worst = 0;
+    for (let i = 0; i < 40; i++) {
+      frame();
+      updateWorld(A);
+      for (const f of bodyGauge(A, battle.terrain).feet) worst = Math.max(worst, Math.hypot(f.ankle.x - A.pos.x, f.ankle.z - A.pos.z));
+    }
+    assert.ok(worst <= 0.3, `an ankle ${worst.toFixed(3)} m off him on foot again`);
+  } finally {
+    Math.random = keep;
+  }
+});
+
+test('the low graphics\' rig killed in his own blow, in the stance (Agent.lowBody): his hips eased back to their place and turn and his legs to their length as he falls, from as they were shown (8d51144: hips 0.27 m off and turned 0.34 rad for good, lying 0.4 m over the ground, the legs turning 0.47 rad in the first frame)', () => {
+  const keep = Math.random;
+  try {
+    Math.random = mulberry32(46514);
+    for (const [dir, behind] of [['right', false], ['left', false], ['overhead', false], ['thrust', false], ['right', true]]) {
+      const battle = stubBattle(false);
+      const A = man(battle, 0, 'sword_arming');
+      const F = man(battle, 1, 'sword_arming');
+      place(A, 0, 0, 0);
+      place(F, 0, 1.24 * meleeWant(A.weapon, F.radius, false), Math.PI);
+      F.hp = 1e9;
+      const dt = 1 / 30;
+      const r = A.rig;
+      const frame = () => {
+        battle.time += dt;
+        A.action.t += dt;
+        if (!A.alive) {
+          A.fallS += dt;
+          A.fallT = Math.min(1, A.fallT + dt / A.fallTime);
+        }
+        A.animate(dt);
+        F.animate(dt);
+        r.root.updateMatrixWorld(true);
+      };
+      for (let i = 0; i < 20; i++) frame();
+      const sp = A.weapon.speed * A.atkSpeed;
+      const id = ++battle.attackSeq;
+      A.setAction('windup', T.windup / sp, { dir, id, release: true });
+      let legs = null;
+      let touched = false;
+      for (let k = 0; k < 120 && (A.alive || A.fallT < 1); k++) {
+        const a = A.action;
+        if (A.alive) {
+          if (a.s === 'windup' && a.t >= a.dur) A.setAction('swing', T.swing / sp, { dir, id, hitDone: false, holdT: 0 });
+          const c = A.action;
+          if ((c.s === 'windup' || c.s === 'swing') && !c.hitDone) trackStrike(battle, A, dt);
+          if (c.s === 'swing' && !c.hitDone && c.t >= T.hitAt * c.dur) {
+            c.hitDone = true;
+            strikeHit(battle, A, { target: F, horse: false }, false);
+          }
+        }
+        frame();
+        if (A.alive && A.action.s === 'swing' && A.action.t >= T.hitAt * A.action.dur + 0.05) {
+          touched = A._lowTouched && Math.hypot(r.hips.position.x, r.hips.position.z) > 0.05;
+          legs = [r.legL.quaternion.clone(), r.legR.quaternion.clone()];
+          A.die(behind ? { pos: new THREE.Vector3(A.pos.x, 0, A.pos.z - 1.5) } : F, 'cut');
+          A.fallS = 0;
+          A.fallT = 0;
+        } else if (!A.alive && legs) {
+          const turn = Math.max(r.legL.quaternion.angleTo(legs[0]), r.legR.quaternion.angleTo(legs[1]));
+          assert.ok(turn <= 0.3, `${dir}${behind ? ' from behind' : ''}: the legs turned ${turn.toFixed(3)} rad in the first dead frame of 30 Hz`);
+          legs = null;
+        }
+      }
+      const name = `${dir}${behind ? ' from behind' : ''}`;
+      assert.ok(touched, `${name}: his hips moved by the stance as he died`);
+      assert.ok(!A.alive && A.fallT === 1, name);
+      assert.ok(Math.hypot(r.hips.position.x, r.hips.position.z) < 1e-9, `${name}: hips ${r.hips.position.x.toFixed(3)}, ${r.hips.position.z.toFixed(3)} off their place lying`);
+      assert.ok(r.hips.quaternion.angleTo(new THREE.Quaternion()) < 1e-6, `${name}: hips turned lying`);
+      assert.ok(r.legL.scale.y === 1 && r.legR.scale.y === 1, `${name}: legs stretched lying`);
+      // (lying flat on the ground: his hips at the height of the rule of
+      // 4.5 for a man on foot, within 3 cm of where a man not in a blow lies)
+      const hy = new THREE.Vector3().setFromMatrixPosition(r.hips.matrixWorld).y;
+      assert.ok(hy < 0.25, `${name}: his hips ${hy.toFixed(3)} m over the ground lying`);
+    }
   } finally {
     Math.random = keep;
   }

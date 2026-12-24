@@ -307,10 +307,11 @@ test('a new target, or a 90° turn of the aim with nobody, in the middle of a sw
     }
     let moved = null;
     const trace = [];
+    // (sampled until the hit: the point leaves the target after it)
     swing(battle, A, 'right', {
-      steps: 7,
+      steps: 9,
       each: (t) => {
-        if (t === null) return;
+        if (t === null || A.action.hitDone) return;
         if (!moved && t >= 0.03) {
           B.pos.x = -6;
           B.animate(0);
@@ -321,6 +322,8 @@ test('a new target, or a 90° turn of the aim with nobody, in the middle of a sw
       },
     });
     assert.ok(trace.length >= 4, `${trace.length} samples`);
+    // (the samples reach past SHIFT_TIME: the arrival below is checked)
+    assert.ok(trace.some(([t]) => t > SHIFT_TIME + 1 / 60), `the last sample ${trace[trace.length - 1][0].toFixed(3)} s after the change`);
     const goal = contactOf(battle, A, C, 'right', 0, false, { c: new THREE.Vector3() }).c;
     for (const [t, p, target] of trace) {
       // (whom the next step picks)
@@ -334,9 +337,9 @@ test('a new target, or a 90° turn of the aim with nobody, in the middle of a sw
     const turned = [];
     let at = null;
     swing(battle, A, 'right', {
-      steps: 7,
+      steps: 9,
       each: (t) => {
-        if (t === null) return;
+        if (t === null || A.action.hitDone) return;
         if (at === null && t >= 0.03) {
           A.aimYaw = A.faceYaw = Math.PI / 2;
           at = battle.time;
@@ -346,6 +349,7 @@ test('a new target, or a 90° turn of the aim with nobody, in the middle of a sw
     });
     const want = meleeWant(A.weapon, MAN_RADIUS, false);
     const aimed = new THREE.Vector3(want, 1.38, 0);
+    assert.ok(turned.some(([t]) => t > SHIFT_TIME + 1 / 60), `the last sample ${turned[turned.length - 1][0].toFixed(3)} s after the turn`);
     let first = null;
     for (const [t, p] of turned) {
       if (first === null) first = p.distanceTo(aimed);

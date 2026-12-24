@@ -199,8 +199,11 @@ export function trackStrike(battle, a, dt) {
     planStep(battle, a, s.target, act, st);
     st.fixed = act.s === 'swing';
   }
+  // (emptied once read: its agents would keep a finished battle alive)
+  NEAR.length = 0;
 }
-// (whom trackStrike asks about, kept for good)
+// (whom trackStrike asks about: filled by pickMeleeTarget, read by
+// planStep in the same call)
 const NEAR = [];
 
 // ---- the body in the blow (docs/soldiers-plan.md "Тіло в ударі") -------------------------

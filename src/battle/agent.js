@@ -803,7 +803,9 @@ const RIDE_OVER = [0.22, 0.24];
 // procedural one off the horse that runs on [1], his far leg kept out of it
 // by its turn as much as by the lift (lowOut, lowLevel: thrown up no more
 // than that needs, he topples over off it rather than rising over it); and
-// off one killed under him [2], his far thigh off its back as it falls)
+// off one killed under him [2], his far thigh off its back as it falls (a
+// saddle fall off a dead horse: falls.js planSaddleFall's `dead`, which only
+// tests take now))
 const RIDE_OVER_LEAST = [0.6, 0.6, 1.5];
 // (and his elbows and hands balls of this radius, m; the procedural body's
 // far knee as it comes over the croup [out to its side, up, ahead of his
@@ -1134,6 +1136,8 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const LOW_Q = new THREE.Quaternion();
+// (the hips' rest turn: lieRig)
+const IDENTITY_Q = new THREE.Quaternion();
 const LEAN_Q = new THREE.Quaternion();
 const LEAN_AXIS = new THREE.Vector3();
 // A rider's lean in a blow at a man on foot (Agent.riderLean): as far as
@@ -1199,15 +1203,13 @@ export class Agent {
     this.loaded = true;
     this.fallT = 0;
     // his fall's own length (s; a rider's: his path's, falls.js), the time
-    // into it (s), a rider's path (falls.js fallPlan), and the horse that
-    // died under him as he dies of it (killHorse: he falls from its saddle)
+    // into it (s), a rider's path (falls.js fallPlan)
     this.fallTime = FALL_TIME;
     this.fallS = 0;
     // (dead on his hands and knees or getting up from his throw: how far
     // into it, s; -1 not: lieReach)
     this.riseAt = -1;
     this.fallPlan = fallPlan();
-    this.fellFrom = null;
     // thrown off his horse as it dies under him (killHorse: falls.js
     // planThrow), who killed it (the 5 hit points of his fall are his), and
     // his separation coming back once he is up (Battle.separate: on, for
@@ -1869,10 +1871,9 @@ export class Agent {
     this.couched = false;
     // (the string let go, the arrow on it gone)
     this.drawString(null, false);
-    // the horse he falls from: his own, or the one killed under him
-    // (killHorse)
-    const saddle = this.horse || this.fellFrom;
-    this.fellFrom = null;
+    // the horse he falls from: his own, living (one killed under him has
+    // thrown him off it: killHorse)
+    const saddle = this.horse;
     // (thrown off his dying horse, `tt` s into it as his pos was last put:
     // killHorse, integrate)
     const thrown = this.throwPlan.on;
@@ -2264,7 +2265,10 @@ export class Agent {
       out[8] = far[3];
       out[9] = far[4];
     }
-    this.rig.root.updateMatrixWorld(true);
+    // (the realistic body's bones are in its own space: only its object's
+    // world matrix is needed; the procedural rig's getWorldPosition brings
+    // each piece's ancestors up to date itself)
+    if (this.body) this.body.object.updateWorldMatrix(true, false);
     const at = (o, v) => (this.body ? v.setFromMatrixPosition(RB.m.multiplyMatrices(this.body.object.matrixWorld, o.matrixWorld)) : o.getWorldPosition(v));
     const r = this.rig;
     const B = this.body && this.body.bones;
@@ -4230,7 +4234,14 @@ export class Agent {
         // from his death on)
         // (and his feet no higher over the ground than this since: lieRig)
         prev: lie.shown && !lie.ride ? { s: 0, q: [r.legL.quaternion.clone(), r.legR.quaternion.clone()], arms: [r.armL.quaternion.clone(), r.armR.quaternion.clone()], as: 0, fy: [Infinity, Infinity] } : null,
+        // (killed in a blow, his hips moved and turned and his legs held
+        // by the stance as he died (lowBody, _lowTouched): eased back from
+        // there as he falls, as lowBody's own reset would put them, his
+        // legs from as they were shown, twist and all)
+        stance: this._lowTouched ? { hx: r.hips.position.x, hz: r.hips.position.z, hq: r.hips.quaternion.clone(), sl: r.legL.scale.y, sr: r.legR.scale.y, legs: [r.legL.quaternion.clone(), r.legR.quaternion.clone()] } : null,
       };
+      // (the limbs lying are worked out from his hips where they rest)
+      if (lie.rig.stance) r.hips.position.x = r.hips.position.z = 0;
       // (how high its feet were over the ground as last shown)
       if (lie.rig.prev) {
         for (let i = 0; i < 2; i++) {
@@ -4284,6 +4295,18 @@ export class Agent {
     else {
       r.legL.rotation.set(g[0] + (k.leg_l[0] - g[0]) * w, 0, g[1] + (k.leg_l[1] - g[1]) * w);
       r.legR.rotation.set(g[2] + (k.leg_r[0] - g[2]) * w, 0, g[3] + (k.leg_r[1] - g[3]) * w);
+    }
+    if (k.stance) {
+      const u = k.stance;
+      r.hips.position.x = u.hx * (1 - w);
+      r.hips.position.z = u.hz * (1 - w);
+      r.hips.quaternion.slerpQuaternions(u.hq, IDENTITY_Q, w);
+      r.legL.scale.y = u.sl + (1 - u.sl) * w;
+      r.legR.scale.y = u.sr + (1 - u.sr) * w;
+      if (!lie.ride) {
+        r.legL.quaternion.slerpQuaternions(u.legs[0], F.q.copy(r.legL.quaternion), w);
+        r.legR.quaternion.slerpQuaternions(u.legs[1], F.q.copy(r.legR.quaternion), w);
+      }
     }
     r.armL.quaternion.slerpQuaternions(k.from_l, k.arm_l, w);
     r.armR.quaternion.slerpQuaternions(k.from_r, k.arm_r, w);

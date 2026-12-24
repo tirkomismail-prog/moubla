@@ -1219,6 +1219,13 @@ export const RIDE_FALL = {
 // (liftOut: a limb pointing this near the upright, as the sine of its tilt,
 // is turned about the body's forward line, the more the nearer)
 const LIFT_AXIS = 0.3;
+// (fallen from the saddle: his elbows and knees turned up off the ground no
+// faster than this, rad/s: jointLift)
+const RIDE_JOINT_RATE = 14;
+// (no more than this, rad; and only with his forward line this far off the
+// upright, as the sine of its tilt)
+const RIDE_JOINT_MOST = 2;
+const RIDE_JOINT_LEVEL = 0.5;
 // (legOut's: a leg's hip, knee, ankle and ball, and where they are in the
 // world)
 const LEG_CHAIN = [['thigh_l', 'calf_l', 'foot_l', 'ball_l'], ['thigh_r', 'calf_r', 'foot_r', 'ball_r']];
@@ -1414,6 +1421,15 @@ export class SkinnedHuman {
     this.rest = { done: false, pelvis: new THREE.Vector3(), hip: [new THREE.Vector3(), new THREE.Vector3()], shoulder: [new THREE.Vector3(), new THREE.Vector3()] };
     this.fallBones = null;
     this.clipFeet = [0, 1].map(() => ({ x: 0, y: 0, z: 0, q: new THREE.Quaternion(), flat: new THREE.Quaternion(), hip: new THREE.Vector3(), knee: new THREE.Vector3(), ankle: new THREE.Vector3() }));
+    // (the clips' feet worked out only when a stance's pose needs them:
+    // stanceUpdate's `fresh`, legsAndHips; whether they were this pose;
+    // clipEager: every stance's pose, as a gauge reading them asks)
+    this.clipFresh = false;
+    this.clipEager = false;
+    this.clipFeetFn = () => {
+      this.clipFeetNow();
+      this.clipFresh = true;
+    };
     this.bodyShown = { yaw: 0, fwd: 0, side: 0, drop: 0 };
     this.rootInv = null;
     this.rootScale = 1;
@@ -1673,6 +1689,12 @@ export class SkinnedHuman {
     for (let i = 0; i < turned.length; i += 2) turned[i + 1].copy(turned[i].quaternion);
     // (in a blow the legs and the pelvis' place too: blowing)
     const blowing = !agent.horse && this.blowing(agent);
+    // (mounted mid-blow: his stance over, its feet not kept for when he
+    // is next on foot, as the low graphics' rig ends it: Agent.lowBody)
+    if (agent.horse && this.legs.on) {
+      this.legs.on = false;
+      this.legs.w = 0;
+    }
     if (blowing) {
       for (let i = 0; i < legs.length; i++) this.legKept[i].copy(legs[i].quaternion);
       this.pelvisKept.copy(b.pelvis.position);
@@ -1872,6 +1894,7 @@ export class SkinnedHuman {
     // (the living pose of this frame kept; its feet and knees in his own
     // space: he gets up onto them; not posed this frame (pose), as it was)
     if (live) {
+      H.liveAt = H.at;
       for (let i = 0; i < bones.length; i++) H.live[i].copy(bones[i].quaternion);
       H.pelvisLive.copy(b.pelvis.position);
       refresh(b.pelvis);
@@ -2453,6 +2476,9 @@ export class SkinnedHuman {
       const bones = this.thrownBones();
       H = this.thrownHeld = {
         at: NaN,
+        // (the throw (its `at`) whose living pose has been kept in `live`:
+        // thrown)
+        liveAt: NaN,
         bones,
         held: bones.map(() => new THREE.Quaternion()),
         live: bones.map(() => new THREE.Quaternion()),
@@ -2519,8 +2545,14 @@ export class SkinnedHuman {
       return;
     }
     if (!this.thrownKept) return;
-    for (let i = 0; i < H.bones.length; i++) H.bones[i].quaternion.copy(H.live[i]);
-    this.bones.pelvis.position.copy(H.pelvisLive);
+    // (until his living pose has been kept in this throw (thrown fast, it
+    // is not posed till THROWN_LIVE s before te), the pose he was shown in
+    // as it began: what the clips left last, kept by a bone whose clip
+    // value does not change as the mixer takes up again)
+    const kept = H.liveAt === H.at;
+    const back = kept ? H.live : H.held;
+    for (let i = 0; i < H.bones.length; i++) H.bones[i].quaternion.copy(back[i]);
+    this.bones.pelvis.position.copy(kept ? H.pelvisLive : H.pelvisHeld);
     // (and what he holds turned back as it was held, once he is up)
     if (!thrown && H.weaponOn && agent.weaponMesh) agent.weaponMesh.quaternion.copy(H.weaponQ);
     this.thrownKept = false;
@@ -2554,8 +2586,13 @@ export class SkinnedHuman {
     // (beyond IK_DIST no stance at all: his spine alone turns, his legs on
     // the clips)
     if (S.on || (near && (a.s === 'windup' || a.s === 'hold') && agent.vel.x * agent.vel.x + agent.vel.z * agent.vel.z < STANCE.start * STANCE.start)) {
-      this.clipFeetNow();
-      stanceUpdate(S, agent, this.clipFeet, now, dt, near, this.groundFn || (this.groundFn = groundOf(battle.terrain)));
+      // (the clips' feet worked out the first time the stance needs them,
+      // and for the IK's blend from the clips' legs as its weight comes or
+      // goes (standLegs): here, before the pelvis moves)
+      this.clipFresh = false;
+      if (this.clipEager) this.clipFeetFn();
+      stanceUpdate(S, agent, this.clipFeet, now, dt, near, this.groundFn || (this.groundFn = groundOf(battle.terrain)), this.clipFresh ? null : this.clipFeetFn);
+      if (!this.clipFresh && S.on && S.ik && S.w > 0 && S.w < 1) this.clipFeetFn();
       if (S.setOff) {
         // (walked off: into the walk with the foot that stepped ahead)
         const walk = this.actions.walk && this.actions.walk.clip;
@@ -2648,8 +2685,9 @@ export class SkinnedHuman {
       const foot = legs[4 * i + 2];
       const ball = legs[4 * i + 3];
       const info = i ? this.limbs.leg_r : this.limbs.leg_l;
-      // (the ankle and the foot's turn in his own space)
-      const T = SL2.t.set(c.x + (f.sx - c.x) * wf, c.y + (f.sy - c.y) * wf + lift, c.z + (f.sz - c.z) * wf).applyMatrix4(U.toLocal);
+      // (the ankle and the foot's turn in his own space; the clips' feet
+      // not looked at with the whole weight on the stance's: legsAndHips)
+      const T = wf === 1 ? SL2.t.set(f.sx, f.sy + lift, f.sz).applyMatrix4(U.toLocal) : SL2.t.set(c.x + (f.sx - c.x) * wf, c.y + (f.sy - c.y) * wf + lift, c.z + (f.sz - c.z) * wf).applyMatrix4(U.toLocal);
       const q = SL2.q.copy(c.q).slerp(f.sq, wf).premultiply(inv);
       refresh(thigh);
       const hip = SL2.hip.setFromMatrixPosition(thigh.matrixWorld);
@@ -3375,6 +3413,10 @@ export class SkinnedHuman {
     // (dead getting up, as he lies too: his legs as riseLegs keeps them)
     if (g >= 1 && !rise) {
       for (let i = LEGS; i < FALL_BONES.length; i++) f.bones[i].quaternion.copy(f.to[i]);
+      // (a rider's knees and elbows let down as he lies, as fast as they
+      // were lifted: jointLift)
+      const L = f.lift;
+      if (plan && (L[0] || L[1] || L[2] || L[3])) this.rideJoints(agent);
     } else if (plan) {
       this.rideOff(agent, plan, tau);
     } else if (agent.lie.shown) {
@@ -3585,6 +3627,65 @@ export class SkinnedHuman {
       if (this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], RIDE_FALL.foot * k, i, RIDE_FALL.share)) this.liftOut(agent, b[CALVES[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 1);
       if (this.liftOut(agent, b[UPPERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, RIDE_FALL.share)) this.liftOut(agent, b[LOWERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, 1);
     }
+    this.rideJoints(agent);
+  }
+
+  // (fallen from the saddle: his knees and elbows over the ground, jointLift)
+  rideJoints(agent) {
+    const b = this.bones;
+    const k = this.k;
+    for (let i = 0; i < 2; i++) {
+      this.jointLift(agent, b[THIGHS[i]], b[CALVES[i]], b[FEET[i]], RIDE_FALL.foot * k, i, 2 + i);
+      this.jointLift(agent, b[UPPERARMS[i]], b[LOWERARMS[i]], b[HANDS[i]], RIDE_FALL.hand * k, i, i);
+    }
+  }
+
+  // (fallen from the saddle: a limb's middle joint (`lower`'s origin) kept
+  // THROWN_JOINT m over the ground, as a thrown rider's (rolled onto, a limb
+  // under him would go into it): the limb turned about its root (`upper`'s
+  // origin) and his forward line, out from or in to his side, the nearer
+  // way, as far as lifts the joint so, the turn (fallen.lift[slot]) no more
+  // than RIDE_JOINT_MOST rad, changing no faster than RIDE_JOINT_RATE
+  // rad/s (a limb hanging straight down would be flung up at once; about a
+  // line of his own body, not of the limb's way, which swings round as it
+  // nears the upright); its end (`end`) then `clear` m over the ground,
+  // turned about the joint. His own space, U his root.)
+  jointLift(agent, upper, lower, end, clear, i, slot) {
+    const f = this.fallen;
+    const last = f.lift[slot];
+    const w = lower.getWorldPosition(JU.w).applyQuaternion(U.q).add(U.p);
+    const need = agent.battle.terrain.heightAt(w.x, w.z) + THROWN_JOINT * this.k - w.y;
+    if (need <= 0 && last === 0) return;
+    const j = JU.j.setFromMatrixPosition(lower.matrixWorld);
+    const u = JU.u.copy(j).sub(JU.a.setFromMatrixPosition(upper.matrixWorld));
+    // (his forward line: the joint's way off it, u, and square to both, v)
+    u.z = 0;
+    const rho = u.length();
+    let th = 0;
+    if (need > 0 && rho > 1e-4) {
+      u.divideScalar(rho);
+      const v = JU.v.set(-u.y, u.x, 0);
+      // (the world's up in his own space: how high the joint goes as it
+      // turns)
+      const up = JU.up.set(0, 1, 0).applyQuaternion(JU.q.copy(U.q).invert());
+      const uy = u.dot(up);
+      const vy = v.dot(up);
+      // (not with his forward line near the upright: the turn would swing
+      // the limb round over the ground, not up off it)
+      const A = Math.hypot(uy, vy);
+      if (A > RIDE_JOINT_LEVEL) {
+        const best = Math.atan2(vy, uy);
+        const alpha = Math.acos(clamp((uy + need / rho) / A, -1, 1));
+        th = best >= 0 ? Math.max(0, best - alpha) : Math.min(0, best + alpha);
+      }
+    }
+    th = clamp(th, -RIDE_JOINT_MOST, RIDE_JOINT_MOST);
+    const dt = this.poseDt;
+    if (dt > 0) th = last + clamp(th - last, -RIDE_JOINT_RATE * dt, RIDE_JOINT_RATE * dt);
+    f.lift[slot] = th;
+    if (th === 0) return;
+    rotateWorld(upper, JU.r.setFromAxisAngle(Z, th));
+    if (this.liftOut(agent, lower, end, clear, i, 1)) refresh(end);
   }
 
   // A limb (`upper` its root bone, `end` the bone at its end) turned up about
@@ -3906,7 +4007,9 @@ export class SkinnedHuman {
     // and whether each knee was on the ground: riseLegs)
     const footLift = lie.rise ? feetFrom.map((p) => Math.min(0.06 * this.k, p.y - terrain.heightAt(p.x, p.z))) : null;
     const kneesDown = lie.rise ? kneesFrom.map((p) => p.y - terrain.heightAt(p.x, p.z) < RISE_KNEE_DOWN * this.k) : null;
-    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown };
+    // (fallen from the saddle: each elbow's and knee's turn up off the
+    // ground, rad: jointLift)
+    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown, lift: [0, 0, 0, 0] };
   }
 
   // Where his body will lie on the ground (once layDown has worked it out),

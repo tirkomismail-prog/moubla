@@ -787,10 +787,9 @@ function fallWatch(b, track) {
   const ctx = (a, at = a.pos) => ({ t0: b.time, forced: rec.forced, every: b.camera.position.distanceTo(at) < 17 ? 1 : b.camera.position.distanceTo(at) < 45 ? 2 : 4 });
   proto.die = function (killer, dtype) {
     if (!this.alive || this.battle !== b) return die.call(this, killer, dtype);
-    // (in the saddle, or of the 5 hit points his horse's death took:
-    // Agent.killHorse, fellFrom; that one followed apart, not a death in
-    // the saddle)
-    const h = this.horse || this.fellFrom;
+    // (in the saddle; one killed by the 5 hit points his horse's death took
+    // dies thrown off it, Agent.killHorse, not in the saddle)
+    const h = this.horse;
     let pre = null;
     if (h) {
       const limbs = track ? limbsOf(this) : null;
@@ -2070,6 +2069,8 @@ function stanceBlow(b, A, B, dir, opts = {}) {
   const f = opts.f || 1;
   place(b, A, 0, 0, 0);
   place(b, B, 0, f * want, Math.PI);
+  // (the clips' feet read every frame below: worked out every stance's pose)
+  if (A.body) A.body.clipEager = true;
   const cam = b.camera.position.clone();
   if (opts.camera) {
     b.camera.position.set(opts.camera, b.terrain.heightAt(opts.camera, 0) + 2, 0);

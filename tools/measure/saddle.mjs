@@ -30,7 +30,10 @@
 // (horseParts: the one running on, or the dead one), as the plan's rule asks
 // (horseEntry, below); against the trees and rocks (every frame) and the
 // dead horses lying (the head, pelvis, hands and feet); the head, pelvis,
-// hands and feet under the ground (cm, every frame after he touches it) and
+// hands and feet under the ground (cm, every frame after he touches it),
+// the realistic body's elbows and knees and the skull (limbsOf's head
+// capsule) under it (cm, every frame, and how long a joint is over 5 cm
+// under, s) and
 // over it as he lies (on the slope: -3..+30 cm, the rule of 4.5); his feet
 // out of the stirrups (each foot's way less the pelvis' in the first 0.1 and
 // 0.2 s, and its distance from the stirrup then: m); his pos off his pelvis
@@ -230,6 +233,9 @@ function bone(a, name, out = v3()) {
   return out.fromArray([0, -0.9, 0]).applyMatrix4(leg.matrixWorld);
 }
 const POINTS = ['head', 'pelvis', 'hand_l', 'hand_r', 'foot_l', 'foot_r'];
+// (and the realistic body's elbows and knees, the joints' middles: their
+// bones' origins)
+const JOINTS = ['lowerarm_l', 'lowerarm_r', 'calf_l', 'calf_r'];
 // (his trunk's top, for its long axis from the pelvis: the realistic body's
 // neck bone, the procedural rig's neck; and his head's middle: the realistic
 // body's head bone, the procedural head's skull, models.js headGeo)
@@ -439,6 +445,8 @@ function runCase(c) {
     fr.ground = ground.f(fr.pelvis.x, fr.pelvis.z);
     // (the horse he fell from)
     fr.limbs = G.limbsOf(a);
+    // (the realistic body's elbows and knees: under the ground, joints)
+    if (a.body) fr.joints = JOINTS.map((n) => bone(a, n));
     fr.parts = h.alive || h.rig ? horsePartsNow(h) : null;
     if (TRACE) fr.turns = tops.map((o, j) => +o.quaternion.angleTo(prevQ[j]).toFixed(2));
     for (let j = 0; j < tops.length; j++) {
@@ -758,6 +766,36 @@ function runCase(c) {
   out.underOf = deepestOf;
   out.handsUnderCm = +(deepestHands * 100).toFixed(2);
   out.handsUnderAt = handsAt;
+  // the elbows and knees (the realistic body's) and the skull (gauge.js
+  // limbsOf's head: its capsule's lowest) under the ground, all his fall: cm,
+  // the deepest; how long a joint is more than 5 cm under (s)
+  {
+    let jd = 0;
+    let jOf = null;
+    let jUnder = 0;
+    let sd = 0;
+    for (const fr of frames) {
+      if (fr.joints) {
+        let any = false;
+        for (let j = 0; j < JOINTS.length; j++) {
+          const p = fr.joints[j];
+          const d = p.y - ground.f(p.x, p.z);
+          if (d < jd) {
+            jd = d;
+            jOf = `${JOINTS[j]}@${fr.t.toFixed(3)}`;
+          }
+          if (d < -0.05) any = true;
+        }
+        if (any) jUnder += DT;
+      }
+      const sk = fr.limbs.find((l) => l.name === 'head');
+      if (sk) sd = Math.min(sd, Math.min(sk.a.y - ground.f(sk.a.x, sk.a.z), sk.b.y - ground.f(sk.b.x, sk.b.z)) - sk.r);
+    }
+    out.jointsUnderCm = +(jd * 100).toFixed(2);
+    out.jointsUnderOf = jOf;
+    out.jointsUnder5s = +jUnder.toFixed(3);
+    out.skullUnderCm = +(sd * 100).toFixed(2);
+  }
   out.lying = Object.fromEntries(POINTS.map((n) => [n, +((last[n].y - ground.f(last[n].x, last[n].z)) * 100).toFixed(1)]));
   // the feet out of the stirrups: each foot's way less the pelvis' over the
   // first 0.1 and 0.2 s, and its distance from its stirrup then
@@ -978,6 +1016,12 @@ const summary = {
   underCm: of((x) => x.underCm),
   underOver3cm: each.filter((x) => x.underCm < -3).length,
   handsUnderCm: of((x) => x.handsUnderCm),
+  jointsUnderCm: of((x) => x.jointsUnderCm),
+  jointsUnderOver5cm: each.filter((x) => x.jointsUnderCm < -5).length,
+  jointsUnderOver15cm: each.filter((x) => x.jointsUnderCm < -15).length,
+  jointsUnder5s: of((x) => x.jointsUnder5s),
+  skullUnderCm: of((x) => x.skullUnderCm),
+  skullUnderOver8cm: each.filter((x) => x.skullUnderCm < -8).length,
   lyingSlope: Object.fromEntries(POINTS.map((n) => [n, of((x) => x.lying[n], each.filter((x) => x.kind === 'slope' && !x.horseDeath))])),
   lyingSlopeOutside: each.filter((x) => x.kind === 'slope' && !x.horseDeath && POINTS.some((n) => x.lying[n] < -3 || x.lying[n] > 30)).length,
   itemsFromPelvis: of((x) => x.itemsFromPelvis),

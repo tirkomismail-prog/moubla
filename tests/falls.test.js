@@ -311,7 +311,7 @@ function pointOf(a, n) {
   return new THREE.Vector3(0, -0.9, 0).applyMatrix4(n === 'foot_l' ? r.legL.matrixWorld : r.legR.matrixWorld);
 }
 
-test('a rider killed in the saddle (the realistic body on the realistic horse, and the procedural ones): his root as it was in the saddle (<= 3 cm, <= 3°), his pelvis leaving at the planned speed (+-10 %), his feet with him out of the stirrups, no bone turning over 0.25 rad in a 60 Hz frame as he leaves the saddle and goes over (the procedural legs no more than 0.28 rad in a 30 Hz frame all the way), the horse kept out of (a part of him apart from it in the saddle never in it; one in it never deeper and out by 0.15 s), his pos on his pelvis and at its end where he lies, his own fall time, his head, pelvis and feet never more than 3 cm under the ground and his hands 5', { skip: !built && 'dist/characters.js not built' }, async () => {
+test('a rider killed in the saddle (the realistic body on the realistic horse, and the procedural ones): his root as it was in the saddle (<= 3 cm, <= 3°), his pelvis leaving at the planned speed (+-10 %), his feet with him out of the stirrups, no bone turning over 0.25 rad in a 60 Hz frame as he leaves the saddle and goes over (the procedural legs no more than 0.28 rad in a 30 Hz frame all the way), the horse kept out of (a part of him apart from it in the saddle never in it; one in it never deeper and out by 0.15 s), his pos on his pelvis and at its end where he lies, his own fall time, his head, pelvis and feet never more than 3 cm under the ground, his hands 5 and the realistic body\'s elbows and knees 12', { skip: !built && 'dist/characters.js not built' }, async () => {
   await loadRealistic();
   for (const standard of [true, false]) {
     seeded(46411, () => {
@@ -354,6 +354,15 @@ test('a rider killed in the saddle (the realistic body on the realistic horse, a
           for (const [n, most] of [['head', 0.03], ['pelvis', 0.03], ['hand_l', 0.05], ['hand_r', 0.05], ['foot_l', 0.03], ['foot_r', 0.03]]) {
             const at = pointOf(a, n);
             assert.ok(at.y >= battle.terrain.heightAt(at.x, at.z) - most, `${name}: ${n} ${at.y - battle.terrain.heightAt(at.x, at.z)} m under the ground at ${t}`);
+          }
+          // (the realistic body's elbows and knees: rolled onto, kept out of
+          // the ground as fast as they may turn, character.js jointLift; on
+          // 8d51144 a forearm went 23 cm into it at 11 m/s)
+          if (a.body) {
+            for (const n of ['lowerarm_l', 'lowerarm_r', 'calf_l', 'calf_r']) {
+              const at = pointOf(a, n);
+              assert.ok(at.y >= battle.terrain.heightAt(at.x, at.z) - 0.12, `${name}: ${n} ${at.y - battle.terrain.heightAt(at.x, at.z)} m under the ground at ${t}`);
+            }
           }
           if (a.settled && settledAt == null) settledAt = a.fallS;
           // pos on the ground under his pelvis (off it by no more than the

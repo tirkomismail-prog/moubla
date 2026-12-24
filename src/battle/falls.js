@@ -31,9 +31,12 @@
 //   slope, lifted over its back as he is drawn: PLAN_LIFT) or falls under
 //   him (horseClear);
 // - the horse: a loose one goes on as Battle.updateHorses moves it
-//   (horseWay); a dead one (his horse killed under him, Agent.killHorse)
-//   falls onto its side where it was (horse.js fall), and lies there
-//   (inDeadHorse).
+//   (horseWay). (A horse killed under a living rider throws him off it,
+//   Agent.killHorse, planThrow below, and slides to where it lies:
+//   planHorseSlide. The saddle fall off a dead horse (planSaddleFall's
+//   `dead`: it falls onto its side where it was and lies there,
+//   inDeadHorse) is only reached from tests now: Agent.die hands
+//   planSaddleFall a living horse.)
 //
 // - over the horse (overHorse, overLift: a pose's matter, the path stays as
 //   planned): a body thrown up over the back of the horse that runs on from
@@ -104,14 +107,15 @@ export const FALL = {
   // eased out over `slideOver` s
   slideOff: [0.8, 1],
   slideOver: 0.5,
-  // (off a horse killed under him, past its legs as it lies: inDeadHorse)
+  // (off a horse killed under him, past its legs as it lies: inDeadHorse;
+  // planSaddleFall's `dead`, only tests take it)
   slideOffDead: [1.3, 1.6],
   // (on along the horse's way as he slides off, m/s: tried in turn)
   slideOn: [0, 1.5, -1, 3, -2],
   // (off a horse killed under him with no room on the side it does not fall
   // to, thrown over it as it goes down: this far to its other side, m, past
   // where it lies and his lying points' clearance: DEAD_ACROSS, lieR,
-  // lieClear)
+  // lieClear; planSaddleFall's `dead`, only tests take it)
   overDead: [2.7, 2.95],
   // trees, rocks and dead horses within this of the horse looked at (m)
   near: 9,
@@ -1610,7 +1614,9 @@ const LEG_SQUARE = 0.2;
 // The fall of a rider killed in the saddle, planned (into the plan `p`):
 // `r` { x, z: his horse's place as he dies; yaw, speed: its heading and
 // speed; id: his; fromX, fromZ: where the blow came from (NaN: from
-// nowhere); dead: 1 if the horse died under him (it falls to fallDir) }; the
+// nowhere); dead: 1 if the horse died under him (it falls to fallDir: only
+// tests ask it now; a horse killed under a living rider throws him,
+// Agent.killHorse, planThrow, so Agent.die hands this a living one) }; the
 // battle's terrain and its trees, rocks (obstaclesNear), dead horses
 // (deadHorses) and bodies lying (corpses: their lieAt, as each was worked
 // out to lie as he died). Returns p.
@@ -2446,11 +2452,13 @@ function horseOf(p, h, terrain) {
   S.f.set(HF.f);
   S.on = true;
 }
-// The search (planHorseSlide, planThrow) run WARM_TIMES times as a battle
+// The search (planHorseSlide, planThrow; and planSaddleFall and overHorse,
+// a rider's death in the saddle) run WARM_TIMES times as a battle
 // begins (Battle's constructor, once its ground and its trees' grid are
 // built): the browser compiles it then, on the battle's own ground and trees
 // (its terrain, obstaclesNear: what the search calls in the battle), not at
-// the first horse killed under a living rider, where a search not yet
+// the first horse killed under a living rider (or the first rider killed in
+// the saddle), where a search not yet
 // compiled takes some 0.1-0.3 ms (the first 3 ms). A made-up horse by the
 // battle's first tree or rock (or at its middle), a dead horse, a body lying
 // and a man of its own about it: it reads the battle's ground and trees and
@@ -2501,6 +2509,31 @@ export function warmThrow(battle, times = WARM_TIMES) {
     h.pos.z = z;
     planHorseSlide(h, terrain, view);
     planThrow(p, { x, z, yaw: h.slideYaw, speed: v, id: -1 - i, horse: h, at: 0 }, terrain, view);
+  }
+  // (and the fall of a rider killed in the saddle, Agent.die: its path and
+  // place, struck from either side, and how fast he is thrown up over the
+  // horse's back as his body is drawn, the realistic horse's and the
+  // procedural one's: Agent.lieLayout)
+  const balls = new Float64Array(BALL * 6);
+  for (let k = 0; k < 6; k++) {
+    balls[BALL * k] = 0.1 * (k - 2);
+    balls[BALL * k + 1] = 0.05 * k;
+    balls[BALL * k + 3] = 0.12;
+    balls[BALL * k + 4] = 0xff;
+  }
+  for (let i = 0; i < times; i++) {
+    const v = WARM_SPEEDS[i % WARM_SPEEDS.length];
+    const yaw = 0.3 * (i % 7) - 0.9;
+    const near = i % 3 === 0 && obs && obs.length;
+    const x = near ? obs[0].x - Math.sin(yaw) * WARM_AHEAD : cx;
+    const z = near ? obs[0].z - Math.cos(yaw) * WARM_AHEAD : cz;
+    const side = i & 1 ? 1 : -1;
+    h.pos.x = x;
+    h.pos.z = z;
+    h.yaw = yaw;
+    h.speed = v;
+    planSaddleFall(p, { x, z, yaw, speed: v, id: -1 - i, fromX: x + side * Math.cos(yaw), fromZ: z - side * Math.sin(yaw), dead: 0, fallDir: 1, horse: h }, terrain, view);
+    overHorse(p, terrain, i & 1 ? LOW_HORSE_BACK : HORSE_BACK, balls, 0.1, 0.9, 0.2);
   }
 }
 const WARM_AHEAD = 2.4;
