@@ -464,7 +464,8 @@ function bodyWatch(b) {
   // planted feet's slides and its knees; the AI's speed across the line to
   // his foe from his windup until the foot is back (Agent.footBack); where
   // a blow's step lands (its foot from his foe's middle and from anyone
-  // else's)
+  // else's; the share of blows with no step, and anyone else's from where
+  // the steps that moved it land: strike.js planStep)
   const legsWalk = [];
   const inStance = [];
   const stanceSlides = [];
@@ -472,6 +473,9 @@ function bodyWatch(b) {
   const across = [];
   const stepFoe = [];
   const stepOther = [];
+  const stepMoved = [];
+  let stepN = 0;
+  let stepNone = 0;
   const landed = new Map();
   return {
     frame(dt) {
@@ -513,6 +517,10 @@ function bodyWatch(b) {
           }
           if (foe) stepFoe.push(Math.hypot(foe.pos.x - f.x, foe.pos.z - f.z));
           if (Number.isFinite(other)) stepOther.push(other);
+          // (no step: no room for it, his foot where it stood)
+          stepN++;
+          if (!L.len) stepNone++;
+          else if (Number.isFinite(other)) stepMoved.push(other);
         }
         if (cam.distanceTo(a.pos) >= NEAR) continue;
         const rest = a.body ? restHeights(a.body) : null;
@@ -598,7 +606,7 @@ function bodyWatch(b) {
           slideOver3cm: shareOf(stanceSlides, (d) => d > 0.03),
           knee: { p95: stats(knees).p95, max: stats(knees).max },
           acrossMs: { n: across.length, p50: stats(across).p50, p95: stats(across).p95, max: stats(across).max },
-          step: { n: stepFoe.length, foeMin: stats(stepFoe).p10 != null ? r3(Math.min(...stepFoe)) : null, under05: shareOf(stepFoe, (d) => d < 0.5), otherMin: stepOther.length ? r3(Math.min(...stepOther)) : null, under04: shareOf(stepOther, (d) => d < 0.4) },
+          step: { n: stepFoe.length, foeMin: stats(stepFoe).p10 != null ? r3(Math.min(...stepFoe)) : null, under05: shareOf(stepFoe, (d) => d < 0.5), otherMin: stepOther.length ? r3(Math.min(...stepOther)) : null, under04: shareOf(stepOther, (d) => d < 0.4), none: stepN ? r3(stepNone / stepN) : null, movedOtherMin: stepMoved.length ? r3(Math.min(...stepMoved)) : null, movedUnder04: shareOf(stepMoved, (d) => d < 0.4) },
         },
       };
     },
@@ -705,7 +713,7 @@ async function meleeMode(game, show, ctx) {
       o ? `Хребет (удар і відновлення, кістки): понад 0,9 рад ${pc(o.spine.swingRecover.bones.over09)}, понад 1 рад ${pc(o.spine.swingRecover.bones.over1)}, найбільше ${num(o.spine.swingRecover.bones.max, 2)} рад` : null,
       o ? `Кадри удару ШІ з кліпом ходи (вага > 0,5): ${pc(o.walkClips.swingOver05)}; ноги на кліпі ходи, не в стійці: ${pc(o.walkClips.swingLegsWalk)}` : null,
       o ? `Стійка: ${pc(o.stance.attackShare)} кадрів атаки; стопа в ній ковзає p50/p95/макс ${o.stance.slideCm.p50}/${o.stance.slideCm.p95}/${o.stance.slideCm.max} см, понад 3 см ${pc(o.stance.slideOver3cm)}; коліно від стопи p95 ${num(o.stance.knee.p95, 2)}, макс ${num(o.stance.knee.max, 2)} рад` : null,
-      o ? `ШІ в ударі впоперек лінії до ворога: p50/p95/макс ${num(o.stance.acrossMs.p50, 2)}/${num(o.stance.acrossMs.p95, 2)}/${num(o.stance.acrossMs.max, 2)} м/с; крок (${o.stance.step.n}): до ворога ≥ ${num(o.stance.step.foeMin, 2)} м (ближче 0,5 — ${pc(o.stance.step.under05)}), до інших ≥ ${num(o.stance.step.otherMin, 2)} м (ближче 0,4 — ${pc(o.stance.step.under04)})` : null,
+      o ? `ШІ в ударі впоперек лінії до ворога: p50/p95/макс ${num(o.stance.acrossMs.p50, 2)}/${num(o.stance.acrossMs.p95, 2)}/${num(o.stance.acrossMs.max, 2)} м/с; крок (${o.stance.step.n}): до ворога ≥ ${num(o.stance.step.foeMin, 2)} м (ближче 0,5 — ${pc(o.stance.step.under05)}), до інших ≥ ${num(o.stance.step.otherMin, 2)} м (ближче 0,4 — ${pc(o.stance.step.under04)}; без кроку ${pc(o.stance.step.none)}, з кроком ближче 0,4 — ${pc(o.stance.step.movedUnder04)})` : null,
     ].filter(Boolean),
   };
 }

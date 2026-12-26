@@ -92,8 +92,18 @@
 // down, how far the pelvis and the skull come back up over their lowest
 // since he died. --hz N (steps of 1/N s) and --pace N (his body posed every Nth step)
 // for the same at other frame rates and levels of detail of poses.
+// --kgrid --sweep: the blow in every step from the throw's first to te's in
+// place of those times, and no turned cases: every moment of a death before
+// te (Agent.thrownFallRoot), each a case.
+// --corner (step 8b): in place of these, horses killed riding into the
+// map's corner (the last way left, falls.js cutThrow: no way of the throw
+// on ground he could walk on all the way) and straight at its edge, 0.05 to
+// 2.5 m from it, at 3, 6, 12 and 14 m/s; alive or killed 0.05, 0.3 and 0.6 s
+// in. Each case's dead thighs (their capsules' lowest surface over the
+// ground, cm: deadThighCm) and how far past the walkable limit he ends
+// (endPastM), with the rest.
 //
-//   node tools/measure/thrown.mjs [--low] [--out FILE] [--seed N] [--root DIR] [--only i,j] [--grid | --kgrid] [--hz N] [--pace N]
+//   node tools/measure/thrown.mjs [--low] [--out FILE] [--seed N] [--root DIR] [--only i,j] [--grid | --kgrid [--sweep]] [--hz N] [--pace N]
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -301,6 +311,13 @@ if (process.argv.includes('--grid')) {
 // 1/60 up, a man on foot again)
 const KILLERS = [0, 45, 90, 135, 180, 225, 270, 315, 'arrow'];
 const KTIMES = [0.3, 0.6, 0.85, 0.9, 0.9 + 1 / 60, 0.92, 0.97, 1.02, 1.07, 1.12, 1.17, 1.22, 1.27, 1.3, 1.3 + 1 / 60, 1.4];
+// (--sweep: a blow in every step of 1/hz s from the first to te's, 0.9 s)
+const SWEEP = process.argv.includes('--sweep');
+if (SWEEP) {
+  const hz = Number(arg('hz')) || 60;
+  KTIMES.length = 0;
+  for (let n = 1; n <= Math.round(0.9 * hz); n++) KTIMES.push(n / hz);
+}
 if (process.argv.includes('--kgrid')) {
   cases.length = 0;
   let kn = 0;
@@ -318,7 +335,7 @@ if (process.argv.includes('--kgrid')) {
       }
     }
   }
-  for (const v of [12, 3]) {
+  for (const v of SWEEP ? [] : [12, 3]) {
     for (const side of [0, 180]) {
       for (const at of [0.92, 1.07, 1.27]) {
         for (const ahead of ['tree', 'horse', 'bodies', 'treeBodies', 'ring']) {
@@ -326,6 +343,40 @@ if (process.argv.includes('--kgrid')) {
           c.blows.push({ at, dmg: 1000 });
           c.killer = side;
           c.ahead = ahead;
+          cases.push(c);
+        }
+      }
+    }
+  }
+}
+
+// (--corner, step 8b: horses killed riding into the map's corner (LIM,
+// LIM), d m from both edges, their heading about its diagonal, or straight
+// at its edge d m from it; alive, or killed 0.05, 0.3 or 0.6 s in)
+if (process.argv.includes('--corner')) {
+  cases.length = 0;
+  let kn = 0;
+  for (const v of [3, 6, 12, 14]) {
+    for (const d of [0.05, 0.3, 0.6, 1, 1.5, 2, 2.5]) {
+      for (const turn of [-0.6, -0.3, 0, 0.3, 0.6]) {
+        for (const kill of [null, 0.05, 0.3, 0.6]) {
+          const c = base(kn++, 'corner', 'flat', v);
+          c.x = LIM - d;
+          c.z = LIM - d;
+          c.yaw = Math.PI / 4 + turn;
+          if (kill != null) c.blows.push({ at: kill, dmg: 1000 });
+          cases.push(c);
+        }
+      }
+    }
+    for (const d of [0.8, 1.2, 1.6, 2, 2.5]) {
+      for (const turn of [-0.2, 0, 0.2]) {
+        for (const kill of [null, 0.3]) {
+          const c = base(kn++, 'edgeAt', 'flat', v);
+          c.x = LIM - d;
+          c.z = 0;
+          c.yaw = Math.PI / 2 + turn;
+          if (kill != null) c.blows.push({ at: kill, dmg: 1000 });
           cases.push(c);
         }
       }
@@ -1577,6 +1628,22 @@ function runCase(c) {
     // (its head dropped in its first 0.6 s: the most, m)
     out.horseHeadDropM = r3(Math.max(...frames.filter((x) => x.t <= 0.6 + 1e-9).map((x) => frames[0].horseHead - x.horseHead)));
   }
+  // (dead, the realistic body's thighs: their capsules' (gauge.js limbsOf)
+  // lowest surface over the ground, cm; where his pos ends against the
+  // map's walkable limit, m past it)
+  {
+    const d = frames.findIndex((f) => !f.alive);
+    if (d >= 0 && a.body) {
+      let th = Infinity;
+      for (let j = d; j < frames.length; j++) {
+        for (const l of frames[j].limbs) {
+          if (l.name.startsWith('thigh')) th = Math.min(th, l.a.y - ground.f(l.a.x, l.a.z) - l.r, l.b.y - ground.f(l.b.x, l.b.z) - l.r);
+        }
+      }
+      out.deadThighCm = r3(th * 100);
+    }
+    out.endPastM = r3(Math.max(Math.abs(a.pos.x), Math.abs(a.pos.z)) - LIM);
+  }
   partTwo(a, c, tp, frames, out, h, place, deadTurn);
   partThree(a, c, tp, frames, out);
   partThreeBody(a, c, tp, frames, out);
@@ -1681,6 +1748,10 @@ const summary = {
   diedAt: spread(vals('diedAt')),
   lieInTrunk: ok.filter((r) => r.lieInTrunk).length,
   lieOnDeadHorse: ok.filter((r) => r.lieOnDeadHorse).length,
+  deadThighCm: spread(vals('deadThighCm')),
+  deadThighUnder12: ok.filter((r) => r.deadThighCm < -12).length,
+  endPastM: spread(vals('endPastM')),
+  endPast: ok.filter((r) => r.endPastM > 1e-3).length,
   lieUnder3: ok.filter((r) => r.lieOverCm && ['head', 'pelvis', 'foot_l', 'foot_r'].some((n) => r.lieOverCm[n] < -3)).length,
   lieSlopeOff: ok.filter((r) => r.lieOverCm && r.kind === 'slope' && POINTS.some((n) => r.lieOverCm[n] < (n.startsWith('hand') ? -5 : -3) || r.lieOverCm[n] > 30)).length,
   itemsFarM: spread(vals('itemsFarM')),

@@ -157,6 +157,27 @@ test('where he lands: away from the blow, else the other side, then shorter on e
   assert.equal(p.tries, 2);
 });
 
+test('at a map\'s corner, riding into it, where no slide off is on ground he could walk on all the way, the one taken is cut where he can walk to: his path never over the edge and he lies within it (4121648: 0.57 m past it); 6 and 12 m/s, the blow from behind and either side', () => {
+  const edge = ground(() => 0);
+  for (const [x, z] of [[LIM, LIM], [LIM - 0.05, LIM - 0.05]]) {
+    for (const speed of [6, 12]) {
+      for (const from of ['behind', 'left', 'right']) {
+        const p = plan(rider(speed, from, Math.PI / 4, 11, x, z), edge);
+        assert.equal(p.kind, KIND.slide, `${x} ${speed} ${from}: slid off`);
+        let px = p.x0;
+        let pz = p.z0;
+        for (let t = 0.01; t <= p.time + 1e-9; t += 0.01) {
+          pathAt(p, t, edge, PT);
+          assert.ok(edge.walkable(px, pz, PT.x, PT.z), `${x} ${speed} ${from}: over the edge at ${t.toFixed(2)}`);
+          px = PT.x;
+          pz = PT.z;
+        }
+        assert.ok(Math.abs(p.ex) <= LIM && Math.abs(p.ez) <= LIM, `${x} ${speed} ${from}: lies past the edge`);
+      }
+    }
+  }
+});
+
 test('the horse running on: as Battle.updateHorses moves it (1/60 and 1/30 s steps, forward and backing), stopped by the map\'s edge; the body never runs into it; a horse killed under him falls one way and he the other, slowed by its neck', () => {
   for (const v of [14, 7, 1, -2]) {
     for (const dt of [1 / 60, 1 / 30]) {

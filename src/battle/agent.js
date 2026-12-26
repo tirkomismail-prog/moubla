@@ -765,6 +765,44 @@ const LOW_ARMS_IN = 0.1;
 // (dead in his throw as he lands or after, his root on as it went, slowing
 // to rest over this long, s: thrownDeadTime)
 const THROWN_ON = 0.12;
+// (dead in his throw before te (Agent.thrownFallRoot): his root on at the
+// speed and spin it was last shown with (throwStart.shown), and through
+// each change of speed of the throw he is dead in after that (as he leaves
+// the saddle, ts; as he lands, tl: thrownCarryStart) without a break: the
+// change `dv` (m/s; rad/s for the spin) cancelled at once and given back as
+// dv u e^(-u/T) after it (u s: carryOf; his body behind its path, then back
+// on it), T no shorter than THROWN_CARRY_IN[0] s nor than gives it back at
+// no more than [1] m ([2] rad) in a 1/60 s frame (carryTime: the plan's 3
+// cm and 3 degrees a frame, with room for the throw's own); a change under
+// [3] m/s ([4] rad/s) left as it is; the speed looked at over [5] s; all of
+// it gone as he lies, by the end of his fall)
+const THROWN_CARRY_IN = [0.06, 0.018, 0.04, 0.15, 0.15, 1e-3];
+// (the share of a change given back u s after it, over T: u e^(-u/T))
+const carryOf = (u, T) => (u > 0 ? u * Math.exp(-u / T) : 0);
+// (how long a change of `dv` is given back over: THROWN_CARRY_IN, at most
+// `most` a frame)
+const carryTime = (dv, most) => Math.max(THROWN_CARRY_IN[0], (2 * dv) / (most * 3600));
+// (Agent.thrownCarryStart's and thrownCarry's scratch: the throw replayed
+// into a and b, its speed and spin)
+const TC = {
+  a: { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() },
+  b: { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() },
+  v: new THREE.Vector3(),
+  e: new THREE.Vector3(),
+  p: new THREE.Vector3(),
+  w: new THREE.Vector3(),
+  q: new THREE.Quaternion(),
+  pv: new THREE.Vector3(),
+  P: new THREE.Vector3(),
+};
+// (the turn from qa to qb over dt s as a speed of turn about the world's
+// axes, rad/s: into out)
+function spinOf(qa, qb, dt, out) {
+  const dq = TC.q.copy(qa).invert().premultiply(qb);
+  if (dq.w < 0) dq.set(-dq.x, -dq.y, -dq.z, -dq.w);
+  const sn = Math.hypot(dq.x, dq.y, dq.z);
+  return sn > 1e-9 ? out.set(dq.x, dq.y, dq.z).multiplyScalar((2 * Math.atan2(sn, dq.w)) / sn / dt) : out.set(0, 0, 0);
+}
 // (dead on his hands and knees or getting up from his throw (Agent.
 // riseRoot): his body carried on from as it was last shown, slowing evenly
 // to rest, over no longer than it takes at RISE_COAST[0] m/s/s, nor [1] s,
@@ -774,9 +812,10 @@ const THROWN_ON = 0.12;
 const RISE_COAST = [80, 0.12];
 const RISE_SHOWN = [0.025, 0.06];
 // (dead on the ground in his throw, his root going on so: his pelvis risen
-// over the ground no more than this over as it was as he died (m), eased in
-// (softUp): the living throw's push up onto his hands and knees not carried
-// on: a dead body does not sit up; Agent.deadUp)
+// over the ground no more than this over the lowest it has been since he
+// died, or since he landed if he died before that (m), eased in (softUp):
+// the living throw's push up onto his hands and knees not carried on: a
+// dead body does not sit up; Agent.thrownReplay)
 const THROWN_DEAD_UP = 0.02;
 const softUp = (x, c) => (x > 0 ? c * (1 - Math.exp(-x / c)) : x);
 const LOW_SLACK = 0.07;
@@ -968,7 +1007,7 @@ const LT = {
   pm: new THREE.Matrix4(),
   at: { x: 0, y: 0, z: 0 },
   legs: [null, null],
-  // (Agent.deadUp: scratch)
+  // (Agent.thrownPelvisOver, thrownPivotAt: scratch)
   dp: new THREE.Vector3(),
   dv: new THREE.Vector3(),
 };
@@ -1228,8 +1267,9 @@ export class Agent {
     // root as shown the frame before and that frame's length (prev, prevDt:
     // animateRig as he rides); his root as shown the frame before in his
     // throw and that frame's length (shownR, shownQ, shownDt; 0: none), its
-    // speed carried on if he dies getting up (riseRoot))
-    this.throwStart = { set: false, tc: 0, dx: 0, dy: 0, dz: 0, vx: 0, vy: 0, vz: 0, prev: new THREE.Vector3(), prevDt: 0, q: new THREE.Quaternion(), r: new THREE.Vector3(), p: new THREE.Vector3(), pivot: new THREE.Vector3(), legs: [0, 0, 0, 0], legQ: [new THREE.Quaternion(), new THREE.Quaternion()], torso: new THREE.Quaternion(), neck: new THREE.Quaternion(), armL: new THREE.Quaternion(), armR: new THREE.Quaternion(), legs0: [new Float64Array(LEGS0), new Float64Array(LEGS0)], arms0: [new Float64Array(LEGS0), new Float64Array(LEGS0)], lift: 0, lift2: [liftKeep(), liftKeep()], shownR: new THREE.Vector3(), shownQ: new THREE.Quaternion(), shownDt: 0 };
+    // speed carried on if he dies getting up (riseRoot); the moment of the
+    // throw last shown (shownT: thrownCarryStart))
+    this.throwStart = { set: false, tc: 0, dx: 0, dy: 0, dz: 0, vx: 0, vy: 0, vz: 0, prev: new THREE.Vector3(), prevDt: 0, q: new THREE.Quaternion(), r: new THREE.Vector3(), p: new THREE.Vector3(), pivot: new THREE.Vector3(), legs: [0, 0, 0, 0], legQ: [new THREE.Quaternion(), new THREE.Quaternion()], torso: new THREE.Quaternion(), neck: new THREE.Quaternion(), armL: new THREE.Quaternion(), armR: new THREE.Quaternion(), legs0: [new Float64Array(LEGS0), new Float64Array(LEGS0)], arms0: [new Float64Array(LEGS0), new Float64Array(LEGS0)], lift: 0, lift2: [liftKeep(), liftKeep()], shownR: new THREE.Vector3(), shownQ: new THREE.Quaternion(), shownDt: 0, shownT: 0 };
     // an archer's side-on stance as the simulation keeps it (updateAction,
     // as drawPose keeps the drawn one): how much longer he holds it (s), and
     // how far he has turned side-on (0..1, eased as drawPose's turn)
@@ -2211,7 +2251,15 @@ export class Agent {
       lie.r0.copy(this.rig.root.position);
     }
     if (plan && plan.thrown) {
-      lie.thrown = { p1: F.b.copy(pelvis).applyQuaternion(q1).add(r1).clone() };
+      // (and his root carried on from as last shown (pose alone:
+      // Agent.thrownCarryStart, at his fall's first frame, `set`): each change
+      // of speed (n of them), when (at, s into his fall), how much (dv, m/s,
+      // world), given back over T s (or its down slowing evenly over Td s
+      // from `from`, Td not 0); his spin as he died (dw, rad/s) over Tw s,
+      // from s1 (the moment last shown); his pelvis over the ground, the
+      // lowest since he was on it (low) and as he lies (end); the realistic
+      // pelvis in his own space as he died (pv0))
+      lie.thrown = { p1: F.b.copy(pelvis).applyQuaternion(q1).add(r1).clone(), set: false, n: 0, at: [0, 0, 0], dv: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], T: [0, 0, 0], Td: [0, 0, 0], from: [0, 0, 0], dw: new THREE.Vector3(), Tw: 0, s1: 0, low: NaN, end: 0, pv0: new THREE.Vector3() };
     } else if (plan) {
       // (the root in the saddle as last shown: its height over the ground,
       // its pitch, yaw and roll)
@@ -4036,10 +4084,7 @@ export class Agent {
     const ow = RS.t.set(0, 0, 0);
     if (S.shownDt > 0) {
       vw.subVectors(lie.r0, S.shownR).divideScalar(S.shownDt);
-      const dq = RS.q.copy(S.shownQ).invert().premultiply(lie.q0);
-      if (dq.w < 0) dq.set(-dq.x, -dq.y, -dq.z, -dq.w);
-      const sn = Math.hypot(dq.x, dq.y, dq.z);
-      if (sn > 1e-9) ow.set(dq.x, dq.y, dq.z).multiplyScalar((2 * Math.atan2(sn, dq.w)) / sn / S.shownDt);
+      spinOf(S.shownQ, lie.q0, S.shownDt, ow);
     }
     // (his head's and his trunk's way up then: the realistic body's bones as
     // last posed, the procedural rig's; in the root's own frame, m)
@@ -4126,14 +4171,6 @@ export class Agent {
     return out;
   }
 
-  // (dead in his throw: his root (q, r; `tt` s into his throw, `p` its
-  // plan) let down so that his pelvis is no higher over the ground than as
-  // he died (lie.hd) but for THROWN_DEAD_UP m, eased in: softUp)
-  deadUp(lie, q, r, tt, p) {
-    const up = this.thrownPelvisOver(q, r, tt, p) - lie.hd;
-    if (up > 0) r.y -= up - softUp(up, THROWN_DEAD_UP);
-  }
-
   // (the point of his own space a thrown rider's root turns about `tt` s
   // into his throw (`p` its plan): his pelvis, SkinnedHuman.thrownPivot; the
   // procedural body's as the throw began)
@@ -4154,15 +4191,39 @@ export class Agent {
   // from his death, after it: thrownDeadTime): dead, he does not roll onto
   // his front nor rise onto his knees as the living throw goes on to; his
   // pelvis on along its path all the while (throwAt, as his pos goes), as
-  // high over the ground there (dead on the ground, no higher than as he
-  // died: deadUp); to the root he lies in by the end of his fall.
+  // high over the ground there; carried on from as he was last shown, and
+  // through the throw's changes of speed after that, without a break
+  // (thrownCarry); dead on the ground, no higher than he has been since;
+  // to the root he lies in by the end of his fall (thrownReplay).
   thrownFallRoot(root) {
     const p = this.fallPlan;
     const lie = this.lie;
     const s = Math.min(this.fallS, p.time);
+    if (lie.hd !== lie.hd) lie.hd = this.thrownPelvisOver(lie.q0, lie.r0, p.t0, p);
+    // (his carry worked out at his fall's first frame, from the throw
+    // replayed, once that replay has begun as ever: throwRoot's start, from
+    // the root as last shown)
+    if (!lie.thrown.set) {
+      this.thrownReplay(root, s, false);
+      this.thrownCarryStart();
+    }
+    this.thrownReplay(root, s, true);
+  }
+
+  // (thrownFallRoot's throw replayed: his root `s` s into his fall, into
+  // `root` (its position and quaternion): as the living throw would have it
+  // (throwRoot) until he lands, its turn and its height over the ground
+  // slowing to rest over THROWN_ON s from then (or from his death, after
+  // it: thrownDeadTime), his pelvis on along its path (throwAt). `lying`:
+  // carried on from as he was last shown (thrownCarry), the realistic body
+  // turned about his pelvis as his dead pose moves it, to the root he lies
+  // in by the end of his fall, and dead on the ground no higher than he has
+  // been since (lie.thrown.low); not: the throw alone)
+  thrownReplay(root, s, lying) {
+    const p = this.fallPlan;
+    const lie = this.lie;
     const t = Math.min(p.t0 + s, p.te);
     const tau = thrownDeadTime(p, s);
-    if (lie.hd !== lie.hd) lie.hd = this.thrownPelvisOver(lie.q0, lie.r0, p.t0, p);
     this.throwRoot(root, tau, p);
     // (the procedural body up as it was last shown: lowThrownLimbs)
     if (!this.body) root.position.y += this.throwStart.lift;
@@ -4176,11 +4237,153 @@ export class Agent {
       root.position.z += b.z - az;
       root.position.y += terrain.heightAt(b.x, b.z) - terrain.heightAt(ax, az);
     }
+    if (!lying) return;
+    const C = lie.thrown;
+    this.thrownCarry(root, s, tau);
+    // (the realistic body turned about his pelvis as his dead pose has it,
+    // not as the living throw goes on to: from as it was as he died to as it
+    // rests, as SkinnedHuman.fall lets it (its wt); his pelvis as drawn on
+    // the replay's path)
+    if (this.body) {
+      const pv = TC.pv.copy(this.thrownPivotAt(tau, p)).sub(TC.P.lerpVectors(C.pv0, this.body.restOwn().pelvis, smoothstep(0, 0.9, this.fallT)));
+      root.position.add(pv.applyQuaternion(root.quaternion));
+    }
     const w = smoothstep(0, p.time, s);
     root.quaternion.slerp(lie.q1, w);
     root.position.lerp(lie.r1, w);
-    // (dead on the ground, his pelvis not pushed up after: deadUp)
-    if (p.t0 >= p.tl && s > 0) this.deadUp(lie, root.quaternion, root.position, tau, p);
+    // (dead on the ground, his pelvis not pushed up after (a dead body does
+    // not sit up as the living throw goes on to): no higher than the lowest
+    // it has been since he died, as he died if he was on the ground then
+    // (lie.hd), or since he landed if he died before that (lie.thrown.low),
+    // but for THROWN_DEAD_UP m, eased in (softUp); nor held lower than as he
+    // lies (lie.thrown.end): his lie as it is)
+    if (s > 0 && tau > p.tl) {
+      const over = this.thrownPelvisOver(root.quaternion, root.position, tau, p);
+      if (!(C.low <= over)) C.low = over;
+      else {
+        const up = over - Math.max(C.low, C.end);
+        if (up > 0) root.position.y -= up - softUp(up, THROWN_DEAD_UP);
+      }
+    }
+  }
+
+  // (the replayed throw `s` s into his fall (`tau` its own time: root)
+  // carried on from as he was last shown (thrownCarryStart): his spin's
+  // difference as he died, about his pelvis, and each change of speed,
+  // given back as carryOf has it (his body behind its path, then back on
+  // it); falling and stopped, its down not given back: he goes on down,
+  // slowing evenly from lie.thrown.from over Td s, as far as that takes (a
+  // dead body does not catch itself))
+  thrownCarry(root, s, tau) {
+    const C = this.lie.thrown;
+    if (C.Tw > 0) {
+      const w = TC.w.copy(C.dw).multiplyScalar(carryOf(s - C.s1, C.Tw));
+      const a = w.length();
+      if (a > 1e-9) {
+        const P = TC.p.copy(this.thrownPivotAt(tau, this.fallPlan)).applyQuaternion(root.quaternion).add(root.position);
+        const q = TC.q.setFromAxisAngle(w.divideScalar(a), a);
+        root.position.sub(P).applyQuaternion(q).add(P);
+        root.quaternion.premultiply(q);
+      }
+    }
+    for (let i = 0; i < C.n; i++) {
+      const u = s - C.at[i];
+      const dv = C.dv[i];
+      const Td = C.Td[i];
+      if (Td > 0) {
+        const f = s - C.from[i];
+        if (f > 0) root.position.y += dv.y * (Math.max(0, u) - (f < Td ? (f * f) / (2 * Td) : f - Td / 2));
+      }
+      if (u <= 0) continue;
+      const k = carryOf(u, C.T[i]);
+      root.position.x += dv.x * k;
+      root.position.z += dv.z * k;
+      if (!(Td > 0)) root.position.y += dv.y * k;
+    }
+  }
+
+  // (thrownFallRoot's carry, once, at his fall's first frame (thrownCarryAdd):
+  // the speed of his root over its last frame shown alive (throwStart.shown,
+  // to lie.r0) less the replayed throw's over the same frame (the same root
+  // as shown then: apart, what the living pose went on to that the replay
+  // keeps as it was as he died, his lift off the ground) and his spin then
+  // less the replay's just after it, from that moment (s1: before his death
+  // if it came as the step moved him on, the 5 hit points as he lands); the
+  // replayed throw's own change of speed as he leaves the saddle (ts) and as
+  // he lands (tl), if they come from that moment on. Also his pelvis over
+  // the ground as he lies (end) and as he died if he was on the ground then
+  // (low), and the realistic one in his own space as he died (pv0))
+  thrownCarryStart() {
+    const p = this.fallPlan;
+    const lie = this.lie;
+    const C = lie.thrown;
+    const S = this.throwStart;
+    const h = THROWN_CARRY_IN[5];
+    C.set = true;
+    C.n = 0;
+    C.Tw = 0;
+    C.low = p.t0 >= p.tl ? lie.hd : NaN;
+    C.end = this.thrownPelvisOver(lie.q1, lie.r1, thrownDeadTime(p, p.time), p);
+    if (this.body) C.pv0.copy(this.thrownPivotAt(p.t0, p));
+    const s1 = Math.min(0, S.shownT - p.t0);
+    C.s1 = s1;
+    if (S.shownDt > 0) {
+      // (the replay over THROWN_CARRY_IN[5] s from s1, into TC.a and TC.b:
+      // its spin just after)
+      this.thrownReplay(TC.a, s1, false);
+      this.thrownReplay(TC.b, s1 + h, false);
+      const ws = spinOf(S.shownQ, lie.q0, S.shownDt, C.dw);
+      ws.sub(spinOf(TC.a.quaternion, TC.b.quaternion, h, TC.w));
+      const m = ws.length();
+      if (m > THROWN_CARRY_IN[4]) C.Tw = carryTime(m, THROWN_CARRY_IN[2]);
+      this.thrownReplay(TC.a, s1 - S.shownDt, false);
+      this.thrownReplay(TC.b, s1, false);
+      const v = TC.v.subVectors(TC.b.position, TC.a.position).divideScalar(S.shownDt);
+      const shown = TC.e.subVectors(lie.r0, S.shownR).divideScalar(S.shownDt);
+      const before = TC.p.copy(shown);
+      const dv = shown.sub(v);
+      // (not carried up: a dead body does not go on rising as the living one
+      // was pushed up, by his legs or off the ground)
+      if (dv.y > 0) dv.y = 0;
+      this.thrownCarryAdd(s1, before, dv, true);
+    }
+    for (let j = 0; j < 2; j++) {
+      const s0 = (j ? p.tl : p.ts) - p.t0;
+      if (!(s0 > s1 - 2 * h) || s0 >= p.time) continue;
+      const vb = this.thrownSpeed(s0, false, TC.v);
+      const before = TC.p.copy(vb);
+      const va = this.thrownSpeed(s0, true, TC.e);
+      this.thrownCarryAdd(Math.max(s0, s1), before, vb.sub(va), j === 1);
+    }
+  }
+
+  // (the replayed throw's root speed `s0` s into his fall (thrownCarryStart),
+  // just after it (`after`) or just before, over THROWN_CARRY_IN[5] s: into
+  // v; the replay at the two ends left in TC.a, TC.b)
+  thrownSpeed(s0, after, v) {
+    const h = THROWN_CARRY_IN[5];
+    this.thrownReplay(TC.a, after ? s0 : s0 - h, false);
+    this.thrownReplay(TC.b, after ? s0 + h : s0, false);
+    return v.subVectors(TC.b.position, TC.a.position).divideScalar(h);
+  }
+
+  // (a change of speed his root is carried through (thrownCarry), `s0` s
+  // into his fall: `dv` the speed kept less the replay's (m/s, world), none
+  // under THROWN_CARRY_IN[3]; given back over carryTime. Going down then
+  // (`before`, m/s) and stopped (`down`: as he lands, or dead as he does),
+  // its down not given back: slowing evenly over Td s, from half of that
+  // before a landing still to come where his death leaves time (down no
+  // farther than the throw lands him))
+  thrownCarryAdd(s0, before, dv, down) {
+    const C = this.lie.thrown;
+    const n = dv.length();
+    if (n <= THROWN_CARRY_IN[3]) return;
+    const i = C.n++;
+    C.at[i] = s0;
+    C.dv[i].copy(dv);
+    C.T[i] = carryTime(n, THROWN_CARRY_IN[1]);
+    C.Td[i] = down && before.y < 0 && dv.y < 0 ? Math.max(THROWN_CARRY_IN[0], -dv.y / (THROWN_CARRY_IN[1] * 3600)) : 0;
+    C.from[i] = s0 > 0 ? Math.max(0, s0 - C.Td[i] / 2) : s0;
   }
 
   // How far (rad) a rider falling from the saddle leans out from his hips
@@ -4856,7 +5059,8 @@ export class Agent {
         S.shownR.copy(root.position);
         S.shownQ.copy(root.quaternion);
       }
-      this.throwRoot(root, Math.min(THROW.time, p.now), p, dt);
+      S.shownT = Math.min(THROW.time, p.now);
+      this.throwRoot(root, S.shownT, p, dt);
       twistBase = clamp(wrapAngle(this.aimYaw - bodyYaw), -1.2, 1.2);
     } else {
       bodyYaw = this.yaw + FEET_TURN * draw.side;

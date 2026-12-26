@@ -478,6 +478,167 @@ test('the swing has no kinks: no frame of 60 turns a bone more than twice (+0.05
   }
 });
 
+// A blow of `A` driven as swing drives it, its windup `before(t)` each frame
+// first, `each()` each frame of the swing (the others moved on at their
+// velocity, as the simulation would): where the foot his blow steps with
+// lands on the low graphics' stance (stance.js, A.animate), and when.
+function stepLanding(battle, A, dir, { before = () => {}, each = () => {} } = {}) {
+  const dt = 1 / 60;
+  const speed = A.weapon.speed * A.atkSpeed;
+  const S = A._legs;
+  A.setAction('windup', T.windup / speed, { dir, release: true, id: ++battle.attackSeq, holdFor: 0 });
+  for (let t = 0; t < T.windup / speed; t += dt) {
+    battle.time += dt;
+    A.action.t = t;
+    before(t);
+    trackStrike(battle, A, dt);
+    A.animate(dt);
+  }
+  A.setAction('swing', T.swing / speed, { dir, id: A.action.id, hitDone: false, holdT: 0 });
+  for (let i = 0; i < 40; i++) {
+    const a = A.action;
+    battle.time += dt;
+    a.t += dt;
+    for (const o of battle.agents) if (o !== A) o.pos.addScaledVector(o.vel, dt);
+    each();
+    if (!a.hitDone) trackStrike(battle, A, dt);
+    if (!a.hitDone && a.t >= T.hitAt * a.dur) a.hitDone = true;
+    A.animate(dt);
+    if (S.landed && S.blowId === a.id) {
+      const f = S.feet[S.blowFoot];
+      return { x: f.x, z: f.z, at: a.t };
+    }
+  }
+  return null;
+}
+
+// (A at the origin facing +z; B a little farther than the AI keeps: a step
+// of 0.32 m, A's right foot from 0.12 m to his right of his middle, -x,
+// landing at (-0.12, 0.32); C a friend of A's, out of the way)
+function stepFight() {
+  const battle = stubBattle();
+  const A = man(battle, 0, 'sword_arming');
+  const B = man(battle, 1, 'axe_war', null, null, 5, 5);
+  const C = man(battle, 0, 'axe_war', null, null, 9, 9);
+  place(A, 0, 0, 0);
+  place(B, 0, meleeWant(A.weapon, B.radius, false) + 0.11, Math.PI);
+  return { battle, A, B, C };
+}
+// (stepLanding with Math.random counted: the landing, the numbers drawn)
+function stepCounted(battle, A, dir, hooks) {
+  let draws = 0;
+  const seeded = Math.random;
+  Math.random = () => (draws++, seeded());
+  try {
+    return { landed: stepLanding(battle, A, dir, hooks), draws };
+  } finally {
+    Math.random = seeded;
+  }
+}
+
+test('a blow\'s step lands clear of one walking in (strike.js planStep): 0.4 m from where he will be as it lands, on at his velocity; a shorter step, not none; no number drawn', () => {
+  const keep = Math.random;
+  Math.random = mulberry32(46601);
+  try {
+    // one walking in at 3 m/s across where the foot would land: 0.3 m ahead
+    // of it as it lands, 0.55 m off it as the swing begins (4121648: the
+    // whole step, 0.32 m from him)
+    const w = stepFight();
+    const speed = w.A.weapon.speed * w.A.atkSpeed;
+    const lands = (T.hitAt * T.swing) / speed + 0.03;
+    place(w.C, -0.12 - 3 * lands, 0.62, Math.PI / 2);
+    const { landed, draws } = stepCounted(w.battle, w.A, 'right', { each: () => w.C.vel.set(3, 0, 0) });
+    assert.ok(landed, 'the foot landed');
+    assert.equal(draws, 0, 'numbers drawn');
+    const d = Math.hypot(w.C.pos.x - landed.x, w.C.pos.z - landed.z);
+    assert.ok(d >= 0.4, `the foot lands ${d.toFixed(3)} m from the one walking in`);
+    assert.ok(w.A.strike.step.len > 0 && w.A.strike.step.len < 0.32, `a shorter step, not none: ${w.A.strike.step.len}`);
+  } finally {
+    Math.random = keep;
+  }
+});
+
+test('a blow\'s step lands clear of the others from where the stance has the foot (strike.js planStep, stance.js blowFootAt): one shoved 0.4 m as his windup ends, his foot stepping after him; no number drawn', () => {
+  const keep = Math.random;
+  Math.random = mulberry32(46602);
+  try {
+    // shoved 0.4 m on in the last frame of his windup (and B with him): his
+    // right foot stepping after him from where it stood as the swing
+    // begins; one standing beside where it lands from there, 0.3 m off it
+    // (nearly 0.5 m off where it would land from 0.12 m to the side of his
+    // middle: 4121648 stepped there, 0.3 m from him)
+    const s = stepFight();
+    const end = T.windup / (s.A.weapon.speed * s.A.atkSpeed);
+    let beside = false;
+    const { landed, draws } = stepCounted(s.battle, s.A, 'right', {
+      before: (t) => {
+        if (t + 1 / 60 < end || s.A.pos.z > 0) return;
+        s.A.pos.z += 0.4;
+        s.B.pos.z += 0.4;
+      },
+      each: () => {
+        if (beside) return;
+        beside = true;
+        const S = s.A._legs;
+        const f = S.feet[S.blowFoot];
+        place(s.C, (f.fly ? f.sx : f.x) - 0.3, (f.fly ? f.sz : f.z) + 0.32, 0);
+      },
+    });
+    assert.ok(landed, 'the foot landed');
+    assert.equal(draws, 0, 'numbers drawn');
+    const d = Math.hypot(s.C.pos.x - landed.x, s.C.pos.z - landed.z);
+    assert.ok(d >= 0.4, `the foot lands ${d.toFixed(3)} m from the one beside it`);
+  } finally {
+    Math.random = keep;
+  }
+});
+
+test('a blow\'s step lands as far from any enemy as from whom it is meant for, 0.5 m (whom it meets may change in the swing), and is asked for where it lands in a long surcoat, 0.7 of it (strike.js planStep)', () => {
+  const keep = Math.random;
+  Math.random = mulberry32(46603);
+  try {
+    // (the windup's plan, no stance: the right foot from 0.12 m to A's right
+    // of his middle, a thrust's step of 0.32 m landing at (-0.12, 0.32))
+    const plan = (s, dir) => {
+      s.A.setAction('windup', 0.4, { dir, id: ++s.battle.attackSeq, release: true });
+      trackStrike(s.battle, s.A, 1 / 60);
+      return s.A.strike.step.len;
+    };
+    // an enemy to his right, out of a thrust's arc: 0.45 m from where it
+    // would land (4121648: 0.4 m from anyone but whom it is meant for, the
+    // whole step); a friend there: the whole step
+    const e = stepFight();
+    const D = man(e.battle, 1, 'axe_war', null, null, 7, 7);
+    place(D, -0.12 - 0.45 * Math.sin(1.4), 0.32 + 0.45 * Math.cos(1.4), Math.PI / 2);
+    const len = plan(e, 'thrust');
+    assert.equal(e.A.strike.target, e.B, 'whom it is meant for');
+    assert.ok(len > 0 && len < 0.32, `a shorter step, not none: ${len}`);
+    const d = Math.hypot(D.pos.x + 0.12, D.pos.z - len);
+    assert.ok(d >= 0.5, `the foot lands ${d.toFixed(3)} m from the enemy`);
+    D.team = 0;
+    assert.ok(Math.abs(plan(e, 'thrust') - 0.32) < 1e-9, 'by a friend: the whole step');
+    // a friend 0.38 m ahead of where the whole step would land, 0.48 m
+    // ahead of where a long surcoat's lands (0.7 of it: stance.js,
+    // blowBody): his whole step (4121648: shorter); without it shorter
+    const k = stepFight();
+    place(k.C, -0.12, 0.7, Math.PI);
+    const had = k.A.body;
+    // (a stand-in for the realistic body's long surcoat: planStep reads only
+    // that of it, and its stance, none)
+    k.A.body = { longSkirt: true };
+    let skirt;
+    try {
+      skirt = plan(k, 'right');
+    } finally {
+      k.A.body = had;
+    }
+    assert.ok(Math.abs(skirt - 0.32) < 1e-9, `in a long surcoat the whole step: ${skirt}`);
+    assert.ok(plan(k, 'right') < 0.32, 'without it shorter');
+  } finally {
+    Math.random = keep;
+  }
+});
+
 test('a block ahead: a raised block, or one an AI has planned, is seen before the blow lands; the blade goes to the shield', () => {
   const keep = Math.random;
   Math.random = mulberry32(46405);

@@ -24,8 +24,7 @@
 //   fast (STANCE.spin rad/s), or once the blow is over (footBack): then each
 //   foot that is off its place steps there first, one at a time.
 import * as THREE from 'three';
-import { T } from './combat.js';
-import { BLOW, STEP } from './strike.js';
+import { BLOW, STEP, stepLands } from './strike.js';
 import { wrapAngle } from '../core/util.js';
 
 export const STANCE = {
@@ -200,10 +199,18 @@ export function stanceUpdate(S, agent, clip, now, dt, near, ground, fresh = null
   return S;
 }
 
-// How far into the swing of `agent`'s blow its step lands (s): BLOW.lag
-// after the hit.
-function landing(agent) {
-  return (T.hitAt * T.swing) / (agent.weapon.speed * agent.atkSpeed) + BLOW.lag;
+// Where the foot of the blow `id` will step out from as its swing begins
+// (stanceStep: the foot where it stands, or where a step in flight has got
+// to), into `out` ({ x, z }); false if the stance does not hold it (not
+// on, walking off, its windup not posed yet, or its step out already).
+// (strike.js planStep, which plans the step: nothing of the stance changed)
+export function blowFootAt(S, id, out) {
+  if (!S || !S.on || S.ending === 1 || S.blowId !== id || S.out !== 0) return false;
+  const f = S.feet[S.blowFoot];
+  const fly = f.fly !== FLY_NONE;
+  out.x = fly ? f.sx : f.x;
+  out.z = fly ? f.sz : f.z;
+  return true;
 }
 
 // The feet stepping this pose (dt > 0): the blow's step out and back, a
@@ -225,8 +232,8 @@ function stanceStep(S, agent, clip, now, ground) {
   }
   const mine = s === 'swing' && a.id === S.blowId;
   // the blow's step out: from the swing's start (strike.js planStep, fixed
-  // from then), landing BLOW.lag after the hit, or where it got to if the
-  // swing is cut short
+  // from then), landing BLOW.lag after the hit (strike.js stepLands), or
+  // where it got to if the swing is cut short
   if (S.out === 0 && mine) {
     const f = S.feet[S.blowFoot];
     S.out = 1;
@@ -248,7 +255,7 @@ function stanceStep(S, agent, clip, now, ground) {
   }
   if (S.out === 1) {
     const f = S.feet[S.blowFoot];
-    if (!S.landed && (!mine || a.t >= landing(agent))) {
+    if (!S.landed && (!mine || a.t >= stepLands(agent))) {
       const k = mine ? 1 : S.u;
       f.x += S.dx * S.len * k;
       f.z += S.dz * S.len * k;
@@ -268,7 +275,7 @@ function stanceStep(S, agent, clip, now, ground) {
     if (f.fly === FLY_HOME && now >= f.t1) f.fly = FLY_NONE;
   }
   if (flying(S)) return;
-  const inSwing = s === 'swing' && a.t < landing(agent);
+  const inSwing = s === 'swing' && a.t < stepLands(agent);
   const mx = agent.pos.x - S.ax;
   const mz = agent.pos.z - S.az;
   const moved = Math.sqrt(mx * mx + mz * mz);
@@ -322,7 +329,7 @@ function shown(S, agent, now) {
     f.sz = f.z;
     f.sq.copy(f.q);
     if (S.out === 1 && !S.landed && i === S.blowFoot) {
-      if (a.s === 'swing' && a.id === S.blowId) S.u = smooth(a.t / landing(agent));
+      if (a.s === 'swing' && a.id === S.blowId) S.u = smooth(a.t / stepLands(agent));
       const u = S.u;
       f.sx += S.dx * S.len * u;
       f.sz += S.dz * S.len * u;

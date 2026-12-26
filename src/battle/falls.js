@@ -22,7 +22,9 @@
 //   horse almost where it was (FALL.slideOff, a little on along its way:
 //   FALL.slideOn), where there is room (off a dead one, over it if there is
 //   none on that side: FALL.overDead); with room nowhere, never into a tree
-//   or rock while a way clear of them is left.
+//   or rock while a way clear of them is left; with none on ground he could
+//   walk on all the way (a map's corner), the one taken cut where he can
+//   walk to (cutSlide).
 //   A path is taken when it keeps to FALL's limits, crosses ground he could
 //   walk on (no map edge, no bank, the fort's levels: terrain.walkable),
 //   keeps clear of trees and rocks and of dead horses lying, has room to lie
@@ -914,22 +916,52 @@ export function searchLanding(p, terrain) {
   S.side = n;
   S.u = p.dead ? FALL.slideOffDead[0] : FALL.slideOff[0];
   S.v = 0;
+  S.nan = false;
   slides(p, terrain, false, false);
   if (S.best < 0 && p.dead) slides(p, terrain, true, false);
   // (with nothing there but trees and rocks, the best of those is it)
   if (S.best < 0 && (NEAR.dead.length || NEAR.bodies.length)) {
     S.best = -Infinity;
+    S.nan = false;
     slides(p, terrain, false, true);
     if (p.dead) slides(p, terrain, true, true);
   }
+  // (none of them on ground he could walk on all the way, a map's corner:
+  // the one taken cut where he can walk to)
+  if (S.nan) cutSlide(p, terrain);
   shape(p, S.v, S.u, S.side, FALL.slideOver);
   finish(p, terrain);
   p.kind = KIND.slide;
   return p;
 }
 
-// (the slide-offs tried, the best so far: searchLanding)
-const SLIDE = { best: -Infinity, side: 1, u: 0, v: 0 };
+// (the slide-offs tried, the best so far: searchLanding; nan: a step of it
+// not walkable)
+const SLIDE = { best: -Infinity, side: 1, u: 0, v: 0, nan: false };
+// (a way with a step not walkable cut where he can walk to (cutSlide,
+// cutThrow): the most of it that is, found in this many halvings)
+const CUT_HALVES = 6;
+
+// (the slide-off taken with a step of it not walkable (slides: none of them
+// walkable all the way, a map's corner), cut where he can walk to: its
+// sideways and forward speeds scaled down to the most of it, by CUT_HALVES
+// halvings, that is walkable all the way; none of it at the least (he lies
+// where his horse was))
+function cutSlide(p, terrain) {
+  const S = SLIDE;
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < CUT_HALVES; i++) {
+    const mid = (lo + hi) / 2;
+    p.tries++;
+    shape(p, S.v * mid, S.u * mid, S.side, FALL.slideOver);
+    finish(p, terrain);
+    if (Number.isNaN(pathRoom(p, terrain))) hi = mid;
+    else lo = mid;
+  }
+  S.u *= lo;
+  S.v *= lo;
+}
 // (anything clear of trees and rocks scores over anything that is not, by
 // this, m)
 const TRUNK_FIRST = 100;
@@ -952,25 +984,29 @@ function slides(p, terrain, over, trunks) {
         shape(p, FALL.slideOn[v], off[k], side, FALL.slideOver);
         finish(p, terrain);
         let score;
+        let nan = false;
         if (over && horseClear(p, terrain, true) > 0) score = -1e9;
         else if (!trunks) {
           // (the ways farther along, FALL.slideOn's from SLIDE_FAR on, only
           // where there is room: no need to know how little there is)
           const far = v >= SLIDE_FAR;
           const room = far ? pathRoom(p, terrain, true) : pathRoom(p, terrain, false, S.best);
-          score = Number.isNaN(room) ? -1e9 : far && room < 0 ? -Infinity : room;
+          nan = Number.isNaN(room);
+          score = nan ? -1e9 : far && room < 0 ? -Infinity : room;
         } else {
           // (once one is clear of them, only whether this one is too)
           NEAR.trunks = true;
           const t = S.best > -TRUNK_FIRST / 2 ? pathRoom(p, terrain, true) : pathRoom(p, terrain, false, S.best + TRUNK_FIRST);
           NEAR.trunks = false;
-          score = Number.isNaN(t) ? -1e9 : t >= 0 ? pathRoom(p, terrain, false, S.best) : t - TRUNK_FIRST;
+          nan = Number.isNaN(t);
+          score = nan ? -1e9 : t >= 0 ? pathRoom(p, terrain, false, S.best) : t - TRUNK_FIRST;
         }
         if (score > S.best + 1e-9) {
           S.best = score;
           S.side = side;
           S.u = off[k];
           S.v = FALL.slideOn[v];
+          S.nan = nan;
         }
         if (!trunks && score >= 0) break;
       }
@@ -2563,6 +2599,65 @@ function tryThrow(p, terrain, h, side, slow, vf, u, uo, vo, kind) {
   return living;
 }
 
+// (the last way left cut (planThrow, cutThrow): of those cut the one kept,
+// its room from trees and rocks (none past 0), how far it ends to the side
+// of the horse's way (aside), its share of the slide (uo, vo) and its rise)
+const TW_CUT = { room: -Infinity, aside: -Infinity, side: 0, uo: 0, vo: 0, rise: 0 };
+
+// (a way slid off (uo to the side, vo forward, to side n) with a step of it
+// not walkable (throwRoom NaN: a map's corner or edge, a bank), cut where he
+// can walk to: its forward slide (vo) cut first, by halvings, to the most of
+// it that is walkable all the way, the sideways one kept whole (off the
+// horse's way, and off his dead horse, as far as it goes: the horse slides
+// on ahead); with none of that walkable even with no forward slide (a map's
+// corner), the sideways one cut so too, none of it at the least (slid off
+// where he leaves the saddle, on his horse's slide: walkable); his rise none
+// where it is not walkable (throwRoom's `trunks`). Kept in TW_CUT where it
+// has more room from trees and rocks than the one kept, none past 0 (its
+// rise place clear of them: Battle.collideObstacles pushes him out of one,
+// over the edge from a rock by it), or as much and ends farther to the side
+// of the horse's way (off his dead horse: it lies to the other side))
+function cutThrow(p, terrain, side, n, uo, vo) {
+  // (the sideways slide whole with none forward walkable: the forward one
+  // cut; else the sideways one, with none forward)
+  const whole = cutWalks(p, terrain, n, uo, 0);
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < CUT_HALVES; i++) {
+    const mid = (lo + hi) / 2;
+    if (whole ? cutWalks(p, terrain, n, uo, vo * mid) : cutWalks(p, terrain, n, uo * mid, 0)) lo = mid;
+    else hi = mid;
+  }
+  const cu = whole ? uo : uo * lo;
+  const cv = whole ? vo * lo : 0;
+  // (the way cut, and its rise)
+  p.tries++;
+  p.rise = THROW.rise;
+  shapeThrow(p, terrain, 1, n, 0, 0, cu, cv);
+  const r = throwRoom(p, terrain, true);
+  // (none past 0; not walkable even cut to nothing (where he left the saddle
+  // off it already): the least)
+  const room = r >= 0 ? 0 : r < 0 ? r : -Infinity;
+  const C = TW_CUT;
+  if (room > C.room + 1e-9 || (room >= C.room - 1e-9 && p.aside > C.aside + 1e-9)) {
+    C.room = room;
+    C.aside = p.aside;
+    C.side = side;
+    C.uo = cu;
+    C.vo = cv;
+    C.rise = p.rise;
+  }
+}
+
+// (cutThrow: whether the way slid off uo to the side and vo forward, to side
+// n, is walkable all the way: shaped, a try)
+function cutWalks(p, terrain, n, uo, vo) {
+  p.tries++;
+  p.rise = THROW.rise;
+  shapeThrow(p, terrain, 1, n, 0, 0, uo, vo);
+  return !Number.isNaN(throwRoom(p, terrain, true));
+}
+
 // A rider thrown as his horse dies under him, planned (into the plan `p`):
 // `r` { x, z: his horse's place as it dies (his own); yaw, speed: its heading
 // and speed; id: his; horse: it (its slide planned, Battle.addCorpseHorse:
@@ -2573,8 +2668,10 @@ function tryThrow(p, terrain, h, side, slow, vf, u, uo, vo, kind) {
 // shorter (THROW.shorter m at a time, down to slowLeast m/s), slid off
 // (THROW.slideOff, FALL.slideOn); the same on the other side; the first
 // with room taken, off the living where one is; else, of those slid off,
-// the one with most room from trees and rocks. From the simulation's state
-// alone, no random number. Returns p.
+// the one with most room from trees and rocks; with none of them on ground
+// he could walk on all the way (a map's corner or edge), cut where he can
+// walk to (cutThrow). From the simulation's state alone, no random number.
+// Returns p.
 export function planThrow(p, r, terrain, battle) {
   const h = r.horse;
   const v0 = r.speed;
@@ -2715,7 +2812,11 @@ export function planThrow(p, r, terrain, battle) {
   let W = TW.found ? TW : TW_FIRST.found ? TW_FIRST : null;
   if (!W) {
     // the last way left: of those slid off on either side, the one with the
-    // most room from trees and rocks
+    // most room from trees and rocks; with none of them on ground he could
+    // walk on all the way (a map's corner, its edge just ahead), each cut
+    // where he can walk to (its forward slide first), and of those the one
+    // clear of trees and rocks (or with most room from them) that ends
+    // farthest to the side of the horse's way (cutThrow)
     W = TW;
     W.best = -Infinity;
     for (let side = 0; side < 2; side++) {
@@ -2726,8 +2827,10 @@ export function planThrow(p, r, terrain, battle) {
         p.tries++;
         p.rise = THROW.rise;
         shapeThrow(p, terrain, 1, h.fallDir, 0, 0, THROW.slideOff[k], vs);
-        let room = throwRoom(p, terrain, true);
-        if (Number.isNaN(room)) room = -1e9;
+        const room = throwRoom(p, terrain, true);
+        // (a step of it not walkable: never taken while one is; cut below
+        // where none is)
+        if (Number.isNaN(room)) continue;
         if (room > W.best + 1e-9) {
           W.best = room;
           W.side = side;
@@ -2739,6 +2842,24 @@ export function planThrow(p, r, terrain, battle) {
           W.rise = p.rise;
         }
       }
+    }
+    if (W.best === -Infinity) {
+      const C = TW_CUT;
+      C.room = -Infinity;
+      C.aside = -Infinity;
+      for (let side = 0; side < 2; side++) {
+        slideFor(h, side ? -n0 : n0, terrain, battle);
+        horseOf(p, h, terrain);
+        const vs = horseSpeedAt(p, v0, THROW.slow[0]);
+        for (let k = 0; k < THROW.slideOff.length; k++) cutThrow(p, terrain, side, h.fallDir, THROW.slideOff[k], vs);
+      }
+      W.side = C.side;
+      W.slow = 1;
+      W.vf = 0;
+      W.uo = C.uo;
+      W.vo = C.vo;
+      W.kind = KIND.thrownLast;
+      W.rise = C.rise;
     }
     W.found = 1;
   }

@@ -42,6 +42,7 @@ import { wrapAngle } from '../core/util.js';
 import { BODY } from './gauge.js';
 import { LEG_KNEE } from './models.js';
 import { POSE_DIST } from './character.js';
+import { blowFootAt } from './stance.js';
 
 // the target is picked anew this often in the windup and the hold (s); a
 // new point is reached in this long (s: with the step it is picked in and
@@ -191,9 +192,8 @@ export function trackStrike(battle, a, dt) {
   if (s.next > 0) return;
   s.next = act.s === 'swing' ? SWING_PICK[poseTier(battle, a)] : PICK_EVERY;
   s.target = pickMeleeTarget(battle, a, a.weapon, act.dir, NEAR);
-  // (the step: with whom it picked and those about him, as the blow begins
-  // and again as the foot leaves the ground at the swing's start, fixed
-  // from then)
+  // (the step: at whom it picked, as the blow begins and again as the foot
+  // leaves the ground at the swing's start, fixed from then)
   const st = s.step;
   if (st.id !== act.id || (!st.fixed && act.s === 'swing')) {
     planStep(battle, a, s.target, act, st);
@@ -202,8 +202,7 @@ export function trackStrike(battle, a, dt) {
   // (emptied once read: its agents would keep a finished battle alive)
   NEAR.length = 0;
 }
-// (whom trackStrike asks about: filled by pickMeleeTarget, read by
-// planStep in the same call)
+// (whom trackStrike asks about: filled by pickMeleeTarget)
 const NEAR = [];
 
 // ---- the body in the blow (docs/soldiers-plan.md "Тіло в ударі") -------------------------
@@ -224,25 +223,39 @@ export function blowSide(w, dir) {
 // The step of a blow (m): STEP[0] at the distance the AI keeps (ai.js
 // meleeWant), longer as his foe is farther, by STEP_RATE m a metre, up to
 // STEP[1]; half a step back (STEP_BACK) from one nearer than STEP_NEAR. The
-// foot (FOOT_OUT m to the side of his middle) lands no nearer than
-// STEP_CLEAR[0] to his foe's middle and [1] to anyone else's, on ground he
-// may walk to on the same level, else the step is shorter (STEP_SHORTER,
-// up to STEP_TRIES times); shorter than STEP_LEAST: none.
+// foot steps out from where his stance holds it (stance.js blowFootAt; else
+// FOOT_OUT m to the side of his middle) and lands no nearer than
+// STEP_CLEAR[0] to his foe's middle (any enemy's: whom the blow meets may
+// change in the swing) and [1] to anyone else's within STEP_LOOK m of it
+// (a rider's: as much farther as his horse is wider than a man), where
+// each stands now and, from the swing on, where he will be as it lands (on
+// at his velocity till then, stepLands: STEP_SURE m more there, for one
+// who changes his pace), on ground he may walk to on the same level, else
+// the step is shorter (STEP_SHORTER, up to STEP_TRIES times); shorter than
+// STEP_LEAST: none.
 export const STEP = [0.12, 0.45];
 const STEP_RATE = 0.55;
 const STEP_NEAR = 0.8;
 const STEP_BACK = -0.15;
 const FOOT_OUT = 0.12;
 const STEP_CLEAR = [0.5, 0.4];
+const STEP_SURE = 0.03;
+const STEP_LOOK = 2;
 const STEP_SHORTER = 0.66;
 const STEP_TRIES = 3;
 const STEP_LEAST = 0.1;
 
+// How far into the swing of `a`'s blow its step lands (s): BLOW.lag after
+// the hit (stance.js puts the foot down then).
+export function stepLands(a) {
+  return (T.hitAt * T.swing) / (a.weapon.speed * a.atkSpeed) + BLOW.lag;
+}
+
 // The step `a`'s blow (the action `act`) at `t` (whom it will hit; null:
 // nobody) takes, into `st` (strike state's step): its length and way (his
-// aim), the way his body turns as it lands. Those about him: whom
-// pickMeleeTarget has just asked about (NEAR; a stub battle's nearby hands
-// back its own list instead: that list).
+// aim), the way his body turns as it lands. Those about the foot: the
+// battle's nearby (into AROUND; a stub battle's hands back its own list
+// instead: that list).
 function planStep(battle, a, t, act, st) {
   const w = a.weapon;
   st.id = act.id;
@@ -254,35 +267,63 @@ function planStep(battle, a, t, act, st) {
   const want = meleeWant(w, t ? t.radius : MAN_RADIUS, !!(t && t.horse));
   const d = t ? Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z) : want;
   let len = d < STEP_NEAR ? STEP_BACK : Math.min(STEP[1], Math.max(STEP[0], STEP[0] + (d - want) / STEP_RATE));
-  // (the foot's place before the step: his right is -dz, dx)
-  const fx = a.pos.x - st.dz * FOOT_OUT * st.side;
-  const fz = a.pos.z + st.dx * FOOT_OUT * st.side;
-  const near = NEAR.length ? NEAR : battle.agents || NEAR;
-  const terrain = battle.terrain;
+  // (the foot's place before the step: where his stance will step it out
+  // from, else his right is -dz, dx)
+  if (!blowFootAt(a.body ? a.body.legs : a._legs, act.id, FOOT)) {
+    FOOT.x = a.pos.x - st.dz * FOOT_OUT * st.side;
+    FOOT.z = a.pos.z + st.dx * FOOT_OUT * st.side;
+  }
+  const fx = FOOT.x;
+  const fz = FOOT.z;
+  // (how long until it lands: from the swing on, which fixes it; where: a
+  // long surcoat's step shorter, BLOW.skirtStep, as the stance and
+  // blowBody take it)
+  const ahead = act.s === 'swing' ? Math.max(0, stepLands(a) - act.t) : 0;
+  const k = a.body && a.body.longSkirt ? BLOW.skirtStep : 1;
+  const near = battle.nearby(fx, fz, STEP_LOOK, AROUND);
   for (let i = 0; i <= STEP_TRIES; i++) {
-    const x = fx + st.dx * len;
-    const z = fz + st.dz * len;
-    if (stepClear(terrain, a, t, near, x, z)) break;
+    const x = fx + st.dx * len * k;
+    const z = fz + st.dz * len * k;
+    if (stepClear(battle, a, t, near, x, z, ahead)) break;
     len = i < STEP_TRIES ? len * STEP_SHORTER : 0;
   }
   st.len = Math.abs(len) < STEP_LEAST ? 0 : len;
+  // (emptied once read: its agents would keep a finished battle alive)
+  AROUND.length = 0;
 }
+// (planStep's: the foot's place before the step; those about it)
+const FOOT = { x: 0, z: 0 };
+const AROUND = [];
 
 // Whether the foot of `a` may land at (x, z): clear of `t`'s middle and
-// everyone else's about him (`near`), on ground he may walk to from where
-// he stands, on his level (a wall's top, a ramp).
-function stepClear(terrain, a, t, near, x, z) {
-  // (a rider's: as much farther as his horse is wider than a man)
-  if (t && (t.pos.x - x) ** 2 + (t.pos.z - z) ** 2 < (STEP_CLEAR[0] + t.radius - MAN_RADIUS) ** 2) return false;
-  const c2 = STEP_CLEAR[1] ** 2;
+// everyone else's about it (`near`; an enemy's as far as `t`'s), where each
+// is and where he will be `ahead` s on (clearOf), on ground he may walk to
+// from where he stands, on his level (a wall's top, a ramp).
+function stepClear(battle, a, t, near, x, z, ahead) {
+  if (t && !clearOf(t, x, z, STEP_CLEAR[0], ahead)) return false;
   for (let i = 0; i < near.length; i++) {
     const o = near[i];
     if (o === a || o === t || !o.alive) continue;
-    if ((o.pos.x - x) ** 2 + (o.pos.z - z) ** 2 < c2) return false;
+    if (!clearOf(o, x, z, STEP_CLEAR[battle.areEnemies(a, o) ? 0 : 1], ahead)) return false;
   }
+  const terrain = battle.terrain;
   if (!terrain) return true;
   if (terrain.walkable && !terrain.walkable(a.pos.x, a.pos.z, x, z)) return false;
   return !terrain.level || terrain.level(a.pos.x, a.pos.z) === terrain.level(x, z);
+}
+// (whether (x, z) is `clear` m from `o`'s middle, a rider's as much farther
+// as his horse is wider than a man: now, and `ahead` s on at his velocity,
+// STEP_SURE more)
+function clearOf(o, x, z, clear, ahead) {
+  const c = clear + o.radius - MAN_RADIUS;
+  const dx = o.pos.x - x;
+  const dz = o.pos.z - z;
+  if (dx * dx + dz * dz < c * c) return false;
+  if (!(ahead > 0)) return true;
+  const px = dx + o.vel.x * ahead;
+  const pz = dz + o.vel.z * ahead;
+  const cp = c + STEP_SURE;
+  return px * px + pz * pz >= cp * cp;
 }
 
 // The body in a blow (docs/soldiers-plan.md "Тіло в ударі"), as its action
