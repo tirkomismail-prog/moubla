@@ -26,20 +26,16 @@ import { stature } from '../src/battle/stature.js';
 import { FALL, KIND, LIFT, SEARCH, fallPlan, planSaddleFall, pathAt, groundAt, horseWay, horseClear, inDeadHorse, overHorse, overLift, headOf, HORSE_BACK, shape, finish } from '../src/battle/falls.js';
 import { horseParts, horsePartsPosed, horseRule, limbsOf, pairGaps, segSeg } from '../src/battle/gauge.js';
 import { LIE } from '../src/battle/character.js';
+import { BattleTerrain } from '../src/battle/terrain.js';
 
 // (which ways of lying are on a side: their roll an array, character.js LIE)
 const LIE_OF = LIE.map((L) => L.rho);
 
 const flat = { heightAt: () => 0, walkable: () => true };
 const LIM = 126;
-// a terrain: heightAt (x, z), walkable as terrain.js's without the fort
-const ground = (h) => ({
-  heightAt: h,
-  walkable(x0, z0, x1, z1) {
-    if (Math.abs(x1) > LIM || Math.abs(z1) > LIM) return false;
-    return Math.abs(h(x1, z1) - h(x0, z0)) / (Math.hypot(x1 - x0, z1 - z0) || 1e-3) <= 1.25;
-  },
-});
+// a terrain: heightAt (x, z), size 2 LIM + 4, walkable terrain.js's own,
+// its limit size / 2 - 2: no fort here
+const ground = (h) => ({ heightAt: h, size: 2 * LIM + 4, walkable: BattleTerrain.prototype.walkable });
 const world = (obstacles = [], deadHorses = []) => ({ obstaclesNear: (x, z, r) => obstacles.filter((o) => Math.hypot(o.x - x, o.z - z) < r + o.r), deadHorses });
 // a rider's fall heading yaw (rad) at `speed`, the blow from `from` (ahead,
 // left, right, behind, or none)

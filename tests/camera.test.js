@@ -26,6 +26,7 @@ import { mulberry32 } from '../src/core/rng.js';
 import { Agent } from '../src/battle/agent.js';
 import * as BM from '../src/battle/battle.js';
 import { stature } from '../src/battle/stature.js';
+import { BattleTerrain } from '../src/battle/terrain.js';
 import { deadDepth, slideAt, slideTurn } from '../src/battle/falls.js';
 
 const { Battle } = BM;
@@ -45,10 +46,8 @@ function stubBattle(h = () => 0, obstacles = []) {
     size: 2 * LIM + 4,
     obstacles,
     heightAt: h,
-    walkable(x0, z0, x1, z1) {
-      if (Math.abs(x1) > LIM || Math.abs(z1) > LIM) return false;
-      return Math.abs(h(x1, z1) - h(x0, z0)) / (Math.hypot(x1 - x0, z1 - z0) || 1e-3) <= 1.25;
-    },
+    // (terrain.js walkable, its limit size / 2 - 2: no fort here)
+    walkable: BattleTerrain.prototype.walkable,
   };
   const b = {
     terrain,

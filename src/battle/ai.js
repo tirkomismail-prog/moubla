@@ -234,6 +234,18 @@ function avoidObstacles(battle, a, mx, mz) {
       if (a.horse) a.ride.turn = clamp(a.ride.turn - side * 0.8, -1, 1);
     }
   }
+  // (one on foot past the map's walkable limit turns aside with no part of
+  // the turn out on an axis he is past on: with it his step would bring him
+  // no nearer in, terrain.js walkable's `back` would refuse it and its tries
+  // on one axis, Agent.integrate, and he would stand by the trunk for as
+  // long as what he heads for is beyond it; without it his step toward that
+  // is taken, and the trunk's push, Battle.collideObstacles, slides him
+  // round it. Within the limit, as ever)
+  if ((ax || az) && !a.horse) {
+    const lim = battle.terrain.size / 2 - 2;
+    if (Math.abs(a.pos.x) > lim && ax * a.pos.x > 0) ax = 0;
+    if (Math.abs(a.pos.z) > lim && az * a.pos.z > 0) az = 0;
+  }
   if (ax || az) {
     mx += ax * 0.9;
     mz += az * 0.9;

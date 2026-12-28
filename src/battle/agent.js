@@ -2517,13 +2517,15 @@ export class Agent {
       const turnSpeed = this.isPlayer ? 16 : 7;
       this.yaw = approachAngle(this.yaw, this.faceYaw, turnSpeed * dt);
     }
+    // (past the map's walkable limit, only a step that brings him back in:
+    // terrain.js walkable's `back`)
     let nx = this.pos.x + this.vel.x * dt;
     let nz = this.pos.z + this.vel.z * dt;
-    if (!terrain.walkable(this.pos.x, this.pos.z, nx, nz)) {
-      if (terrain.walkable(this.pos.x, this.pos.z, nx, this.pos.z)) {
+    if (!terrain.walkable(this.pos.x, this.pos.z, nx, nz, true)) {
+      if (terrain.walkable(this.pos.x, this.pos.z, nx, this.pos.z, true)) {
         nz = this.pos.z;
         this.vel.z = 0;
-      } else if (terrain.walkable(this.pos.x, this.pos.z, this.pos.x, nz)) {
+      } else if (terrain.walkable(this.pos.x, this.pos.z, this.pos.x, nz, true)) {
         nx = this.pos.x;
         this.vel.x = 0;
       } else {

@@ -16,6 +16,7 @@ import * as THREE from 'three';
 import { mulberry32 } from '../src/core/rng.js';
 import { Agent } from '../src/battle/agent.js';
 import { Battle } from '../src/battle/battle.js';
+import { BattleTerrain } from '../src/battle/terrain.js';
 import { aiControl } from '../src/battle/ai.js';
 import { stature } from '../src/battle/stature.js';
 import * as falls from '../src/battle/falls.js';
@@ -24,14 +25,10 @@ import { lowest } from '../src/battle/grips.js';
 
 const LIM = 126;
 const DT = 1 / 60;
+// (a terrain: heightAt (x, z), size 2 LIM + 4, walkable terrain.js's own,
+// its limit size / 2 - 2: no fort here)
 function ground(h) {
-  return {
-    heightAt: h,
-    walkable(x0, z0, x1, z1) {
-      if (Math.abs(x1) > LIM || Math.abs(z1) > LIM) return false;
-      return Math.abs(h(x1, z1) - h(x0, z0)) / (Math.hypot(x1 - x0, z1 - z0) || 1e-3) <= 1.25;
-    },
-  };
+  return { heightAt: h, size: 2 * LIM + 4, walkable: BattleTerrain.prototype.walkable };
 }
 // (the first battle a process builds on a preset makes the three.js objects
 // its later ones share, each drawing a number for its UUID: one built and
@@ -87,7 +84,7 @@ async function loadRealistic() {
 // A battle as tools/measure/thrown.mjs stubs it: the ground `h`, trees
 // `obstacles`; the game's horses, grid and separation (Battle.prototype)
 function stubBattle(standard = false, h = () => 0, obstacles = []) {
-  const terrain = { ...ground(h), type: 'plains', obstacles, size: 2 * LIM + 4 };
+  const terrain = { ...ground(h), type: 'plains', obstacles };
   const battle = {
     terrain,
     scene: new THREE.Scene(),
@@ -1133,8 +1130,9 @@ test('his rise from the slide\'s end walkable too: a short wall (ground he could
       a.id = id;
       ride(battle, a, speed);
       if (wall) {
-        const open = battle.terrain.walkable;
-        battle.terrain.walkable = (x0, z0, x1, z1) => open(x0, z0, x1, z1) && !crosses(x0, z0, x1, z1, wall);
+        const t = battle.terrain;
+        const open = t.walkable;
+        t.walkable = (x0, z0, x1, z1, back) => open.call(t, x0, z0, x1, z1, back) && !crosses(x0, z0, x1, z1, wall);
       }
       battle.rebuildGrid();
       a.killHorse(null);
@@ -1221,6 +1219,55 @@ test('at a map\'s corner and riding straight at its edge, where no way of the th
       });
     }
   }
+});
+
+test('a rider thrown off his dying horse riding into the map\'s corner by a rock (r 0.8, 1 m within one limit and 3 m within the other: step 8b\'s layout 1_3_0p8) who gets up in its push is pushed past the walkable limit as ever (Battle.collideObstacles: 2-16 cm); walking to the middle he is back within it in 0.8 s, on neither axis farther past on the way but pushed out of the rock, and more than 4 m in after 2 s (terrain.js walkable\'s `back`; 120096a: held there for good, docs/soldiers-plan.md, step 8.2, "Камінь біля краю")', () => {
+  const rock = { x: LIM - 1, z: LIM - 3, r: 0.8 };
+  const out = (p) => Math.max(Math.abs(p.x), Math.abs(p.z)) - LIM;
+  let pushed = 0;
+  let n = 0;
+  for (const d of [0.5, 0.8, 1.2]) {
+    for (let k = 4; k <= 12; k++) {
+      for (const speed of [6, 12]) {
+        seeded(46570 + n++, () => {
+          const battle = stubBattle(false, () => 0, [rock]);
+          const yaw = (k / 32) * 2 * Math.PI;
+          const a = mount(battle, LIM - d, LIM - d, yaw);
+          a.id = 7;
+          a.horse.speed = speed;
+          const killer = footman(battle, LIM - d - Math.sin(yaw) * 3, LIM - d - Math.cos(yaw) * 3, 1);
+          battle.rebuildGrid();
+          a.killHorse(killer);
+          let i = 0;
+          while (a.alive && a.action.s === 'thrown' && i++ < 200) step(battle, DT);
+          if (!a.alive) return;
+          killer.pos.set(-100, 0, -100);
+          for (let j = 0; j < 6; j++) step(battle, DT);
+          if (out(a.pos) <= 0) return;
+          pushed++;
+          const name = `${d} m, ${k}/32 of a turn, ${speed} m/s`;
+          let back = -1;
+          for (let j = 0; j < 120; j++) {
+            const was = { x: a.pos.x, z: a.pos.z };
+            step(battle, DT, () => {
+              const l = Math.hypot(a.pos.x, a.pos.z);
+              a.move.x = -a.pos.x / l;
+              a.move.z = -a.pos.z / l;
+              a.faceYaw = Math.atan2(a.move.x, a.move.z);
+            });
+            // (farther past on an axis: only pushed out of the rock)
+            const ax = (p) => Math.max(0, Math.abs(p.x) - LIM);
+            const az = (p) => Math.max(0, Math.abs(p.z) - LIM);
+            if (out(was) > 0 && (ax(a.pos) > ax(was) || az(a.pos) > az(was))) assert.ok(Math.abs(Math.hypot(a.pos.x - rock.x, a.pos.z - rock.z) - rock.r - a.radius) < 1e-9, `${name}: farther past the limit at ${((j + 1) * DT).toFixed(2)} s, not by the rock`);
+            if (back < 0 && out(a.pos) <= 0) back = (j + 1) * DT;
+          }
+          assert.ok(back > 0 && back <= 0.8, `${name}: back within the limit at ${back.toFixed(2)} s`);
+          assert.ok(-out(a.pos) > 4, `${name}: ${(-out(a.pos)).toFixed(2)} m in after 2 s`);
+        });
+      }
+    }
+  }
+  assert.ok(pushed >= 8, `pushed past the limit getting up: ${pushed}`);
 });
 
 test('the realistic body thrown, as drawn frame by frame: his arms and hands turning no more than 0.6 rad a frame (no snap as a hand comes to lie on the ground or leaves it), what he holds no more than 1 rad (no flip over as it comes to lie on the ground) and its box no deeper than 35 cm; his elbows and knees (their joints\' middles) no deeper than 5 cm; dead in his throw, his bones no more than 0.5 rad a frame, and dead as he gets up his pelvis as drawn on without a kink (its step no more than 3 cm off the one before)', { skip: !built && 'dist/characters.js not built' }, async () => {

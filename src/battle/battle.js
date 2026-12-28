@@ -961,7 +961,8 @@ export class Battle {
   // trampled; once he is up (risen) he is moved no more than THROW.sepStep
   // m a step, the one he overlaps no more than the same share of his push,
   // for at least THROW.sepBack s and while his push would be more than
-  // that, at most THROW.sepMost s.
+  // that, at most THROW.sepMost s. One past the map's walkable limit is
+  // pushed only back in (terrain.js walkable's `back`).
   separate() {
     const risen = this.risen;
     for (let i = 0; i < risen.length; i++) {
@@ -1004,11 +1005,11 @@ export class Battle {
         const az = a.pos.z + nz * overlap * ka;
         const bx = b.pos.x - nx * overlap * kb;
         const bz = b.pos.z - nz * overlap * kb;
-        if (this.terrain.walkable(a.pos.x, a.pos.z, ax, az)) {
+        if (this.terrain.walkable(a.pos.x, a.pos.z, ax, az, true)) {
           a.pos.x = ax;
           a.pos.z = az;
         }
-        if (this.terrain.walkable(b.pos.x, b.pos.z, bx, bz)) {
+        if (this.terrain.walkable(b.pos.x, b.pos.z, bx, bz, true)) {
           b.pos.x = bx;
           b.pos.z = bz;
         }
@@ -1342,7 +1343,9 @@ export class Battle {
       if (Math.abs(h.speed) < 0.2) h.speed = 0;
       const nx = h.pos.x + Math.sin(h.yaw) * h.speed * dt;
       const nz = h.pos.z + Math.cos(h.yaw) * h.speed * dt;
-      if (this.terrain.walkable(h.pos.x, h.pos.z, nx, nz)) {
+      // (one left past the map's walkable limit runs on only back in:
+      // terrain.js walkable's `back`)
+      if (this.terrain.walkable(h.pos.x, h.pos.z, nx, nz, true)) {
         h.pos.x = nx;
         h.pos.z = nz;
       } else h.speed = 0;

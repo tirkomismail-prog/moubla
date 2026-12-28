@@ -26,6 +26,18 @@ const PALETTES = {
   arena: { grass: '#c9b07a', grass2: '#bfa36a', dirt: '#b0935a', rock: '#8a7a60', trees: 0, pines: 0, rocks: 0, relief: 0, sky: ['#8fbfe6', '#e9e2cf'], fog: '#e0d6c0' },
 };
 
+// (whether a step from (x0,z0) to (x1,z1) that ends past the walkable limit
+// `lim` brings him back in: on neither axis farther past it than he was, on
+// one nearer. From within the limit no step past it does, so only one
+// already past it takes such a step: BattleTerrain.walkable's `back`)
+function backIn(x0, z0, x1, z1, lim) {
+  const ox = Math.max(0, Math.abs(x0) - lim);
+  const oz = Math.max(0, Math.abs(z0) - lim);
+  const nx = Math.max(0, Math.abs(x1) - lim);
+  const nz = Math.max(0, Math.abs(z1) - lim);
+  return nx <= ox && nz <= oz && (nx < ox || nz < oz);
+}
+
 export class BattleTerrain {
   constructor(kind, type, seed = (Math.random() * 1e9) | 0) {
     this.kind = kind; // field | siege | arena
@@ -136,10 +148,18 @@ export class BattleTerrain {
     return 0;
   }
 
-  // Is it OK to step from (x0,z0) to (x1,z1)?
-  walkable(x0, z0, x1, z1) {
+  // Is it OK to step from (x0,z0) to (x1,z1)? `back`: a step from where a
+  // man or a horse is (Agent.integrate, Battle.separate, Battle.updateHorses
+  // and falls.js horseStop, which foresees it; the ways of a fall or a throw
+  // planned, falls.js, and a blow's foot, strike.js stepClear, leave it
+  // out). One already past the walkable limit (a trunk's push, Battle.
+  // collideObstacles, or the player getting off his horse, Battle.
+  // toggleMount, put him there: neither looks at the ground) takes only a
+  // step that brings him back in (backIn), its slope and the fort's levels
+  // as for any step: none along the edge or out.
+  walkable(x0, z0, x1, z1, back = false) {
     const lim = this.size / 2 - 2;
-    if (Math.abs(x1) > lim || Math.abs(z1) > lim) return false;
+    if ((Math.abs(x1) > lim || Math.abs(z1) > lim) && !(back && backIn(x0, z0, x1, z1, lim))) return false;
     const h0 = this.heightAt(x0, z0);
     const h1 = this.heightAt(x1, z1);
     const d = Math.hypot(x1 - x0, z1 - z0) || 1e-3;

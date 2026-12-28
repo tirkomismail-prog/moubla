@@ -334,7 +334,9 @@ export function horseWay(p, t) {
 
 // (when a loose horse comes to ground it cannot step on, or to the map's
 // edge: the time it gets to its last walkable point, looked for every
-// HORSE_LOOK m up to where it stops by itself)
+// HORSE_LOOK m up to where it stops by itself; one already past the
+// walkable limit runs on while it comes back in, as Battle.updateHorses
+// has it: terrain.js walkable's `back`)
 function horseStop(p, terrain) {
   p.hStop = Infinity;
   const v = p.hv0;
@@ -347,7 +349,7 @@ function horseStop(p, terrain) {
     const dd = Math.min(d, total);
     const nx = p.hx + p.fx * dd * dir;
     const nz = p.hz + p.fz * dd * dir;
-    if (!terrain.walkable(px, pz, nx, nz)) {
+    if (!terrain.walkable(px, pz, nx, nz, true)) {
       const back = Math.max(0, dd - HORSE_LOOK);
       p.hStop = -Math.log(Math.max(1e-6, 1 - (back * HORSE_DECAY) / Math.abs(v))) / HORSE_DECAY;
       return;

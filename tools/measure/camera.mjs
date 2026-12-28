@@ -114,6 +114,7 @@ const ch = await import(`${ROOT}/src/battle/character.js`);
 if (MEDIUM) await ch.loadCharacters();
 const { Agent } = await import(`${ROOT}/src/battle/agent.js`);
 const { Battle } = await import(`${ROOT}/src/battle/battle.js`);
+const { BattleTerrain } = await import(`${ROOT}/src/battle/terrain.js`);
 const CM = fs.existsSync(`${ROOT}/src/battle/camera.js`) ? await import(`${ROOT}/src/battle/camera.js`) : null;
 const G = await import(path.join(HERE, '../../src/battle/gauge.js'));
 const { mulberry32 } = await import(`${ROOT}/src/core/rng.js`);
@@ -132,11 +133,9 @@ function makeBattle(h, obstacles) {
     half: SIZE / 2,
     obstacles,
     heightAt: h,
-    walkable(x0, z0, x1, z1) {
-      if (Math.abs(x1) > LIM || Math.abs(z1) > LIM) return false;
-      const d = Math.hypot(x1 - x0, z1 - z0) || 1e-3;
-      return Math.abs(h(x1, z1) - h(x0, z0)) / d <= 1.25;
-    },
+    // (the tree's own terrain.js walkable, its limit size / 2 - 2: no fort
+    // here)
+    walkable: BattleTerrain.prototype.walkable,
   };
   const b = {
     terrain,
