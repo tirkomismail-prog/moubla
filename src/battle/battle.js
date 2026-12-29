@@ -1477,8 +1477,7 @@ export class Battle {
     for (const a of this.agents) a.integrate(dt);
     this.rebuildGrid();
     this.separate();
-    // whom each blow will hit, for the pose (strike.js: no random numbers;
-    // the step it takes the pose plans, blowStep)
+    // whom each blow will hit, for the pose (strike.js: no random numbers)
     for (const a of this.agents) if (a.alive) trackStrike(this, a, dt);
     this.updateHorses(dt);
     this.projectiles.update(dt);

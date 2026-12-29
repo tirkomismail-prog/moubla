@@ -6,7 +6,7 @@ import { TROOPS } from '../data/troops.js';
 import { buildHuman, buildHorse, weaponGeo, shieldGeo, nockedGeo, stringGeo, bowNock, armQuat, armQuatOf, pickSkin, pickHair, ARROW_NOCK, ARROW_REST, BOW_CANT, BOW_LOWER, STRING_NOCK, LEG_ANKLE } from './models.js';
 import { SkinnedHorse, horseReady } from './horse.js';
 import { T, allowedDir } from './combat.js';
-import { strikeState, strikePoint, blowStep, solveStrike, shortOf, weaponSpec, poseTier, blowBody, blowSide, BLOW, TOP_LEAST, SHIFT_TIME, FOOT_BACK } from './strike.js';
+import { strikeState, strikePoint, solveStrike, shortOf, weaponSpec, poseTier, blowBody, blowSide, BLOW, TOP_LEAST, SHIFT_TIME, FOOT_BACK } from './strike.js';
 import { stanceState, stanceUpdate, stanceKind, groundOf, footShare, footLift, STANCE, IK_DIST_LOW, SPINE_MOST } from './stance.js';
 import { SkinnedHuman, charactersReady, itemMaterial, knightArms, LIE, lieHeight, lieTarget, lieTurn, onGround, GROUND_FOLLOW, RIDE_FALL, SHIELD_POSE, liftItem, liftKeep, momentOf, throwFrame, cushion, THROWN_DV } from './character.js';
 import { groundFit, fitNormal, layFlat, footprint, lowest, rigidGrip, secondFor, secondRanges, STEEPEST } from './grips.js';
@@ -3593,9 +3593,6 @@ export class Agent {
   }
 
   animate(dt) {
-    // (the step his blow takes, planned before anything of his pose reads
-    // it, whether his body is posed this frame or not: strike.js blowStep)
-    if (this.alive) blowStep(this.battle, this);
     // (the frame his blow lands shows it, whatever the level of detail of
     // poses would do: SkinnedHuman.poseNow)
     const frame = this.hitFrame;

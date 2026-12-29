@@ -148,10 +148,10 @@ export function strikeState() {
     frozenId: -1,
     // how far his guard is raised for a thrust at a rider (Agent.guard)
     high: 0,
-    // the step his blow takes (planStep, which his pose asks for: blowStep):
-    // for which attack, how long (m; back if less than 0), along which way
-    // (the aim's, unit), the way his body turns as it lands (blowSide), and
-    // whether it is fixed (from the swing on: the foot is off the ground)
+    // the step his blow takes (planStep): for which attack, how long (m;
+    // back if less than 0), along which way (the aim's, unit), the way his
+    // body turns as it lands (blowSide), and whether it is fixed (from the
+    // swing on: the foot is off the ground)
     step: { id: -1, len: 0, dx: 0, dz: 1, side: 1, fixed: false },
   };
 }
@@ -167,9 +167,7 @@ export function poseTier(battle, a) {
 // Whom `a`'s attack will hit, by the rule of the hit (pickMeleeTarget): in
 // the windup and the hold every PICK_EVERY s, in the swing from its first
 // step every SWING_PICK s (near the camera every step) until it lands.
-// (Battle.step, after the soldiers moved: dt its step. The step the blow
-// takes is not planned here: it reads his stance, which is the pose's;
-// blowStep.)
+// (Battle.step, after the soldiers moved: dt its step.)
 export function trackStrike(battle, a, dt) {
   const act = a.action;
   const s = a.strike;
@@ -194,30 +192,18 @@ export function trackStrike(battle, a, dt) {
   if (s.next > 0) return;
   s.next = act.s === 'swing' ? SWING_PICK[poseTier(battle, a)] : PICK_EVERY;
   s.target = pickMeleeTarget(battle, a, a.weapon, act.dir, NEAR);
+  // (the step: at whom it picked, as the blow begins and again as the foot
+  // leaves the ground at the swing's start, fixed from then)
+  const st = s.step;
+  if (st.id !== act.id || (!st.fixed && act.s === 'swing')) {
+    planStep(battle, a, s.target, act, st);
+    st.fixed = act.s === 'swing';
+  }
   // (emptied once read: its agents would keep a finished battle alive)
   NEAR.length = 0;
 }
 // (whom trackStrike asks about: filled by pickMeleeTarget)
 const NEAR = [];
-
-// The step `a`'s blow takes (planStep), asked for by his pose before
-// anything of it reads the step (Agent.animate: every frame, whatever the
-// level of detail of poses; the simulation never reads it): as the blow
-// begins and again as the foot leaves the ground at the swing's start (the
-// first pose of each), fixed from then; at whom the rule would hit as
-// trackStrike last picked (nobody if it has not yet for this blow), from
-// where everyone is as the frame shows them (in a frame of two steps, under
-// 40 frames a second, after its second: a blow or a swing begun in its
-// first is planned one step on) and his stance as his last pose left it.
-export function blowStep(battle, a) {
-  const act = a.action;
-  const s = act.s;
-  if (s !== 'windup' && s !== 'hold' && s !== 'swing') return;
-  const st = a.strike.step;
-  if (st.id === act.id && (st.fixed || s !== 'swing')) return;
-  planStep(battle, a, a.strike.id === act.id ? a.strike.target : null, act, st);
-  st.fixed = s === 'swing';
-}
 
 // ---- the body in the blow (docs/soldiers-plan.md "Тіло в ударі") -------------------------
 
@@ -269,8 +255,7 @@ export function stepLands(a) {
 // nobody) takes, into `st` (strike state's step): its length and way (his
 // aim), the way his body turns as it lands. Those about the foot: the
 // battle's nearby (into AROUND; a stub battle's hands back its own list
-// instead: that list). (Only the pose asks for it, blowStep: it reads his
-// stance.)
+// instead: that list).
 function planStep(battle, a, t, act, st) {
   const w = a.weapon;
   st.id = act.id;

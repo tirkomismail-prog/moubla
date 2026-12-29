@@ -18,7 +18,7 @@ import { mulberry32 } from '../src/core/rng.js';
 import { Agent } from '../src/battle/agent.js';
 import { T, MAN_RADIUS, findMeleeTarget, pickMeleeTarget, blockAhead, isBlocked, requiredBlock } from '../src/battle/combat.js';
 import { meleeWant } from '../src/battle/ai.js';
-import { trackStrike, blowStep, strikeHit, contactOf, shortOf, solveStrike, SHIFT_TIME } from '../src/battle/strike.js';
+import { trackStrike, strikeHit, contactOf, shortOf, solveStrike, SHIFT_TIME } from '../src/battle/strike.js';
 import { SkinnedHuman, worldQuat } from '../src/battle/character.js';
 import { stature } from '../src/battle/stature.js';
 import { bladeOf, blowGauge, updateWorld } from '../src/battle/gauge.js';
@@ -597,13 +597,11 @@ test('a blow\'s step lands as far from any enemy as from whom it is meant for, 0
   const keep = Math.random;
   Math.random = mulberry32(46603);
   try {
-    // (the windup's plan, as his pose makes it, no stance: the right foot
-    // from 0.12 m to A's right of his middle, a thrust's step of 0.32 m
-    // landing at (-0.12, 0.32))
+    // (the windup's plan, no stance: the right foot from 0.12 m to A's right
+    // of his middle, a thrust's step of 0.32 m landing at (-0.12, 0.32))
     const plan = (s, dir) => {
       s.A.setAction('windup', 0.4, { dir, id: ++s.battle.attackSeq, release: true });
       trackStrike(s.battle, s.A, 1 / 60);
-      blowStep(s.battle, s.A);
       return s.A.strike.step.len;
     };
     // an enemy to his right, out of a thrust's arc: 0.45 m from where it
@@ -636,89 +634,6 @@ test('a blow\'s step lands as far from any enemy as from whom it is meant for, 0
     }
     assert.ok(Math.abs(skirt - 0.32) < 1e-9, `in a long surcoat the whole step: ${skirt}`);
     assert.ok(plan(k, 'right') < 0.32, 'without it shorter');
-  } finally {
-    Math.random = keep;
-  }
-});
-
-test('a blow\'s step is planned by his pose, not in the simulation\'s step (strike.js blowStep, from Agent.animate): trackStrike (Battle.step) reads nothing of his stance and leaves the step as it was; his windup\'s first pose plans it, not again before the swing, whose first pose plans it again and fixes it, from where a frame of two steps left them (600f13f: planned in the simulation, from where its first step left them)', () => {
-  const keep = Math.random;
-  Math.random = mulberry32(46604);
-  try {
-    const { battle, A, B } = stepFight();
-    const want = meleeWant(A.weapon, B.radius, false);
-    const speed = A.weapon.speed * A.atkSpeed;
-    const dt = 1 / 60;
-    // (his stance's reads counted while the simulation's part runs)
-    let sim = false;
-    let reads = 0;
-    A._legs = new Proxy(A._legs, {
-      get(o, k) {
-        if (sim) reads++;
-        return o[k];
-      },
-    });
-    const simulate = () => {
-      sim = true;
-      try {
-        trackStrike(battle, A, dt);
-      } finally {
-        sim = false;
-      }
-    };
-    const frame = (fdt = dt) => {
-      const st = { ...A.strike.step };
-      simulate();
-      assert.deepEqual({ ...A.strike.step }, st, `the step changed by the simulation (${A.action.s} ${A.action.t.toFixed(3)} s)`);
-      A.animate(fdt);
-    };
-    // the windup: B 0.11 m farther than the AI keeps (a step of 0.32 m);
-    // planned as it is first posed
-    A.setAction('windup', T.windup / speed, { dir: 'right', release: true, id: ++battle.attackSeq, holdFor: 0 });
-    frame();
-    const windup = { ...A.strike.step };
-    assert.equal(windup.id, A.action.id, 'the windup\'s first pose plans it');
-    assert.equal(windup.fixed, false, 'fixed in the windup');
-    assert.ok(Math.abs(windup.len - 0.32) < 1e-9 && windup.dz === 1, `the windup's step: ${windup.len} along (${windup.dx}, ${windup.dz})`);
-    // (B 0.3 m farther than the AI keeps from then: a step planned again
-    // would be the longest, 0.45 m)
-    place(B, 0, want + 0.3, Math.PI);
-    for (let t = dt; t < T.windup / speed; t += dt) {
-      battle.time += dt;
-      A.action.t = t;
-      frame();
-    }
-    assert.deepEqual({ ...A.strike.step }, windup, 'planned again before the swing');
-    // the swing's first frame, of two steps: in its second his aim turns 0.1
-    // rad and B comes in to 0.05 m farther than the AI keeps (a step of
-    // 0.21 m from there; from where the first left them, 0.45 m along his
-    // aim as it was)
-    A.setAction('swing', T.swing / speed, { dir: 'right', id: A.action.id, hitDone: false, holdT: 0 });
-    battle.time += dt;
-    A.action.t = dt;
-    const st0 = { ...A.strike.step };
-    simulate();
-    battle.time += dt;
-    A.action.t += dt;
-    A.aimYaw += 0.1;
-    B.pos.z = want + 0.05;
-    simulate();
-    assert.deepEqual({ ...A.strike.step }, st0, 'the swing\'s step planned by the simulation');
-    A.animate(2 * dt);
-    const st = { ...A.strike.step };
-    assert.equal(st.fixed, true, 'fixed by the swing\'s first pose');
-    assert.ok(Math.abs(st.dx - Math.sin(A.aimYaw)) < 1e-12 && Math.abs(st.dz - Math.cos(A.aimYaw)) < 1e-12, `along his aim as the frame shows it: (${st.dx}, ${st.dz})`);
-    assert.ok(Math.abs(st.len - (0.12 + 0.05 / 0.55)) < 1e-9, `the step from where the frame shows them: ${st.len}`);
-    // (fixed from then: his aim and B moved on do not move it)
-    A.aimYaw += 0.5;
-    B.pos.z += 0.5;
-    for (let i = 0; i < 4; i++) {
-      battle.time += dt;
-      A.action.t += dt;
-      frame();
-    }
-    assert.deepEqual({ ...A.strike.step }, st, 'planned again in the swing');
-    assert.equal(reads, 0, 'his stance read by the simulation');
   } finally {
     Math.random = keep;
   }

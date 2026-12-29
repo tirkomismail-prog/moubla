@@ -16,7 +16,7 @@ import { wrapAngle } from '../src/core/util.js';
 import { Agent } from '../src/battle/agent.js';
 import { T, findMeleeTarget, isBlocked } from '../src/battle/combat.js';
 import { aiControl, meleeWant, STRIKE_STRAFE } from '../src/battle/ai.js';
-import { trackStrike, blowStep, strikeHit, blowBody, blowSide, BLOW, FOOT_BACK } from '../src/battle/strike.js';
+import { trackStrike, strikeHit, blowBody, blowSide, BLOW, FOOT_BACK } from '../src/battle/strike.js';
 import { ITEMS } from '../src/data/items.js';
 import { stature } from '../src/battle/stature.js';
 
@@ -223,8 +223,6 @@ test('the pelvis in a blow (strike.js blowBody): back in the windup, round the w
           const id = ++battle.attackSeq;
           A.setAction('windup', T.windup / sp, { dir, id, release: true });
           trackStrike(battle, A, 1 / 60);
-          // (the step: planned as his pose begins, Agent.animate)
-          blowStep(battle, A);
           const len = A.strike.step.len;
           assert.ok(len >= 0.12 - 1e-9 && len <= 0.45 + 1e-9, `${weapon} ${dir} x${f}: a step of ${len}`);
           const track = [];
@@ -273,7 +271,6 @@ test('the pelvis in a blow (strike.js blowBody): back in the windup, round the w
     place(A, 0, 0, 0);
     A.setAction('windup', 0.4, { dir: 'right', id: ++battle.attackSeq, release: true });
     trackStrike(battle, A, 1 / 60);
-    blowStep(battle, A);
     const plain = { ...blowBody(A, { yaw: 0, fwd: 0, side: 0, drop: 0 }, true) };
     A.body = { longSkirt: true };
     const skirt = blowBody(A, { yaw: 0, fwd: 0, side: 0, drop: 0 }, true);
@@ -301,10 +298,7 @@ test('the step of a blow (strike.js planStep): 0.12 m at the distance the AI kee
       battle.terrain.level = () => 0;
       setup();
       A.setAction('windup', 0.4, { dir: 'right', id: ++battle.attackSeq, release: true });
-      // (whom it is meant for, then the step as his pose plans it:
-      // Agent.animate)
       trackStrike(battle, A, 1 / 60);
-      blowStep(battle, A);
       return A.strike.step.len;
     };
     assert.ok(Math.abs(step(want) - 0.12) < 1e-9, `at want: ${step(want)}`);
@@ -324,17 +318,12 @@ test('the step of a blow (strike.js planStep): 0.12 m at the distance the AI kee
     place(C, 9, 9, 0);
     A.setAction('windup', 0.4, { dir: 'right', id: ++battle.attackSeq, release: true });
     trackStrike(battle, A, 1 / 60);
-    blowStep(battle, A);
     A.setAction('swing', 0.3, { dir: 'right', id: A.action.id, hitDone: false });
     trackStrike(battle, A, 1 / 60);
-    blowStep(battle, A);
     const fixed = { ...A.strike.step };
     A.aimYaw = 1;
     B.pos.z += 0.5;
-    for (let i = 0; i < 6; i++) {
-      trackStrike(battle, A, 1 / 60);
-      blowStep(battle, A);
-    }
+    for (let i = 0; i < 6; i++) trackStrike(battle, A, 1 / 60);
     assert.deepEqual({ ...A.strike.step }, fixed);
   } finally {
     Math.random = keep;
@@ -910,72 +899,6 @@ test('mounting in the middle of a blow ends the realistic body\'s stance, as the
       for (const f of bodyGauge(A, battle.terrain).feet) worst = Math.max(worst, Math.hypot(f.ankle.x - A.pos.x, f.ankle.z - A.pos.z));
     }
     assert.ok(worst <= 0.3, `an ankle ${worst.toFixed(3)} m off him on foot again`);
-  } finally {
-    Math.random = keep;
-  }
-});
-
-test('the step of a far soldier\'s blow (the realistic body, posed every second or fourth frame: character.js POSE_DIST) is planned in the frame his blow begins and again, fixed, in the frame his swing does, his body not posed in either; the same step as near the camera (strike.js blowStep: Agent.animate asks for it before SkinnedHuman.due)', { skip: !built && 'dist/characters.js not built' }, async () => {
-  await loadRealistic();
-  const keep = Math.random;
-  try {
-    const steps = [];
-    for (const far of [4, 30, 60]) {
-      Math.random = mulberry32(46514);
-      const battle = stubBattle(true);
-      const A = man(battle, 0, 'sword_arming');
-      const B = man(battle, 1, 'axe_war', null, 5, 5);
-      const want = meleeWant(A.weapon, B.radius, false);
-      battle.camera.position.set(far, 2, 0);
-      battle.camera.updateMatrixWorld();
-      place(A, 0, 0, 0);
-      place(B, 0, want + 0.11, Math.PI);
-      const dt = 1 / 60;
-      const frame = () => {
-        battle.time += dt;
-        A.action.t += dt;
-        const c = A.action;
-        if ((c.s === 'windup' || c.s === 'swing') && !c.hitDone) trackStrike(battle, A, dt);
-        A.animate(dt);
-        B.animate(dt);
-      };
-      for (let i = 0; i < 40; i++) frame();
-      // (his body not posed in the next frame unless he is near: the level
-      // of detail's count of frames, SkinnedHuman.due)
-      const unposed = () => {
-        A.body.frameNo = 1;
-        const poses = A.body.poses;
-        frame();
-        assert.equal(A.body.poses - poses, far < 17 ? 1 : 0, `${far} m: posed`);
-      };
-      // the windup, B 0.11 m farther than the AI keeps (a step of 0.32 m),
-      // then 0.3 m (a step planned later: 0.45 m)
-      const sp = A.weapon.speed * A.atkSpeed;
-      const id = ++battle.attackSeq;
-      A.setAction('windup', T.windup / sp, { dir: 'right', id, release: true, holdFor: 0 });
-      A.action.t = -dt;
-      unposed();
-      assert.equal(A.strike.step.id, id, `${far} m: planned in the windup's first frame`);
-      assert.ok(Math.abs(A.strike.step.len - 0.32) < 1e-9, `${far} m: the windup's step ${A.strike.step.len}`);
-      B.pos.z = want + 0.3;
-      while (A.action.t + dt < A.action.dur) frame();
-      // the swing, his aim turned 0.1 rad as it begins, 0.3 after its first
-      // frame
-      A.setAction('swing', T.swing / sp, { dir: 'right', id, hitDone: false, holdT: 0 });
-      A.action.t = -dt;
-      A.aimYaw = 0.1;
-      unposed();
-      const st = { ...A.strike.step };
-      assert.ok(st.fixed && Math.abs(st.dx - Math.sin(0.1)) < 1e-12, `${far} m: planned and fixed in the swing's first frame, along (${st.dx}, ${st.dz})`);
-      assert.equal(st.len, 0.45, `${far} m: the swing's step, B 0.3 m farther`);
-      A.aimYaw = 0.3;
-      for (let i = 0; i < 4; i++) frame();
-      assert.deepEqual({ ...A.strike.step }, st, `${far} m: planned again in the swing`);
-      delete st.id;
-      steps.push(st);
-    }
-    assert.deepEqual(steps[1], steps[0], 'at 30 m the step as at 4 m');
-    assert.deepEqual(steps[2], steps[0], 'at 60 m the step as at 4 m');
   } finally {
     Math.random = keep;
   }
