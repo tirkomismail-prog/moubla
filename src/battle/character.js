@@ -1166,14 +1166,32 @@ const RISE_FOOT_UP = 0.03;
 // times his height)
 const THROWN_DEAD_DEEP = [0.025, 0.045];
 // (dead in his throw, not getting up, his knees (their joints' middles) no
-// lower than THROWN_DEAD_KNEE[0] over the ground (m times his height) as far
-// as THROWN_DEAD_RATE leaves room for, his ankle moved out along the ground
-// no more than [1] m for it: deadKnee)
+// lower than THROWN_DEAD_KNEE[0] over the ground (m times his height), and
+// higher by as far as his hip comes down in KNEE_LEAD s (at its speed down
+// over the pose before: his leg giving way a 60 Hz frame ahead of his body
+// coming down onto it, whatever the frame rate and the level of detail of
+// poses), as far as THROWN_DEAD_RATE leaves room for, his ankle moved out
+// along the ground no more than [1] m for it: deadKnee)
 const THROWN_DEAD_KNEE = [0, 0.5];
-// (deadKnee: its leg no straighter than this share of its length; the
-// least move found in this many halvings)
-const KNEE_REACH = 0.98;
+const KNEE_LEAD = 1 / 60;
+// (deadKnee: its leg no straighter than this share of its length (a dead
+// leg lies near straight: at 0.98 its knee stays 9 cm off the line from hip
+// to ankle, at this 4.5 cm); the least move found in this many halvings;
+// the ankle's way out from the hip tried as it is and, if that leaves the
+// knee short, turned KNEE_TURN about the upright either way (going down a
+// slope that way is up the hill, and the ground under the knee rises as
+// fast as the knee does), a turned way taken only for KNEE_TIE m more; the
+// way the leg was last moved on kept as long as it lifts the knee to its
+// floor, and a turned one left for another only for KNEE_KEEP m more (else
+// the leg flicks from way to way, pose to pose); and the leg no farther
+// from how it lies than THROWN_DEAD_RATE brings it back by KNEE_END s
+// before his fall ends (he lies as it ends: fall, f.to))
+const KNEE_REACH = 0.995;
 const KNEE_HALVES = 7;
+const KNEE_TURN = Math.PI / 4;
+const KNEE_TIE = 0.002;
+const KNEE_KEEP = 0.01;
+const KNEE_END = 0.04;
 const THROWN_ARM_RATE = 16;
 // (thrown up off the saddle at most this far over his path's own height, m)
 const THROWN_HOP = 0.2;
@@ -1235,6 +1253,15 @@ const RIDE_JOINT_RATE = 14;
 // upright, as the sine of its tilt)
 const RIDE_JOINT_MOST = 2;
 const RIDE_JOINT_LEVEL = 0.5;
+// (fallen from the saddle or dead in his throw: his skull, gauge.js limbsOf's
+// capsule (from his head bone SKULL_CAPSULE[0] m on along his neck,
+// SKULL_CAPSULE[1] m round), no deeper in the ground than TRUNK_UP[0] m as
+// he comes down (as he lies it is 4.9 cm at the deepest, and he lies as he
+// did); his trunk turned up from his waist for it no more than TRUNK_UP[1]
+// rad, changing no faster than TRUNK_UP[2] rad/s (slower, killed as he
+// leaves the saddle on a slope, his head would go 6.6 cm in): trunkUp)
+const SKULL_CAPSULE = [0.12, 0.12];
+const TRUNK_UP = [0.05, 0.6, 8];
 // (legOut's: a leg's hip, knee, ankle and ball, and where they are in the
 // world)
 const LEG_CHAIN = [['thigh_l', 'calf_l', 'foot_l', 'ball_l'], ['thigh_r', 'calf_r', 'foot_r', 'ball_r']];
@@ -3418,6 +3445,9 @@ export class SkinnedHuman {
       U.a.setFromAxisAngle(Z, (-plan.side * lean) / 3);
       for (let i = 1; i < 4; i++) rotateWorld(f.bones[i], U.a);
     }
+    // (a rider's from the saddle, or dead in his throw: his head out of the
+    // ground as he rolls over onto his face, trunkUp)
+    if (plan || agent.lie.shown) this.trunkUp(agent);
 
     // (dead getting up, as he lies too: his legs as riseLegs keeps them)
     if (g >= 1 && !rise) {
@@ -3467,6 +3497,9 @@ export class SkinnedHuman {
       }
       const most = THROWN_DEAD_RATE * Math.max(0, s - f.prevS);
       f.prevS = s;
+      // (his legs lifting his knees no farther from how they lie than their
+      // rate brings back by KNEE_END s before his fall ends: deadKnee, kneeTo)
+      if (!rise) f.kneeBack = THROWN_DEAD_RATE * Math.max(0, agent.fallPlan.time - s - KNEE_END);
       for (let i = 0; i < f.bones.length; i++) f.bones[i].quaternion.copy(U.a.copy(f.prevQ[i]).rotateTowards(f.bones[i].quaternion, most));
       // (and no deeper in the ground than THROWN_DEAD_DEEP[0] after it, as
       // far as their rate leaves room for (deeper a frame rather than a
@@ -3499,9 +3532,10 @@ export class SkinnedHuman {
         // (let down again as far as their turn's limit leaves room for)
         this.footDown(agent, b[THIGHS[i]], b[CALVES[i]], b[FEET[i]], f.footTop[i], most - f.bones[j + 1].quaternion.angleTo(f.prevQ[j + 1]), most - f.bones[j].quaternion.angleTo(f.prevQ[j]));
         f.footTop[i] = Math.max(RIDE_FALL.foot * k, Math.min(f.footTop[i], FD_HIGH[0]));
-        // (his knee out of the ground as far as their rate leaves room for,
-        // his ankle kept on its way along the ground: deadKnee; not getting
-        // up: riseLegs keeps a knee on the ground as he goes down over it)
+        // (his knee out of the ground, ahead of his hip coming down onto it,
+        // as far as their rate leaves room for, his ankle kept on its way
+        // along the ground: deadKnee; not getting up: riseLegs keeps a knee
+        // on the ground as he goes down over it)
         if (!rise) this.deadKnee(agent, f, i, j, most);
       }
       for (let i = 0; i < f.bones.length; i++) f.prevQ[i].copy(f.bones[i].quaternion);
@@ -3643,6 +3677,67 @@ export class SkinnedHuman {
     this.rideJoints(agent);
   }
 
+  // (fallen from the saddle or dead in his throw: his trunk turned up about
+  // his waist (spine_01's origin) and the level line across the way it
+  // points from there, as far as lifts his skull (both ends of its capsule:
+  // SKULL_CAPSULE) to TRUNK_UP[0] m under the ground at the deepest, the
+  // turn (fallen.up) no more than TRUNK_UP[1] rad, changing no faster than
+  // TRUNK_UP[2] rad/s; as he lies (his fall's last pose) let down, his lie
+  // as it was. Rolled over from his side onto his face, his shoulder and
+  // his head would go into the ground before his root has turned to lie
+  // (Agent.rideRoot, thrownReplay): the broad of his shoulders under him,
+  // his frame's long line dipping on the way, on a slope still level as
+  // the ground rises to his head. His own space, U his root; his trunk's
+  // world matrices fresh after.)
+  trunkUp(agent) {
+    const f = this.fallen;
+    const b = this.bones;
+    const bones = f.bones;
+    b.pelvis.updateWorldMatrix(true, false);
+    for (let i = 1; i <= FALL_HEAD; i++) refresh(bones[i]);
+    const O = TU.o.setFromMatrixPosition(b.spine_01.matrixWorld);
+    const N = TU.n.setFromMatrixPosition(b.neck_01.matrixWorld);
+    const H = TU.h.setFromMatrixPosition(b.head.matrixWorld);
+    // (the world's up in his own space; the level line across his trunk:
+    // none, his trunk upright, and no turn)
+    const up = TU.up.set(0, 1, 0).applyQuaternion(TU.q.copy(U.q).invert());
+    const A = TU.a.subVectors(N, O).cross(up);
+    const al = A.length();
+    if (!(al > 1e-4)) {
+      f.up = 0;
+      return;
+    }
+    A.divideScalar(al);
+    let th = 0;
+    if (agent.fallT < 1) {
+      const C = TU.c.subVectors(H, N).setLength(SKULL_CAPSULE[0]).add(H);
+      const clear = SKULL_CAPSULE[1] - TRUNK_UP[0];
+      th = Math.min(TRUNK_UP[1], Math.max(this.turnUp(agent, H, O, A, up, clear), this.turnUp(agent, C, O, A, up, clear)));
+    }
+    const dt = this.poseDt;
+    if (dt > 0) th = f.up + clamp(th - f.up, -TRUNK_UP[2] * dt, TRUNK_UP[2] * dt);
+    f.up = th;
+    if (!(th > 0)) return;
+    rotateWorld(b.spine_01, U.a.setFromAxisAngle(A, th));
+    for (let i = 2; i <= FALL_HEAD; i++) refresh(bones[i]);
+  }
+
+  // (trunkUp's: the turn about A through O (his own space, `up` the world's
+  // up in it) that lifts P to `clear` m over the ground under it; 0 if it
+  // is that high already)
+  turnUp(agent, P, O, A, up, clear) {
+    const W = TU.w.copy(P).applyQuaternion(U.q).add(U.p);
+    const lack = agent.battle.terrain.heightAt(W.x, W.z) + clear - W.y;
+    if (!(lack > 0)) return 0;
+    const w = TU.v.subVectors(P, O);
+    w.addScaledVector(A, -w.dot(A));
+    const wy = w.dot(up);
+    const vy = TU.x.crossVectors(A, w).dot(up);
+    const R = Math.hypot(wy, vy);
+    if (R < 1e-4) return 0;
+    return Math.max(0, Math.atan2(vy, wy) - Math.acos(clamp((wy + lack) / R, -1, 1)));
+  }
+
   // (fallen from the saddle: his knees and elbows over the ground, jointLift)
   rideJoints(agent) {
     const b = this.bones;
@@ -3745,14 +3840,20 @@ export class SkinnedHuman {
   // his thigh's place in f.bones) out of the ground under it (a dead body
   // going on down onto its knees, or let down to lie with them still under
   // it: its legs give way, sliding out straight behind him as he lies): his
-  // ankle moved along the ground on its way from his hip (kneeAnkle), his
+  // ankle moved along the ground on its way from his hip (kneeAnkle; or that
+  // way turned KNEE_TURN about the upright, the one that leaves the knee
+  // highest, the way it was last moved on kept (f.kneeTurn): kneeWay), his
   // leg bent to it in its own plane as it was (solveLimb, its knee the
   // pole), its foot's turn kept, as far as lifts the knee THROWN_DEAD_KNEE[0]
-  // m over the ground (or the leg straight, or the ankle [1] m out), and no
-  // farther than keeps its thigh, calf and foot within `most` rad of as they
-  // were last frame (kneeTo: a dead leg no faster than the rest, its ankle
-  // on its way along the ground). His own space, U his root; his leg's
-  // world matrices fresh, and fresh after.)
+  // m over the ground and as far again as his hip comes down in KNEE_LEAD s
+  // (f.kneeHip, poseDt: the leg gives way ahead of the body coming down onto
+  // it) (or the leg straight, or the ankle [1] m out), and no farther than
+  // keeps its thigh, calf and foot within `most` rad of as they were last
+  // frame and within f.kneeBack of how they lie (kneeFit, kneeTo: a dead leg
+  // no faster than the rest, its ankle on its way along the ground, and
+  // lying as his fall ends; none of it in his fall's last KNEE_END s, his
+  // legs only let back to how they lie). His own space, U his root; his
+  // leg's world matrices fresh, and fresh after.)
   deadKnee(agent, f, i, j, most) {
     const b = this.bones;
     const thigh = b[THIGHS[i]];
@@ -3760,9 +3861,16 @@ export class SkinnedHuman {
     const foot = b[FEET[i]];
     const terrain = agent.battle.terrain;
     const K = KN.k.setFromMatrixPosition(calf.matrixWorld).applyQuaternion(U.q).add(U.p);
-    const floor = THROWN_DEAD_KNEE[0] * this.k;
-    if (!(terrain.heightAt(K.x, K.z) + floor > K.y)) return;
     const H = KN.h.setFromMatrixPosition(thigh.matrixWorld).applyQuaternion(U.q).add(U.p);
+    // (his hip over the ground, and how far it comes down in KNEE_LEAD s at
+    // its speed since the pose before)
+    const hip = H.y - terrain.heightAt(H.x, H.z);
+    const was = f.kneeHip[i];
+    f.kneeHip[i] = hip;
+    if (!(f.kneeBack > 0)) return;
+    const dt = this.poseDt;
+    const floor = THROWN_DEAD_KNEE[0] * this.k + (was > hip && dt > 0 ? (was - hip) * (KNEE_LEAD / dt) : 0);
+    if (!(terrain.heightAt(K.x, K.z) + floor > K.y)) return;
     const A = KN.a.setFromMatrixPosition(foot.matrixWorld).applyQuaternion(U.q).add(U.p);
     const info = this.limbs[LEG_LIMBS[i]];
     // (the ankle's way from the hip along the level)
@@ -3770,32 +3878,72 @@ export class SkinnedHuman {
     const wz = A.z - H.z;
     const wl = Math.hypot(wx, wz);
     if (wl < 1e-4) return;
-    KN.w.set(wx / wl, 0, wz / wl);
-    const e = this.kneeAt(terrain, H, A, K, info, floor, this.kneeMost(terrain, H, A, info));
-    if (!(e > 0)) return;
-    // (no farther than keeps his thigh, calf and foot within `most` of as
-    // they were last frame: by halvings)
     KN.q1.copy(thigh.quaternion);
     KN.q2.copy(calf.quaternion);
     KN.q3.copy(foot.quaternion);
     worldQuat(foot, KN.q);
-    if (!this.kneeTo(terrain, f, i, j, A, e, info, most)) {
-      let lo = 0;
-      let hi = e;
-      for (let n = 0; n < KNEE_HALVES; n++) {
-        const mid = (lo + hi) / 2;
-        if (this.kneeTo(terrain, f, i, j, A, mid, info, most)) lo = mid;
-        else hi = mid;
+    // (the way it was last moved on first (f.kneeTurn; the way as it is
+    // before it has been moved), kept if it lifts the knee to its floor;
+    // else the other two as well (the way as it is, then turned this way
+    // and that), the one that leaves the knee highest, another than the
+    // kept one only if by KNEE_KEEP m more (KNEE_TIE, the way as it is
+    // kept))
+    const kept = f.kneeTurn[i];
+    const tie = kept ? KNEE_KEEP : KNEE_TIE;
+    let best = -Infinity;
+    let bestTurn = kept;
+    let bestE = 0;
+    let turn = kept;
+    for (let n = 0; n < 3; n++) {
+      if (n) turn = n === 1 ? (kept ? 0 : KNEE_TURN) : kept ? -kept : -KNEE_TURN;
+      kneeWay(wx / wl, wz / wl, turn);
+      const at = this.kneeAt(terrain, H, A, K, info, floor, this.kneeMost(terrain, H, A, info));
+      // (the knee as high as its floor with the leg as it is, whatever the
+      // way: not moved)
+      if (!n && !(at > 0)) return;
+      const e = this.kneeFit(terrain, f, i, j, A, info, most, at);
+      const over = kneeHeight(terrain, calf);
+      if (!n && over >= floor) return;
+      const score = n ? over - tie : over;
+      if (score > best) {
+        best = score;
+        bestTurn = turn;
+        bestE = e;
       }
-      this.kneeTo(terrain, f, i, j, A, lo, info, most);
     }
+    f.kneeTurn[i] = bestTurn;
+    // (as the last way tried left it, or bent again on the best)
+    if (bestTurn === turn) return;
+    kneeWay(wx / wl, wz / wl, bestTurn);
+    this.kneeTo(terrain, f, i, j, A, bestE, info, most);
+  }
+
+  // (deadKnee: his leg (`i`, `j`) bent to its ankle `A` moved `e` m on its
+  // way (KN.w), or less, as far as keeps it within kneeTo's limits (`most`):
+  // by halvings; the leg left so; how far it was moved, m)
+  kneeFit(terrain, f, i, j, A, info, most, e) {
+    if (!(e > 0)) {
+      this.kneeTo(terrain, f, i, j, A, 0, info, most);
+      return 0;
+    }
+    if (this.kneeTo(terrain, f, i, j, A, e, info, most)) return e;
+    let lo = 0;
+    let hi = e;
+    for (let n = 0; n < KNEE_HALVES; n++) {
+      const mid = (lo + hi) / 2;
+      if (this.kneeTo(terrain, f, i, j, A, mid, info, most)) lo = mid;
+      else hi = mid;
+    }
+    this.kneeTo(terrain, f, i, j, A, lo, info, most);
+    return lo;
   }
 
   // (deadKnee: his leg (`i`; `j` his thigh's place in f.bones) from as it
   // was (KN.q1, q2, q3: his thigh's, calf's and foot's turns) bent to its
   // ankle `A` moved `e` m (kneeAnkle), its knee the pole, its foot's turn in
   // the world kept (KN.q); whether his thigh, calf and foot are each within
-  // `most` rad of as they were last frame (f.prevQ))
+  // `most` rad of as they were last frame (f.prevQ) and within f.kneeBack
+  // rad of how they lie (f.to))
   kneeTo(terrain, f, i, j, A, e, info, most) {
     const b = this.bones;
     const thigh = b[THIGHS[i]];
@@ -3816,7 +3964,9 @@ export class SkinnedHuman {
       refresh(foot);
     }
     const P = f.prevQ;
-    return thigh.quaternion.angleTo(P[j]) <= most + 1e-9 && calf.quaternion.angleTo(P[j + 1]) <= most + 1e-9 && foot.quaternion.angleTo(P[j + 2]) <= most + 1e-9;
+    const T = f.to;
+    const back = f.kneeBack + 1e-9;
+    return thigh.quaternion.angleTo(P[j]) <= most + 1e-9 && calf.quaternion.angleTo(P[j + 1]) <= most + 1e-9 && foot.quaternion.angleTo(P[j + 2]) <= most + 1e-9 && thigh.quaternion.angleTo(T[j]) <= back && calf.quaternion.angleTo(T[j + 1]) <= back && foot.quaternion.angleTo(T[j + 2]) <= back;
   }
 
   // (deadKnee: the most its ankle may be moved, m: THROWN_DEAD_KNEE[1], or
@@ -4132,8 +4282,12 @@ export class SkinnedHuman {
     const footLift = lie.rise ? feetFrom.map((p) => Math.min(0.06 * this.k, p.y - terrain.heightAt(p.x, p.z))) : null;
     const kneesDown = lie.rise ? kneesFrom.map((p) => p.y - terrain.heightAt(p.x, p.z) < RISE_KNEE_DOWN * this.k) : null;
     // (fallen from the saddle: each elbow's and knee's turn up off the
-    // ground, rad: jointLift)
-    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown, lift: [0, 0, 0, 0] };
+    // ground, rad: jointLift; a rider's or a thrown man's trunk turned up
+    // from his waist, rad: trunkUp; dead in his throw: each hip's height over
+    // the ground as last posed (m, NaN before his first frame), the way each
+    // leg was last moved on (its turn about the upright, rad) and how far
+    // his legs may be from how they lie (rad): deadKnee)
+    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown, lift: [0, 0, 0, 0], up: 0, kneeHip: [NaN, NaN], kneeTurn: [0, 0], kneeBack: 0 };
   }
 
   // Where his body will lie on the ground (once layDown has worked it out),
@@ -4255,8 +4409,10 @@ const SB = { m: new THREE.Matrix4() };
 // ---------------------------------------------------------------------------
 
 const JU = scratch(['j', 'w', 'a', 'n', 'u', 'v', 'up'], ['q', 'r']);
+// (trunkUp's and turnUp's)
+const TU = scratch(['o', 'n', 'h', 'up', 'a', 'c', 'w', 'v', 'x'], ['q']);
 // (deadKnee's, kneeAnkle's and kneeOver's scratch)
-const KN = scratch(['k', 'h', 'a', 'w', 't', 'p', 'd', 'u'], ['q', 'q1', 'q2', 'q3']);
+const KN = scratch(['k', 'h', 'a', 'w', 't', 'p', 'd', 'u', 'g'], ['q', 'q1', 'q2', 'q3']);
 // (deadKnee: its ankle `A` (the world) moved `e` m on its way from the hip
 // (KN.w, level), as high over the ground there as it was, and not under it:
 // into out)
@@ -4265,6 +4421,23 @@ function kneeAnkle(terrain, A, e, out) {
   const g = terrain.heightAt(out.x, out.z);
   out.y = Math.max(g, A.y + g - terrain.heightAt(A.x, A.z));
   return out;
+}
+// (deadKnee: the ankle's way from the hip (wx, wz: level, of length 1)
+// turned `a` rad about the upright: into KN.w)
+function kneeWay(wx, wz, a) {
+  if (!a) {
+    KN.w.set(wx, 0, wz);
+    return;
+  }
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  KN.w.set(wx * c - wz * s, 0, wx * s + wz * c);
+}
+// (deadKnee: how high the knee (the calf's origin, its world matrix fresh)
+// is over the ground, m; U his root)
+function kneeHeight(terrain, calf) {
+  const K = KN.g.setFromMatrixPosition(calf.matrixWorld).applyQuaternion(U.q).add(U.p);
+  return K.y - terrain.heightAt(K.x, K.z);
 }
 // (deadKnee: how high over the ground the knee is (m), the leg from its hip
 // H to its ankle A moved `e` m (kneeAnkle) and bent in the plane it was in,

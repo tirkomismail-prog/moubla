@@ -90,7 +90,8 @@
 // up, the pelvis' rise, the skull's, neck's, chest's and pelvis' break of
 // speed at death (and the living's before), how soon the pelvis and head go
 // down, how far the pelvis and the skull come back up over their lowest
-// since he died. --hz N (steps of 1/N s) and --pace N (his body posed every Nth step)
+// since he died, the skull (limbsOf's capsule) at its deepest under the
+// ground dead. --hz N (steps of 1/N s) and --pace N (his body posed every Nth step)
 // for the same at other frame rates and levels of detail of poses.
 // --kgrid --sweep: the blow in every step from the throw's first to te's in
 // place of those times, and no turned cases: every moment of a death before
@@ -1487,6 +1488,9 @@ function runCase(c) {
     const under = {};
     for (const n of POINTS) under[n] = r3((last[n].y - ground.f(last[n].x, last[n].z)) * 100);
     out.lieOverCm = under;
+    // (his skull as he lies, once his fall is over: limbsOf's capsule, its
+    // lowest surface over the ground, cm)
+    out.lieSkullCm = a.settled ? r3(last.headLow * 100) : null;
     out.lieInTrunk = POINTS.some((n) => c.obstacles.some((o) => Math.hypot(last[n].x - o.x, last[n].z - o.z) < o.r));
     out.lieOnDeadHorse = POINTS.some((n) => battle.deadHorses.some((dh) => falls.inDeadHorse(dh, last[n].x, last[n].z, 0)));
     if (a.drops) {
@@ -1753,6 +1757,7 @@ const summary = {
   endPast: ok.filter((r) => r.endPastM > 1e-3).length,
   lieUnder3: ok.filter((r) => r.lieOverCm && ['head', 'pelvis', 'foot_l', 'foot_r'].some((n) => r.lieOverCm[n] < -3)).length,
   lieSlopeOff: ok.filter((r) => r.lieOverCm && r.kind === 'slope' && POINTS.some((n) => r.lieOverCm[n] < (n.startsWith('hand') ? -5 : -3) || r.lieOverCm[n] > 30)).length,
+  lieSkullCm: spread(vals('lieSkullCm')),
   itemsFarM: spread(vals('itemsFarM')),
   lowCm: Object.fromEntries(POINTS.map((n) => [n, spread(ok.map((r) => r.lowCm[n]))])),
   lowAliveCm: Object.fromEntries(POINTS.map((n) => [n, spread(ok.map((r) => r.lowAliveCm[n]).filter((x) => x != null))])),
@@ -1806,7 +1811,9 @@ const summary = {
 // second difference of the skull, the neck, the chest and the pelvis (cm;
 // the most over the first 8 frames dead, and the living's over the 6
 // before), the pelvis' rise over its height as he died (cm), and how long
-// until the pelvis is 5 cm lower and the skull 10 cm (s).
+// until the pelvis is 5 cm lower and the skull 10 cm (s); the skull
+// (limbsOf's capsule, its lowest surface: fr.headLow) at its lowest over
+// the ground dead (cm).
 function partThreeBody(a, c, tp, frames, out) {
   const d = frames.findIndex((f) => !f.alive);
   if (d < 2 || !tp || !out.k) return;
@@ -1860,6 +1867,9 @@ function partThreeBody(a, c, tp, frames, out) {
   let kl = Infinity;
   for (let j = d; j < frames.length; j++) for (let i = 0; i < 2; i++) kl = Math.min(kl, gy(frames[j].knee[i]));
   R.kneeLowCm = r3(kl * 100);
+  let sl = Infinity;
+  for (let j = d; j < frames.length; j++) sl = Math.min(sl, frames[j].headLow);
+  R.skullLowCm = r3(sl * 100);
   // (the pelvis' and skull's rise over their lowest since he died: down
   // through where they lie and back up, cm)
   for (const key of ['pelvis', 'skull']) {
@@ -1959,6 +1969,10 @@ function partThreeSummary() {
       pelvisReboundOver2: n((r) => r.kb && r.kb.pelvisReboundCm > 2),
       pelvisReboundOver4: n((r) => r.kb && r.kb.pelvisReboundCm > 4),
       skullReboundMaxCm: mx((r) => r.kb && r.kb.skullReboundCm),
+      skullLowMinCm: mn((r) => r.kb && r.kb.skullLowCm),
+      skullUnder5: n((r) => r.kb && r.kb.skullLowCm < -5),
+      skullUnder8: n((r) => r.kb && r.kb.skullLowCm < -8),
+      lieSkullMinCm: mn((r) => r.lieSkullCm),
       boneRateMax: mx((r) => r.x && r.x.deadTurnMax),
       boneRateOver: n((r) => r.x && r.x.deadTurnMax > 14 / 60 + 0.005),
       pelvisKink2MaxCm: mx((r) => r.x && r.x.deadPelvisKink2Cm),

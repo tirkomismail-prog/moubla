@@ -806,8 +806,11 @@ test('the drawn horse and body as they are thrown: his body out of the sliding h
 // and a pose each; the dying horse posed every frame) from his horse's
 // death: his bones, the drawn horse's parts, and how high each is over the
 // ground (gauge.js; foot_l .. ankles, calf_l .. knees, ball_l .. toes).
-function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = null } = {}) {
-  const { battle, a, k, h: horse, place } = thrown(speed, { h, standard: true, id, yaw });
+// (`seed`: thrown's; `pace`: his body posed (and looked at) every `pace`th
+// step only, on by the time since, as a frame of that many steps poses him:
+// Battle.frame, at 30 fps two)
+function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = null, seed = null, pace = 1 } = {}) {
+  const { battle, a, k, h: horse, place } = thrown(speed, { h, standard: true, id, yaw, seed });
   if (hp != null) a.hp = hp;
   const p = a.throwPlan;
   // (the horse's bones as last shown alive)
@@ -819,10 +822,17 @@ function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = 
     step(battle, DT, () => {
       if (blowAt != null && a.alive && Math.abs(p.now + DT - blowAt) < DT / 2) a.takeDamage(1000, k, 'cut', {});
     });
+    if ((n + 1) % pace) continue;
     a.body.frameNo = 0;
-    a.animate(DT);
+    a.animate(pace * DT);
     a.rig.root.updateMatrixWorld(true);
     const fr = { t: p.now, alive: a.alive, root: a.rig.root.position.clone(), rq: a.rig.root.quaternion.clone(), limbs: limbsOf(a), parts: horsePartsPosed(horse) };
+    // (whether this is the last pose the game makes of him (Agent.settled:
+    // Battle.animateAgents), his trunk's turn up then (trunkUp), his legs'
+    // turns)
+    fr.settled = a.settled;
+    fr.up = a.body.fallen ? a.body.fallen.up : undefined;
+    fr.legQ = LEG_TURNERS.map((n) => a.body.bones[n].quaternion.clone());
     for (const name of ['pelvis', 'head', 'hand_l', 'hand_r', 'foot_l', 'foot_r', 'calf_l', 'calf_r', 'ball_l', 'ball_r', 'lowerarm_l', 'lowerarm_r', 'neck_01', 'upperarm_l', 'upperarm_r', 'thigh_l', 'thigh_r', 'middle_01_l', 'middle_01_r']) fr[name] = at(name);
     // (the way his face looks: his head's rest forward turned as it is)
     const hq = new THREE.Quaternion();
@@ -843,6 +853,7 @@ function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = 
 }
 // (the realistic body's bones looked at turning, and the realistic horse's)
 const TURNERS = ['pelvis', 'spine_02', 'head', 'upperarm_l', 'lowerarm_l', 'hand_l', 'upperarm_r', 'lowerarm_r', 'hand_r', 'thigh_l', 'calf_l', 'thigh_r', 'calf_r'];
+const LEG_TURNERS = ['thigh_l', 'calf_l', 'foot_l', 'thigh_r', 'calf_r', 'foot_r'];
 const ARMS = [3, 4, 5, 6, 7, 8];
 // (what he holds: its turn in the world and its box's lowest corner over
 // the ground `h`, m, each: his weapon, his shield)
@@ -2108,6 +2119,124 @@ test('dead on his hands and knees or getting up he does not sit up: on all fours
           }
         }
       }
+    }
+  });
+});
+
+// (a death first, not looked at: the first one a process makes draws
+// numbers for the three.js objects later ones share; Math.random seeded
+// with `seed` again after it, and each death seeded just before his horse
+// is killed (thrown's `seed`), the deaths after it draw the same numbers
+// alone as in the suite)
+function warmDeath(seed) {
+  poseThrow(12, { blowAt: 0.3, id: 4 });
+  Math.random = mulberry32(seed);
+}
+// (the pose he lies in: the first that leaves him settled, the last the
+// game makes of him (Battle.animateAgents))
+const lieFrame = (frames) => frames.findIndex((fr) => fr.settled);
+
+test('the realistic body dead in its throw before he lands (a blow at 0.15 to 0.5 s, at 6 and 12 m/s): his skull (gauge.js limbsOf\'s capsule) never more than 6 cm under the ground as he comes down onto his face (600f13f: down to 20.8 cm, his head bone, which the plan\'s 3 cm looks at, no deeper than 2.8 cm), his trunk turned up from his waist for it (SkinnedHuman.trunkUp) straight again in the pose he lies in; flat ground and a 13° slope', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  const g13 = Math.tan((13 * Math.PI) / 180);
+  seeded(46539, () => {
+    warmDeath(46539);
+    for (const [gname, h] of [['flat', () => 0], ['slope', (x, z) => g13 * z]]) {
+      for (const v of [6, 12]) {
+        for (const blowAt of [0.15, 0.25, 0.3, 0.5]) {
+          for (const id of [4, 7, 11]) {
+            const { a, frames } = poseThrow(v, { h, blowAt, id, seed: 46564 });
+            const name = `${gname} ${v} m/s, a blow at ${blowAt} s, id ${id}`;
+            const e = lieFrame(frames);
+            assert.ok(!a.alive && e >= 0, `${name}: dead, and lying by the last frame`);
+            for (const fr of frames.slice(0, e + 1)) {
+              if (fr.alive) continue;
+              const s = fr.limbs.find((l) => l.name === 'head');
+              const low = Math.min(s.a.y - h(s.a.x, s.a.z), s.b.y - h(s.b.x, s.b.z)) - s.r;
+              assert.ok(low >= -0.06, `${name}: his skull ${(low * 100).toFixed(1)} cm under the ground at ${fr.t.toFixed(3)} s`);
+            }
+            assert.ok(!(frames[e].up > 0), `${name}: his trunk still turned up ${frames[e].up} rad in the pose he lies in`);
+          }
+        }
+      }
+    }
+  });
+});
+
+test('dead in his throw before te and coming down onto the ground (thrown at 12 and 6 m/s and killed 0.2 or 0.3 s in, on flat ground and a 13° slope up, down and across): his knees (their joints\' middles) no deeper than 6 cm under the ground from his death until he lies, and deeper than 3 cm for no more than two 60 Hz frames, his bones turning no faster than THROWN_DEAD_RATE (SkinnedHuman.deadKnee: his legs near straight, giving way 1/60 s ahead of his body coming down onto them, off the hill) (600f13f: down to 10.5 cm, deeper than 3 cm for 13 to 24 frames)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46562, () => {
+    warmDeath(46562);
+    for (const speed of [12, 6]) {
+      for (const ground of ['flat', 'up', 'down', 'across']) {
+        const h = GROUNDS[ground];
+        for (const blowAt of [0.2, 0.3]) {
+          const name = `${speed} m/s ${ground}, blow at ${blowAt}`;
+          const { a, frames } = poseThrow(speed, { h, blowAt, id: 4, seed: 46565 });
+          const d = frames.findIndex((fr) => !fr.alive);
+          const e = lieFrame(frames);
+          assert.ok(!a.alive && d >= 2 && e > d && a.fallPlan.thrown, `${name}: dead before te, and lying by the last frame`);
+          let deep = 0;
+          for (let j = d; j <= e; j++) {
+            const fr = frames[j];
+            const knee = Math.min(...['calf_l', 'calf_r'].map((n) => fr[n].y - h(fr[n].x, fr[n].z)));
+            assert.ok(knee >= -0.06, `${name}: a knee ${knee.toFixed(3)} m under the ground at ${fr.t.toFixed(3)}`);
+            if (knee < -0.03) deep++;
+            if (j > d) for (let i = 0; i < TURNERS.length; i++) assert.ok(fr.q[i].angleTo(frames[j - 1].q[i]) <= 14 / 60 + 0.01, `${name}: ${TURNERS[i]} turned ${fr.q[i].angleTo(frames[j - 1].q[i])} rad at ${fr.t.toFixed(3)}`);
+          }
+          assert.ok(deep <= 2, `${name}: a knee deeper than 3 cm in ${deep} frames`);
+        }
+      }
+    }
+  });
+});
+
+// (how many times his legs flick from his death (frame `d`) to the pose he
+// lies in (`e`): a thigh, calf or foot turning over 0.1 rad from one pose
+// to the next and over 0.1 rad back the next; each leg once a pose)
+function legFlicks(frames, d, e) {
+  let n = 0;
+  const w = [];
+  for (let j = d + 1; j <= e; j++) {
+    for (let leg = 0; leg < 2; leg++) {
+      let flick = false;
+      for (let i = 3 * leg; i < 3 * leg + 3; i++) {
+        const q = frames[j].legQ[i].clone().multiply(frames[j - 1].legQ[i].clone().invert());
+        if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+        const v = new THREE.Vector3(q.x, q.y, q.z);
+        const s = v.length();
+        const turn = 2 * Math.atan2(s, q.w);
+        v.multiplyScalar(s > 1e-12 ? turn / s : 0);
+        if (j > d + 1 && turn > 0.1 && w[i].length() > 0.1 && v.dot(w[i]) < 0) flick = true;
+        w[i] = v;
+      }
+      if (flick) n++;
+    }
+  }
+  return n;
+}
+
+test('dead in his throw before te, his legs do not flick from pose to pose (a thigh, calf or foot turning over 0.1 rad and over 0.1 rad back the next pose: SkinnedHuman.deadKnee keeping the way it moves his ankle on, its lead over 1/60 s whatever the frame rate): thrown at 12 and 6 m/s and killed 0.15 to 0.5 s in, on flat ground and a 13° slope up, down and across, posed every 60 Hz step at most once a death and 12 times in all, at 30 fps (two steps a pose) at most 3 times and 90 (the knees of step 8d as first made: up to 7 a death at either, 89 and 232 in all; 600f13f: up to once and twice, 3 and 41)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46566, () => {
+    warmDeath(46566);
+    for (const [pace, most, all] of [[1, 1, 12], [2, 3, 90]]) {
+      let sum = 0;
+      for (const speed of [12, 6]) {
+        for (const ground of ['flat', 'up', 'down', 'across']) {
+          for (let blowAt = 0.15; blowAt < 0.51; blowAt += 0.05) {
+            const name = `${pace > 1 ? `${pace} steps a pose` : 'posed every step'}, ${speed} m/s ${ground}, blow at ${blowAt.toFixed(2)}`;
+            const { a, frames } = poseThrow(speed, { h: GROUNDS[ground], blowAt, id: 4, seed: 46567, pace });
+            const d = frames.findIndex((fr) => !fr.alive);
+            const e = lieFrame(frames);
+            assert.ok(!a.alive && d >= 1 && e > d && a.fallPlan.thrown, `${name}: dead before te, and lying by the last frame`);
+            const n = legFlicks(frames, d, e);
+            assert.ok(n <= most, `${name}: his legs flicked ${n} times`);
+            sum += n;
+          }
+        }
+      }
+      assert.ok(sum <= all, `${pace} steps a pose: his legs flicked ${sum} times in all`);
     }
   });
 });

@@ -203,7 +203,8 @@ export function stanceUpdate(S, agent, clip, now, dt, near, ground, fresh = null
 // (stanceStep: the foot where it stands, or where a step in flight has got
 // to), into `out` ({ x, z }); false if the stance does not hold it (not
 // on, walking off, its windup not posed yet, or its step out already).
-// (strike.js planStep, which plans the step: nothing of the stance changed)
+// (strike.js planStep, asked for as his pose begins, blowStep: nothing of
+// the stance changed)
 export function blowFootAt(S, id, out) {
   if (!S || !S.on || S.ending === 1 || S.blowId !== id || S.out !== 0) return false;
   const f = S.feet[S.blowFoot];
@@ -231,7 +232,7 @@ function stanceStep(S, agent, clip, now, ground) {
     S.blowFoot = st.side > 0 ? 1 : 0;
   }
   const mine = s === 'swing' && a.id === S.blowId;
-  // the blow's step out: from the swing's start (strike.js planStep, fixed
+  // the blow's step out: from the swing's start (strike.js blowStep, fixed
   // from then), landing BLOW.lag after the hit (strike.js stepLands), or
   // where it got to if the swing is cut short
   if (S.out === 0 && mine) {

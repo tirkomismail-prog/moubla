@@ -31,7 +31,7 @@ import { mulberry32 } from './core/rng.js';
 import { approachAngle, wrapAngle } from './core/util.js';
 import { T, isBlocked, pickMeleeTarget, requiredBlock } from './battle/combat.js';
 import { meleeWant } from './battle/ai.js';
-import { trackStrike, strikeHit, blowSide } from './battle/strike.js';
+import { trackStrike, blowStep, strikeHit, blowSide } from './battle/strike.js';
 import { Agent } from './battle/agent.js';
 import { FRAME_SPLIT } from './battle/camera.js';
 import { armsGauge, bladeOf, blowGauge, bodyGauge, bodyOf, closest, crossGauge, gaps, riderGauge, handOf, horseParts, horsePartsPosed, horseRule, limbsOf, pairGaps, updateWorld } from './battle/gauge.js';
@@ -1601,8 +1601,12 @@ function duelBlow(b, A, B, dir, move = null) {
       const t = pickMeleeTarget(b, A, w, dir);
       strikeHit(b, A, t ? { target: t, horse: false } : null, false);
     }
-    if (k === 0) poseExact(A);
-    else {
+    if (k === 0) {
+      // (the swing's step, planned as its first pose in a battle plans it:
+      // strike.js blowStep, Agent.animate)
+      blowStep(b, A);
+      poseExact(A);
+    } else {
       poseOn(A, dur / SWING_STEPS);
       updateWorld(A);
     }

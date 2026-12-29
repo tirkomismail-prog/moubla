@@ -1321,3 +1321,48 @@ test('men on foot fall as they did before (3687d16): the same root and bones ove
     }
   }
 });
+
+// (his skull as gauge.js limbsOf has it: its capsule's lowest over the
+// ground under either end, m)
+function skullOver(a, h) {
+  const s = limbsOf(a).find((l) => l.name === 'head');
+  return Math.min(s.a.y - h(s.a.x, s.a.z), s.b.y - h(s.b.x, s.b.z)) - s.r;
+}
+
+test('a rider killed in the saddle who lies on his face: his skull (gauge.js limbsOf\'s capsule) never more than 6 cm under the ground as he rolls over onto it (600f13f: down to 18 cm, across his shoulder before his root has turned to lie), his trunk turned up from his waist for it (SkinnedHuman.trunkUp) straight again in the pose he lies in (the first that leaves him settled, the last the game makes of him: Battle.animateAgents); flat ground and a 13° slope up, down and across, the blow from behind and either side', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  const g13 = Math.tan((13 * Math.PI) / 180);
+  const grounds = [['flat', () => 0], ['up', (x, z) => g13 * z], ['down', (x, z) => -g13 * z], ['across', (x, z) => g13 * x]];
+  seeded(46413, () => {
+    for (const [gname, h] of grounds) {
+      for (const v of [5, 10, 12.5, 14]) {
+        for (const from of ['behind', 'left', 'right']) {
+          // (ids whose way of lying on the face is LIE[2], either mirror:
+          // Agent.lieOf)
+          for (const id of [4, 7]) {
+            const battle = stubBattle(true, h);
+            const a = mount(battle, 0, -v * 0.2, 0, v);
+            a.pos.y = h(a.pos.x, a.pos.z);
+            ride(battle, a, v);
+            const way = { behind: [0, -1], left: [1, 0], right: [-1, 0] }[from];
+            const k = foe(battle, a, way);
+            a.id = id;
+            a.die(k, 'cut');
+            const name = `${gname} ${v} m/s from ${from}, id ${id} (lies as LIE[${a.lie.variant}])`;
+            // (his poses up to the one he lies in; follow's after it the
+            // game does not make)
+            let lie = null;
+            follow(battle, a, Math.ceil(a.fallPlan.time / DT) + 4, (f, t) => {
+              if (lie) return;
+              const s = skullOver(a, h);
+              assert.ok(s >= -0.06, `${name}: his skull ${(s * 100).toFixed(1)} cm under the ground at ${t.toFixed(3)} s`);
+              if (a.settled) lie = { up: a.body.fallen.up, t };
+            });
+            assert.ok(lie && !(lie.up > 0), `${name}: his trunk still turned up ${lie && lie.up} rad in the pose he lies in`);
+            battle.scene.remove(a.rig.root);
+          }
+        }
+      }
+    }
+  });
+});

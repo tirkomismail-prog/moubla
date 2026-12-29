@@ -34,7 +34,8 @@
 // the realistic body's elbows and knees and the skull (limbsOf's head
 // capsule) under it (cm, every frame, and how long a joint is over 5 cm
 // under, s) and
-// over it as he lies (on the slope: -3..+30 cm, the rule of 4.5); his feet
+// over it as he lies (on the slope: -3..+30 cm, the rule of 4.5; the skull's
+// capsule too, cm); his feet
 // out of the stirrups (each foot's way less the pelvis' in the first 0.1 and
 // 0.2 s, and its distance from the stirrup then: m); his pos off his pelvis
 // (m); the largest turn of a bone in a frame in the first 0.2 s and in all
@@ -795,6 +796,10 @@ function runCase(c) {
     out.skullUnderCm = +(sd * 100).toFixed(2);
   }
   out.lying = Object.fromEntries(POINTS.map((n) => [n, +((last[n].y - ground.f(last[n].x, last[n].z)) * 100).toFixed(1)]));
+  {
+    const sk = last.limbs.find((l) => l.name === 'head');
+    out.lyingSkullCm = sk ? +((Math.min(sk.a.y - ground.f(sk.a.x, sk.a.z), sk.b.y - ground.f(sk.b.x, sk.b.z)) - sk.r) * 100).toFixed(2) : null;
+  }
   // the feet out of the stirrups: each foot's way less the pelvis' over the
   // first 0.1 and 0.2 s, and its distance from its stirrup then
   const at = (tt) => frames.reduce((x, y) => (Math.abs(y.t - tt) < Math.abs(x.t - tt) ? y : x));
@@ -1020,6 +1025,7 @@ const summary = {
   jointsUnder5s: of((x) => x.jointsUnder5s),
   skullUnderCm: of((x) => x.skullUnderCm),
   skullUnderOver8cm: each.filter((x) => x.skullUnderCm < -8).length,
+  lyingSkullCm: of((x) => x.lyingSkullCm),
   lyingSlope: Object.fromEntries(POINTS.map((n) => [n, of((x) => x.lying[n], each.filter((x) => x.kind === 'slope' && !x.horseDeath))])),
   lyingSlopeOutside: each.filter((x) => x.kind === 'slope' && !x.horseDeath && POINTS.some((n) => x.lying[n] < -3 || x.lying[n] > 30)).length,
   itemsFromPelvis: of((x) => x.itemsFromPelvis),
