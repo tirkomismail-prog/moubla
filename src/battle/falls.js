@@ -1485,9 +1485,23 @@ function segSegDist(ax, ay, az, bx, by, bz, c) {
 // legs; a thrown rider's legs are posed apart, SkinnedHuman.thrown). (The leg
 // turns up out of the horse: he rolls over to his side with it level, not
 // straight up as it would go over the horse's back unless the horse is
-// there: Agent.rideRoot.)
+// there: Agent.rideRoot.) `keep`: `at0` kept, too, as the least deep each
+// piece has been in each part since, as `pts` has it now (a dead leg once
+// out of the horse is not let back into it: SkinnedHuman.deadLegOut,
+// Agent.lowDeadLegOut); KEEP_OUT, so only if it is out of the horse (`look`:
+// in one look, the dead leg's as posed, not looked at twice). `look`: none
+// turned, only whether any piece is in a part more than that lets it, and
+// how far (m, LEG_PAST[0]; LEG_DEEP if none): a leg in it whose turn out the
+// way above finds no way (along the leg, or about the hip) is in it all the
+// same.
 const LP = new Float64Array(3 * 4);
-export function legOutOfHorse(p, t, parts, clear, pts, n, at0) {
+export const LEG_PAST = new Float64Array(1);
+export const KEEP_OUT = 2;
+// (KEEP_OUT's: each piece's place in at0 and its room, kept once the look is
+// done; the dead legs' at most 22: 3 pieces against ITEM_HORSE's 6 parts, 2
+// against the procedural horse's 11)
+const KEPT = new Float64Array(2 * 32);
+export function legOutOfHorse(p, t, parts, clear, pts, n, at0, keep = false, look = false) {
   for (let i = 0; i < n; i++) {
     toHorse(p, pts[3 * i], pts[3 * i + 1], pts[3 * i + 2], HP);
     LP[3 * i] = HP.x;
@@ -1502,6 +1516,7 @@ export function legOutOfHorse(p, t, parts, clear, pts, n, at0) {
   for (let i = 1; i < n; i++) reach += Math.hypot(LP[3 * i] - LP[3 * i - 3], LP[3 * i + 1] - LP[3 * i - 2], LP[3 * i + 2] - LP[3 * i - 1]);
   const grow = smooth(HORSE_OUT, 2 * HORSE_OUT, t);
   let moved = false;
+  let kept = 0;
   for (let it = 0; it < LEG_STEPS; it++) {
     let worst = LEG_DEEP;
     let wx = 0;
@@ -1523,6 +1538,13 @@ export function legOutOfHorse(p, t, parts, clear, pts, n, at0) {
         const d = segSegDist(LP[a], LP[a + 1], LP[a + 2], LP[b], LP[b + 1], LP[b + 2], c);
         const k = (n - 1) * j + i - 1;
         if (Number.isNaN(at0[k])) at0[k] = d;
+        else if (keep && it === 0 && d > at0[k]) {
+          if (keep !== KEEP_OUT) at0[k] = d;
+          else {
+            KEPT[kept++] = k;
+            KEPT[kept++] = d;
+          }
+        }
         const full = c[6] + clear;
         const r = at0[k] >= full ? full : at0[k] + (full - at0[k]) * grow;
         if (r - d > worst) {
@@ -1546,6 +1568,11 @@ export function legOutOfHorse(p, t, parts, clear, pts, n, at0) {
           }
         }
       }
+    }
+    if (look) {
+      LEG_PAST[0] = worst;
+      if (worst <= LEG_DEEP) for (let m = 0; m < kept; m += 2) at0[KEPT[m]] = KEPT[m + 1];
+      return worst > LEG_DEEP;
     }
     if (worst <= LEG_DEEP) break;
     // (the point nearest the part moved out by turning the leg about the

@@ -22,24 +22,33 @@
 // Prints the JSON (or writes it: --out FILE).
 //   node tools/measure/lowrig.mjs [--out FILE] [--seed N]
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
-import { mulberry32 } from '../../src/core/rng.js';
-import { Agent } from '../../src/battle/agent.js';
-import { duelSummary, runDuels, runStances, stanceSummary } from '../../src/benchmodes.js';
-import { planHorseSlide } from '../../src/battle/falls.js';
 
 const arg = (name) => {
   const i = process.argv.indexOf(`--${name}`);
   return i > 0 ? process.argv[i + 1] : null;
 };
+// (the game's tree, --root DIR (this one by default); the gauges this
+// tree's, whichever tree runs: the same instrument before and after)
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(arg('root') || path.join(HERE, '../..'));
+const { mulberry32 } = await import(`${ROOT}/src/core/rng.js`);
+const { Agent } = await import(`${ROOT}/src/battle/agent.js`);
+const { duelSummary, runDuels, runStances, stanceSummary } = await import(`${ROOT}/src/benchmodes.js`);
+const { planHorseSlide } = await import(`${ROOT}/src/battle/falls.js`);
+const G = await import(path.join(HERE, '../../src/battle/gauge.js'));
 const seed = Number(arg('seed')) || 46301;
 const random = Math.random;
 Math.random = mulberry32(seed);
 
 const flat = () => 0;
+// (the ground: flat, or a slope for the deaths on foot, footDeaths)
+const ground = { f: flat };
 // what of a battle the soldiers ask for here
 const battle = {
-  terrain: { type: 'plains', heightAt: flat, walkable: () => true },
+  terrain: { type: 'plains', heightAt: (x, z) => ground.f(x, z), walkable: () => true },
   scene: new THREE.Scene(),
   camera: new THREE.PerspectiveCamera(),
   gfx: { standard: false },
@@ -195,6 +204,91 @@ const saddle = [saddleDeath(0), saddleDeath(5), saddleDeath(10), saddleDeath(14)
 // the body in a blow (stage 4.6 step 3: Agent.lowBody), as ?duel's on the
 // realistic body
 const stances = stanceSummary(await runStances(battle, { foot: cast.foot, foe: cast.foe }));
+
+// Men killed on foot (stage 4.6 step 8 part 5): FOOT_IDS of them (the way
+// each lies by his id: Agent.lieOf, every LIE and its mirror) by a blow from
+// each of eight sides 1.5 m off, on flat ground and on a 13° slope (its way
+// by turns); each stands 10 frames (60 Hz), then falls, followed frame by
+// frame (a step each, posed every frame: Agent.integrate, animate) for
+// 1.7 s. Their heads as drawn (gauge.js drawnHead: the head's mesh, the
+// skull's ellipsoid, each helmet's look in place of his own) under the
+// ground: at the deepest in the fall and as he lies (cm), when (a share of
+// his fall), the way he lies (LIE's variant and mirror); and his bones'
+// turns in a frame (rad, the most: the procedural rig's parts).
+const FOOT_IDS = 12;
+const HEAD_LOOKS = ['', 'hood', 'fur', 'cap', 'nasal', 'spangen', 'kettle', 'spiked', 'great'];
+function footDeath(i) {
+  const slope = i % 2 === 1;
+  if (slope) {
+    const way = (i * 2.399) % (2 * Math.PI);
+    const g = Math.tan((13 * Math.PI) / 180);
+    ground.f = (x, z) => g * (x * Math.sin(way) + z * Math.cos(way));
+  } else ground.f = flat;
+  const x = 40 + (i % 8) * 6;
+  const z = 40 + Math.floor(i / 8) * 6;
+  const yaw = (i * 0.7) % (2 * Math.PI);
+  const a = new Agent(battle, { team: 0, x, z, yaw, loadout: { weapons: ['sword_arming'], shield: 'shield_heater', armor: 'padded', helmet: null } });
+  a.id = 7000 + Math.floor(i / 16);
+  a.pos.y = ground.f(x, z);
+  battle.scene.add(a.rig.root);
+  const side = ((i >> 1) % 8) * (Math.PI / 4);
+  const killer = { pos: new THREE.Vector3(x + 1.5 * Math.sin(yaw + side), 0, z + 1.5 * Math.cos(yaw + side)) };
+  const dt = 1 / 60;
+  for (let f = 0; f < 10; f++) a.animate(dt);
+  a.die(killer, 'cut');
+  const out = { i, slope, side: +side.toFixed(3), lie: `${a.lie.variant}${a.lie.mirror > 0 ? '+' : '-'}`, fallTime: +a.fallTime.toFixed(3) };
+  const parts = [a.rig.torso, a.rig.neck, a.rig.legL, a.rig.legR, a.rig.armL, a.rig.armR];
+  let prev = parts.map((o) => o.quaternion.clone());
+  let lo = Infinity;
+  let at = 0;
+  let turn = 0;
+  let neckTurn = 0;
+  let last = null;
+  const looks = {};
+  for (let f = 0; f < 102 && !a.settled; f++) {
+    a.integrate(dt);
+    a.animate(dt);
+    a.rig.root.updateMatrixWorld(true);
+    const d = G.drawnHead(a, ground.f, HEAD_LOOKS);
+    if (d.all < lo) {
+      lo = d.all;
+      at = a.fallS / a.fallTime;
+    }
+    for (const [n, v] of Object.entries(d.looks)) looks[n] = Math.min(looks[n] ?? Infinity, v);
+    for (let j = 0; j < parts.length; j++) {
+      const q = parts[j].quaternion.angleTo(prev[j]);
+      turn = Math.max(turn, q);
+      if (j === 1) neckTurn = Math.max(neckTurn, q);
+    }
+    prev = parts.map((o) => o.quaternion.clone());
+    last = d;
+  }
+  const cm = (v) => +(v * 100).toFixed(2);
+  Object.assign(out, { settled: !!a.settled, cm: cm(lo), atShare: +at.toFixed(3), lyingCm: cm(last.all), skullLyingCm: cm(last.skull), looksCm: Object.fromEntries(Object.entries(looks).map(([n, v]) => [n, cm(v)])), lyingLooksCm: Object.fromEntries(Object.entries(last.looks).map(([n, v]) => [n, cm(v)])), turnMax: +turn.toFixed(3), neckTurnMax: +neckTurn.toFixed(3) });
+  battle.scene.remove(a.rig.root);
+  ground.f = flat;
+  return out;
+}
+const foot = [];
+for (let i = 0; i < FOOT_IDS * 16; i++) foot.push(footDeath(i));
+const footSum = (() => {
+  const by = {};
+  for (const x of foot) (by[x.lie] ||= []).push(x);
+  const lo = (xs, f) => +Math.min(...xs.map(f)).toFixed(2);
+  return {
+    n: foot.length,
+    settled: foot.filter((x) => x.settled).length,
+    cmMin: lo(foot, (x) => x.cm),
+    under3: foot.filter((x) => x.cm < -3).length,
+    lyingMin: lo(foot, (x) => x.lyingCm),
+    lyingUnder3: foot.filter((x) => x.lyingCm < -3).length,
+    lyingMax: +Math.max(...foot.map((x) => x.lyingCm)).toFixed(2),
+    turnMax: +Math.max(...foot.map((x) => x.turnMax)).toFixed(3),
+    neckTurnMax: +Math.max(...foot.map((x) => x.neckTurnMax)).toFixed(3),
+    byLie: Object.fromEntries(Object.entries(by).map(([k, xs]) => [k, { n: xs.length, min: lo(xs, (x) => x.cm), lyingMin: lo(xs, (x) => x.lyingCm), lyingMax: +Math.max(...xs.map((x) => x.lyingCm)).toFixed(2), under3: xs.filter((x) => x.cm < -3).length }])),
+    looks: Object.fromEntries(HEAD_LOOKS.map((l) => l || 'none').map((n) => [n, { min: lo(foot, (x) => x.looksCm[n]), lyingMin: lo(foot, (x) => x.lyingLooksCm[n]), lyingUnder3: foot.filter((x) => x.lyingLooksCm[n] < -3).length }])),
+  };
+})();
 Math.random = random;
 
 const report = {
@@ -204,6 +298,7 @@ const report = {
   duels: { byWhoAndDistance: duels.byWhoAndDistance, summary: duels.summary, arms: duels.arms, cases: duels.cases },
   stances: { sum: stances.sum, lines: stances.lines },
   saddleDeath: saddle,
+  footDeath: { summary: footSum, each: foot },
   note: 'gaps in m (<= 0: the blade touches the body), gauge.js; legTurn in rad per 30 Hz frame',
 };
 const out = arg('out');

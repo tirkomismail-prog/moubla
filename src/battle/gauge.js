@@ -23,7 +23,7 @@
 // - gap: the distance from the blade to a capsule's surface (<= 0: they
 //   touch); depth: how far the blade is inside it (0 if not).
 import * as THREE from 'three';
-import { LEG_ANKLE, LEG_KNEE } from './models.js';
+import { LEG_ANKLE, LEG_KNEE, helmetGeo } from './models.js';
 
 export const BLADE = [0.35, 1];
 export const BODY = { r: 0.2, from: 0.25, to: 1.65 };
@@ -636,4 +636,148 @@ export function riderGauge(a, t = null) {
     });
   }
   return { lean, toward, neck, stirrups };
+}
+
+// The procedural body's head as drawn (the lowest preset: the parts its
+// rig's neck carries, models.js headGeo and helmetGeo, his head's size and
+// his height on them: shapeHuman): its points in the neck's frame, the
+// head's and the helmet's apart, once for each look (their mesh's own, by
+// its geometry, shared by all who look alike: as the model's, his head's
+// size on them as he is gauged); and the skull in them, an ellipsoid
+// DRAWN_SKULL.r round DRAWN_SKULL.at (headGeo's). drawnHead: how low it is
+// over the ground under it (m, < 0: in it) as posed now (world matrices up
+// to date): the whole head as drawn, its helmet alone, its skull alone, and
+// with each of `looks` (models.js helmetGeo's: 'kettle' ..., '' none) a
+// helmet of that look in place of his own.
+const DRAWN_SKULL = { at: [0, 0.185, 0], r: [0.118 * 0.92, 0.118 * 1.08, 0.118] };
+const DRAWN = new WeakMap();
+const DH = { m: new THREE.Matrix4(), v: new THREE.Vector3(), c: new THREE.Vector3(), s: new THREE.Vector3() };
+function pointsOf(pos, M, out, skip, k = 1) {
+  const seen = new Set();
+  const v = DH.v;
+  for (let i = 0; i < pos.count; i++) {
+    if (skip && skip(i)) continue;
+    v.fromBufferAttribute(pos, i);
+    if (M) v.applyMatrix4(M).multiplyScalar(k);
+    const key = `${Math.round(v.x * 1e4)},${Math.round(v.y * 1e4)},${Math.round(v.z * 1e4)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(v.x, v.y, v.z);
+  }
+  return Float64Array.from(out);
+}
+// (the realistic body's: the vertices its head bone holds more than half
+// of, in that bone's frame; no helmet: props.js draws it)
+function drawnHeadReal(a) {
+  const mesh = a.body.lod[0];
+  let d = DRAWN.get(mesh.geometry);
+  if (d) return d;
+  const g = mesh.geometry;
+  const si = g.getAttribute('skinIndex');
+  const sw = g.getAttribute('skinWeight');
+  const hi = mesh.skeleton.bones.indexOf(a.body.bones.head);
+  const toBone = new THREE.Matrix4().multiplyMatrices(mesh.skeleton.boneInverses[hi], mesh.bindMatrix);
+  const skip = (i) => {
+    let w = 0;
+    for (let k = 0; k < 4; k++) if (si.getComponent(i, k) === hi) w += sw.getComponent(i, k);
+    return w <= 0.5;
+  };
+  d = { head: pointsOf(g.getAttribute('position'), toBone, [], skip), helmet: new Float64Array(0), real: true };
+  DRAWN.set(mesh.geometry, d);
+  return d;
+}
+// (the procedural body's, by its mesh: the points and the skeleton's
+// places of its neck's parts, the head's and the helmet's (rigidSkin); and
+// his head's size, the neck's bind's scale (shapeHuman's: rigidSkin's rest
+// has none, built before shapeHuman scales his root))
+function drawnHeadPoints(a) {
+  if (a.body) return drawnHeadReal(a);
+  const r = a.rig;
+  const mesh = r.root.children.find((o) => o.isSkinnedMesh);
+  if (!mesh) return null;
+  const sk = mesh.skeleton;
+  let d = DRAWN.get(mesh.geometry);
+  if (!d) {
+    const of = [];
+    for (let i = 0; i < sk.bones.length; i++) if (sk.bones[i] === r.neck) of.push(i);
+    const si = mesh.geometry.getAttribute('skinIndex');
+    const pos = mesh.geometry.getAttribute('position');
+    // (in the neck's frame as the model's: this man's bind less his head's size)
+    const part = (j) => (j < of.length ? pointsOf(pos, sk.boneInverses[of[j]], [], (i) => si.getX(i) !== of[j], 1 / headSize(sk, of[j])) : new Float64Array(0));
+    d = { head: neckless(part(0), false), helmet: neckless(part(1), true), of };
+    DRAWN.set(mesh.geometry, d);
+  }
+  return { head: d.head, helmet: d.helmet, size: headSize(sk, d.of[0]) };
+}
+const headSize = (sk, i) => DH.s.setFromMatrixColumn(sk.boneInverses[i], 0).length();
+// (the head without its neck, a cylinder in the trunk: DRAWN_NECK[0] m
+// round, up to DRAWN_NECK[1] m; a helmet without what hangs below that,
+// over the neck and shoulders: the hood's cape, the aventail, the great
+// helm's rim)
+const DRAWN_NECK = [0.0605, 0.1005];
+function neckless(p, helmet) {
+  const out = [];
+  for (let i = 0; i < p.length; i += 3) {
+    if (p[i + 1] < DRAWN_NECK[1] && (helmet || Math.hypot(p[i], p[i + 2]) < DRAWN_NECK[0])) continue;
+    out.push(p[i], p[i + 1], p[i + 2]);
+  }
+  return Float64Array.from(out);
+}
+const LOOKS = new Map();
+function lookPoints(look) {
+  if (!LOOKS.has(look)) {
+    const g = look ? helmetGeo(look, '#808080') : null;
+    LOOKS.set(look, g ? neckless(pointsOf(g.getAttribute('position'), null, []), true) : new Float64Array(0));
+  }
+  return LOOKS.get(look);
+}
+function lowOver(p, M, s, groundAt) {
+  let low = Infinity;
+  const e = M.elements;
+  for (let i = 0; i < p.length; i += 3) {
+    const x = p[i] * s, y = p[i + 1] * s, z = p[i + 2] * s;
+    const wx = e[0] * x + e[4] * y + e[8] * z + e[12];
+    const wy = e[1] * x + e[5] * y + e[9] * z + e[13];
+    const wz = e[2] * x + e[6] * y + e[10] * z + e[14];
+    const h = wy - groundAt(wx, wz);
+    if (h < low) low = h;
+  }
+  return low;
+}
+export function drawnHead(a, groundAt, looks = null) {
+  const d = drawnHeadPoints(a);
+  if (!d) return null;
+  if (d.real) {
+    const mesh = a.body.lod[0];
+    mesh.updateMatrixWorld(true);
+    DH.m.multiplyMatrices(mesh.matrixWorld, mesh.bindMatrixInverse).multiply(a.body.bones.head.matrixWorld);
+    const head = lowOver(d.head, DH.m, 1, groundAt);
+    return { all: head, head, helmet: null, skull: null, skullMid: null, looks: looks ? { none: head } : undefined };
+  }
+  const M = a.rig.neck.matrixWorld;
+  const s = d.size;
+  const head = lowOver(d.head, M, s, groundAt);
+  const helmet = d.helmet.length ? lowOver(d.helmet, M, s, groundAt) : null;
+  // (the skull: the ellipsoid's lowest over the ground's plane under its
+  // middle, the slope's there; its middle over the ground, skullMid)
+  const c = DH.c.fromArray(DRAWN_SKULL.at).multiplyScalar(s).applyMatrix4(M);
+  const e = M.elements;
+  const rx = DRAWN_SKULL.r[0] * s, ry = DRAWN_SKULL.r[1] * s, rz = DRAWN_SKULL.r[2] * s;
+  const g0 = groundAt(c.x, c.z);
+  const gx = (groundAt(c.x + 0.05, c.z) - groundAt(c.x - 0.05, c.z)) / 0.1;
+  const gz = (groundAt(c.x, c.z + 0.05) - groundAt(c.x, c.z - 0.05)) / 0.1;
+  // (the lowest of y - (g0 + gx dx + gz dz) over the ellipsoid: its support
+  // along (-gx, 1, -gz))
+  const sx = -gx, sz = -gz;
+  const ux = e[0] * sx + e[1] + e[2] * sz, uy = e[4] * sx + e[5] + e[6] * sz, uz = e[8] * sx + e[9] + e[10] * sz;
+  const skull = c.y - g0 - Math.hypot(ux * rx, uy * ry, uz * rz);
+  const out = { all: helmet === null ? head : Math.min(head, helmet), head, helmet, skull, skullMid: c.y - g0 };
+  if (looks) {
+    out.looks = {};
+    for (const look of looks) {
+      const p = lookPoints(look);
+      out.looks[look || 'none'] = p.length ? Math.min(head, lowOver(p, M, s, groundAt)) : head;
+    }
+  }
+  return out;
 }

@@ -24,7 +24,7 @@ import { Agent } from '../src/battle/agent.js';
 import { Battle } from '../src/battle/battle.js';
 import { stature } from '../src/battle/stature.js';
 import { FALL, KIND, LIFT, SEARCH, fallPlan, planSaddleFall, pathAt, groundAt, horseWay, horseClear, inDeadHorse, overHorse, overLift, headOf, HORSE_BACK, shape, finish } from '../src/battle/falls.js';
-import { horseParts, horsePartsPosed, horseRule, limbsOf, pairGaps, segSeg } from '../src/battle/gauge.js';
+import { drawnHead, horseParts, horsePartsPosed, horseRule, limbsOf, pairGaps, segSeg } from '../src/battle/gauge.js';
 import { LIE } from '../src/battle/character.js';
 import { BattleTerrain } from '../src/battle/terrain.js';
 
@@ -1273,13 +1273,15 @@ function steady(a) {
 
 // (recorded on 3687d16 by the same script: the root at frame 24 and a sum
 // of every bone's (the procedural rig's parts') quaternion weighted by its
-// index, at frames 0, 12 and 24 of the fall)
+// index, at frames 0, 12 and 24 of the fall; the procedural sums without its
+// neck, turned up out of the ground since (Agent.lowHead), recorded on
+// 568b0b8, where the sums with it still held)
 const FOOT_BEFORE = {
   medium: [[4242, 2360.804066628, 2270.595488216, 2374.518186787, [0, 0.197632046, 0.548717742]], [4243, 2360.536493734, 2238.857279092, 2326.423915245, [0.442916775, 0.139372954, 0.225430512]], [4244, 2298.400776178, 2295.8935985, 2377.924572284, [-0.443636321, 0.197673015, -0.322921004]]],
-  lowest: [[4242, 38.760852679, 24.032270409, 11.701392464, [0, 0.197632046, 0.538019516]], [4243, 38.851366987, 41.718935286, 42.440056861, [0.433382438, 0.139372954, 0.220577838]], [4244, 34.977148715, 33.687412221, 29.381201371, [-0.434986844, 0.197673015, -0.316625087]]],
+  lowest: [[4242, 27.542856147, 15.463987337, 5.27603387, [0, 0.197632046, 0.538019516]], [4243, 27.615226749, 29.882803149, 30.490839522, [0.433382438, 0.139372954, 0.220577838]], [4244, 24.38918138, 23.391942163, 19.788518157, [-0.434986844, 0.197673015, -0.316625087]]],
 };
 
-test('men on foot fall as they did before (3687d16): the same root and bones over the fall, on both presets, for a blow from ahead, the side and behind', { skip: !built && 'dist/characters.js not built' }, async () => {
+test('men on foot fall as they did before (3687d16): the same root and bones over the fall (the procedural neck apart: Agent.lowHead), on both presets, for a blow from ahead, the side and behind', { skip: !built && 'dist/characters.js not built' }, async () => {
   await loadRealistic();
   for (const preset of ['medium', 'lowest']) {
     const want = FOOT_BEFORE[preset];
@@ -1305,7 +1307,9 @@ test('men on foot fall as they did before (3687d16): the same root and bones ove
           a.animate(1 / 30);
           if (f === 0 || f === 12 || f === 24) {
             let h = 0;
-            const qs = a.body ? Object.values(a.body.bones) : [a.rig.torso, a.rig.neck, a.rig.legL, a.rig.legR, a.rig.armL, a.rig.armR];
+            // (the procedural neck apart: turned up to keep his head as
+            // drawn out of the ground, Agent.lowHead)
+            const qs = a.body ? Object.values(a.body.bones) : [a.rig.torso, a.rig.legL, a.rig.legR, a.rig.armL, a.rig.armR];
             qs.forEach((o, i) => {
               const q = o.quaternion;
               h += (i + 1) * (q.x * 1.1 + q.y * 1.3 + q.z * 1.7 + q.w * 1.9);
@@ -1365,4 +1369,88 @@ test('a rider killed in the saddle who lies on his face: his skull (gauge.js lim
       }
     }
   });
+});
+
+// (the procedural head as drawn, gauge.js drawnHead: its skull and the
+// whole of it over the ground, m)
+const G13 = Math.tan((13 * Math.PI) / 180);
+const HEAD_GROUNDS = {
+  flat: () => 0,
+  up: (x, z) => G13 * (x * Math.sin(0.4) + z * Math.cos(0.4)),
+  down: (x, z) => -G13 * (x * Math.sin(0.4) + z * Math.cos(0.4)),
+  across: (x, z) => G13 * (x * Math.cos(0.4) - z * Math.sin(0.4)),
+};
+// (each frame of his fall, his world matrices up to date: his head as drawn
+// out of the ground, his neck turning no more than 0.25 rad from the frame
+// before)
+function headWatch(a, h, name) {
+  const neck = a.rig.neck.quaternion.clone();
+  return (t) => {
+    const d = drawnHead(a, h);
+    assert.ok(d.skull >= -0.01, `${name}: his skull ${d.skull} m under the ground at ${t}`);
+    assert.ok(d.all >= -0.03, `${name}: his head ${d.all} m under the ground at ${t}`);
+    const turn = a.rig.neck.quaternion.angleTo(neck);
+    assert.ok(turn <= 0.25, `${name}: his neck turned ${turn} rad at ${t}`);
+    neck.copy(a.rig.neck.quaternion);
+  };
+}
+
+test('the lowest preset\'s head as drawn out of the ground (Agent.lowHead): men on foot killed by a blow from ahead or behind, facing two ways, lying every way (LIE, both mirrors), and riders killed in the saddle at 0, 7 and 14 m/s, the blow from his left, behind and ahead, on flat ground and a 13° slope up, down and across: from his death until he lies its skull (models.js headGeo) never more than 1 cm under the ground and the whole head (face, hair) 3 cm (568b0b8: 13 cm on his back, 7 on his side: lieRig turned his neck by the whole of LIE\'s head turn), his neck turning no more than 0.25 rad in a 60 Hz frame', () => {
+  for (const [gname, h] of Object.entries(HEAD_GROUNDS)) {
+    // men on foot: an id for each way of lying (Agent.lieOf)
+    for (const [variant, back] of [[0, true], [1, true], [3, true], [2, false], [3, false]]) {
+      for (const mirror of [1, -1]) {
+        for (const side of [0, 1]) {
+          seeded(46851 + variant, () => {
+            const battle = stubBattle(false, h);
+            battle.terrain.walkable = () => true;
+            const yaw = 0.4 + side * 1.3;
+            const a = new Agent(battle, { team: 0, x: 0, z: 0, yaw, loadout: { weapons: ['sword_arming'], shield: 'shield_heater', armor: 'padded', helmet: null }, stature: stature(3) });
+            let id = 5000;
+            for (; id < 6000; id++) {
+              a.id = id;
+              const [v, m] = a.lieOf(back);
+              if (v === variant && m === mirror) break;
+            }
+            a.pos.y = h(0, 0);
+            battle.scene.add(a.rig.root);
+            for (let i = 0; i < 6; i++) a.animate(DT);
+            const way = back ? 1 : -1;
+            const k = new Agent(battle, { team: 1, x: way * Math.sin(yaw) * 1.5, z: way * Math.cos(yaw) * 1.5, loadout: { weapons: ['sword_arming'], shield: null, armor: 'padded', helmet: null }, stature: stature(4) });
+            a.die(k, 'cut');
+            const name = `${gname}, on foot, LIE ${variant}${mirror > 0 ? '+' : '-'} ${back ? 'on his back' : 'on his face'}, turned ${side}`;
+            const watch = headWatch(a, h, name);
+            for (let f = 0; f < 120 && !a.settled; f++) {
+              a.integrate(DT);
+              a.animate(DT);
+              a.rig.root.updateMatrixWorld(true);
+              watch((f + 1) * DT);
+            }
+            assert.ok(a.settled, `${name}: lies`);
+            assert.equal(a.lie.variant, variant, `${name}: the way he lies`);
+            battle.scene.remove(a.rig.root);
+          });
+        }
+      }
+    }
+    // riders killed in the saddle
+    seeded(46861, () => {
+      for (const v of [0, 7, 14]) {
+        for (const [from, way] of [['left', [1, 0]], ['behind', [0, -1]], ['ahead', [0, 1]]]) {
+          for (const n of [5, 6]) {
+            const battle = stubBattle(false, h);
+            const a = mount(battle, 0, 0, 0, v, n);
+            a.id = 300 + n;
+            a.pos.y = h(0, 0);
+            ride(battle, a, v);
+            a.die(foe(battle, a, way), 'cut');
+            const name = `${gname}, ${v} m/s, the blow from his ${from}, man ${n} (LIE ${a.lie.variant})`;
+            const watch = headWatch(a, h, name);
+            follow(battle, a, Math.ceil(a.fallPlan.time / DT) + 3, (f, t) => watch(t));
+            battle.scene.remove(a.rig.root);
+          }
+        }
+      }
+    });
+  }
 });

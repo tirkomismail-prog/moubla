@@ -16,7 +16,7 @@ import { loadTrees } from './trees.js';
 import { loadGround } from './ground.js';
 import { clamp, wrapAngle, smoothstep } from '../core/util.js';
 import { NEUTRAL, handsOut } from './stature.js';
-import { horseFrame, legOutOfHorse, legNearHorse, legReach, throwAt, throwY, ITEM_HORSE, THROW, FALL } from './falls.js';
+import { horseFrame, legOutOfHorse, legNearHorse, legReach, throwAt, throwY, ITEM_HORSE, THROW, FALL, LEG_PAST, KEEP_OUT } from './falls.js';
 import { T } from './combat.js';
 import { stanceState, stanceUpdate, stanceKind, groundOf, footShare, footLift, STANCE, IK_DIST, SPINE_MOST } from './stance.js';
 
@@ -1145,11 +1145,16 @@ const THROWN_SWING = 20;
 // (what he holds kept this far over the ground, m: liftItem)
 const THROWN_ITEM = 0.01;
 // (dead in his throw, his bones turning no faster than this, rad/s: fall;
-// his arms in it, thrown)
-const THROWN_DEAD_RATE = 14;
+// his arms in it, thrown; the procedural head's turn up out of the ground,
+// agent.js lowHead)
+export const THROWN_DEAD_RATE = 14;
 // (dead in his throw, his legs from as shown to how they lie by this long
 // after his death, s: limp at once (fall))
 const THROWN_LIMP = 0.35;
+// (dead in his throw before he lands, a leg moved on no farther than keeps
+// it out of the dying horse, the share found in this many halvings:
+// deadLegOut)
+const DEAD_LEG_HALVES = 6;
 // (dead on his hands and knees or getting up, his arms limp by this share of
 // his fall: fall)
 const RISE_ARMS = 0.6;
@@ -1165,6 +1170,35 @@ const RISE_FOOT_UP = 0.03;
 // turn's limit leaves room for, and no deeper than [1] whatever it takes, m
 // times his height)
 const THROWN_DEAD_DEEP = [0.025, 0.045];
+// (dead in his throw, not getting up, his poses as he died no farther apart
+// than DEAD_NEAR[0] s (poseGap): each foot, once his knee is out of the
+// ground (deadKnee), lifted by its thigh, as far as their turn's limit
+// leaves room for, to no lower than THROWN_DEAD_DEEP[0] under how high it
+// lies (RIDE_FALL.foot), not under the ground (held there, half in it, his
+// feet came back up to how they lie in his fall's last frames, as much as 9
+// cm in three frames; lifted before deadKnee, his legs flicked more as they
+// came down onto the ground); but a foot more than DEAD_FEET_SWING (m times
+// his height) deeper than THROWN_DEAD_DEEP[0] then, swinging through the
+// ground faster than their limit let the deep pass lift it, left so
+// (lifted, it swung deeper the next frame): fall. No farther apart than
+// DEAD_NEAR[1] s, his legs kept out of the dying horse: deadLegOut.
+// Decided once, as he dies (layDown), for all his fall: decided pose by
+// pose, by each pose's own time since the one before, uneven frames
+// switched them on and off from one pose to the next (a foot lifted 3.5 cm
+// and let down again, a leg held over the horse's back and dropped 35 cm:
+// an ankle up and down again over 10 cm in one pose and the next in 417 of
+// 2700 deaths before te, posed 2 and 4 steps apart in turn). Farther apart,
+// as before: his legs kept out of the horse, the horse rolling far into a
+// leg between poses, flicked to and fro and kicked up and down (deaths with
+// 3 and more big turns back, of 2916: 50 ms apart 137 to 176, and 319
+// kicks; 67 ms, 177 to 231). So near the camera (posed every frame) at 20
+// fps and more for his feet, 25 for his legs; 17 to 45 m off (every second
+// frame: POSE_DIST) at 40 and 50 fps; farther (every fourth) at 80 and 100.)
+export const DEAD_NEAR = [0.05, 0.04];
+const DEAD_FEET_SWING = 0.005;
+// (poseGap: the time between his poses, s, its last ones weighed this much
+// a pose against those before; the procedural body's too, Agent.poseGap)
+export const POSE_GAP_W = 0.25;
 // (dead in his throw, not getting up, his knees (their joints' middles) no
 // lower than THROWN_DEAD_KNEE[0] over the ground (m times his height), and
 // higher by as far as his hip comes down in KNEE_LEAD s (at its speed down
@@ -1265,6 +1299,8 @@ const TRUNK_UP = [0.05, 0.6, 8];
 // (legOut's: a leg's hip, knee, ankle and ball, and where they are in the
 // world)
 const LEG_CHAIN = [['thigh_l', 'calf_l', 'foot_l', 'ball_l'], ['thigh_r', 'calf_r', 'foot_r', 'ball_r']];
+// (deadLegOut's: a leg's bones as posed this frame)
+const DL = [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()];
 const LEGP = new Float64Array(12);
 const SIDES = ['l', 'r'];
 const THIGHS = ['thigh_l', 'thigh_r'];
@@ -1481,6 +1517,9 @@ export class SkinnedHuman {
     // the IK last placed it, and in which pose: placeWrist)
     this.poseN = 0;
     this.poseDt = 0;
+    // (and the time between them, s, the last ones weighed most (POSE_GAP_W;
+    // NaN before the first): a fall's near or far, DEAD_NEAR)
+    this.poseGap = NaN;
     this.elbowPrev = { l: { v: new THREE.Vector3(), n: -2 }, r: { v: new THREE.Vector3(), n: -2 } };
     // (the second hand's palm on its handle, its way in his own space, and
     // in which pose: secondRoll)
@@ -1682,6 +1721,10 @@ export class SkinnedHuman {
     root.position.set(0, 0, 0);
     root.quaternion.identity();
     this.pose(agent, dt);
+    // (the time between his poses, this one's in after it: a fall's first
+    // pose, made whatever the level of detail of poses would do (due), not
+    // in the gap its near or far is decided by, layDown)
+    if (dt > 0) this.poseGap = Number.isNaN(this.poseGap) ? dt : this.poseGap + POSE_GAP_W * (dt - this.poseGap);
     root.position.copy(U.p);
     root.quaternion.copy(U.q);
     posed(this.space, this.skeleton);
@@ -3501,6 +3544,33 @@ export class SkinnedHuman {
       // rate brings back by KNEE_END s before his fall ends: deadKnee, kneeTo)
       if (!rise) f.kneeBack = THROWN_DEAD_RATE * Math.max(0, agent.fallPlan.time - s - KNEE_END);
       for (let i = 0; i < f.bones.length; i++) f.bones[i].quaternion.copy(U.a.copy(f.prevQ[i]).rotateTowards(f.bones[i].quaternion, most));
+      // (before he lands, the dying horse within his legs' reach: each leg
+      // moved on no farther than keeps it out of the horse as the living
+      // throw keeps his, or turned up out of it as the horse comes into it
+      // (deadLegOut); its foot then let down no lower than the horse has
+      // lifted it (footTop): a limp leg carried over the horse's back by his
+      // body as it is thrown off, not let fall through it (568b0b8: his far
+      // leg, from astride the barrel to how it lies, through it). The horse
+      // as horseFrame has it at its own time (t0 + s); each leg's room in it
+      // as the living throw's legs had it (thrownHeld.legs0), or as it was
+      // as he died if he was never posed alive in this throw, and no more
+      // of it once out. His poses near enough together as he died alone
+      // (f.nearHorse, DEAD_NEAR[1]): farther apart, the horse rolls so far
+      // into a leg between them that turning it up out of it flicked it to
+      // and fro from pose to pose, as before there; its bones' world
+      // matrices fresh as deadLegOut leaves them)
+      if (!rise && agent.lie.thrown && f.nearHorse) {
+        const p = agent.fallPlan;
+        const tt = p.t0 + Math.min(s, p.time);
+        if (tt < p.tl + THROWN_NEAR) {
+          const H = this.thrownHeld;
+          const legs0 = H && H.at === agent.throwPlan.at ? H.legs0 : f.legs0;
+          const terrain = agent.battle.terrain;
+          horseFrame(p, Math.min(s, p.time), terrain);
+          b.pelvis.updateWorldMatrix(true, false);
+          for (let i = 0; i < 2; i++) if (this.deadLegOut(f, i, p, tt, legs0[i], most)) f.footTop[i] = Math.max(f.footTop[i], overGround(agent, b[FEET[i]]));
+        }
+      }
       // (and no deeper in the ground than THROWN_DEAD_DEEP[0] after it, as
       // far as their rate leaves room for (deeper a frame rather than a
       // snap), and than [1] whatever it takes; how high each foot is now,
@@ -3508,6 +3578,11 @@ export class SkinnedHuman {
       this.deadLimbsFresh(f);
       const deep = -THROWN_DEAD_DEEP[0] * k;
       const hard = -THROWN_DEAD_DEEP[1] * k;
+      // (his poses near enough together as he died, his feet then no lower
+      // than [0] under how high they lie: f.nearFeet, DEAD_NEAR[0])
+      const feet = !rise && f.nearFeet;
+      const lying = (RIDE_FALL.foot - THROWN_DEAD_DEEP[0]) * k;
+      const swing = -(THROWN_DEAD_DEEP[0] + DEAD_FEET_SWING) * k;
       for (let i = 0; i < 2; i++) {
         const j = LEGS + 4 * i;
         const u = TRUNK + 1 + 4 * i;
@@ -3537,6 +3612,14 @@ export class SkinnedHuman {
         // along the ground: deadKnee; not getting up: riseLegs keeps a knee
         // on the ground as he goes down over it)
         if (!rise) this.deadKnee(agent, f, i, j, most);
+        // (his poses near enough together, his foot then as high as it lies,
+        // but for THROWN_DEAD_DEEP[0], as far as his thigh's rate leaves room
+        // for; not a foot swinging through the ground: DEAD_NEAR)
+        if (feet && overGround(agent, b[FEET[i]]) >= swing && this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], lying, i, 1, true)) {
+          this.deadRate(f, j, most);
+          refresh(b[CALVES[i]]);
+          refresh(b[FEET[i]]);
+        }
       }
       for (let i = 0; i < f.bones.length; i++) f.prevQ[i].copy(f.bones[i].quaternion);
     } else this.fallLegs(agent, wl);
@@ -3834,6 +3917,70 @@ export class SkinnedHuman {
     // (not the neck's and head's: nothing below them, no turn of theirs
     // asked for)
     for (let i = 1; i < bones.length; i++) if (i !== FALL_NECK && i !== FALL_HEAD) refresh(bones[i]);
+  }
+
+  // (dead in his throw, the dying horse he is thrown off as horseFrame
+  // has it: his leg `i` (f.bones[j..j+3]) moved on from as it was last
+  // posed (f.prevQ) towards as it is posed now no farther than keeps it out
+  // of the horse as the living throw keeps his (THROWN_LEG_HORSE off, no
+  // deeper than `at0` has it, its clock the throw's, `tt`: legOutOfHorse),
+  // the share found in DEAD_LEG_HALVES halvings; with none at all out of it
+  // (the horse came into it as it rolls over), turned up out of it about
+  // the hip from as it was (legOut), no more than `most` rad
+  // (THROWN_DEAD_RATE: deadRate), or, if that leaves it deeper in it than
+  // as it is posed now (no way out found within the turn: a pose long after
+  // the last, the horse rolled far between), as it is posed now. Its room
+  // in the horse (`at0`) then no more than it has as it is left. Whether it
+  // was held so (not as posed now); its bones' world matrices fresh from the
+  // thigh's parent's.)
+  deadLegOut(f, i, p, tt, at0, most) {
+    const b = this.bones;
+    const chain = LEG_CHAIN[i];
+    const j = LEGS + 4 * i;
+    const prev = f.prevQ;
+    if (!this.deadLegIn(chain, p, tt, at0, KEEP_OUT)) return false;
+    const past = LEG_PAST[0];
+    for (let n = 0; n < 4; n++) DL[n].copy(f.bones[j + n].quaternion);
+    let lo = 0;
+    let hi = 1;
+    for (let k = 0; k < DEAD_LEG_HALVES; k++) {
+      const m = 0.5 * (lo + hi);
+      for (let n = 0; n < 4; n++) f.bones[j + n].quaternion.slerpQuaternions(prev[j + n], DL[n], m);
+      if (this.deadLegIn(chain, p, tt, at0)) hi = m;
+      else lo = m;
+    }
+    for (let n = 0; n < 4; n++) f.bones[j + n].quaternion.slerpQuaternions(prev[j + n], DL[n], lo);
+    for (let n = 0; n < 4; n++) refresh(b[chain[n]]);
+    let held = true;
+    if (lo === 0) {
+      this.legOut(p, tt, i, at0, true);
+      this.deadRate(f, j, most);
+      if (this.deadLegIn(chain, p, tt, at0) && LEG_PAST[0] > past) {
+        for (let n = 0; n < 4; n++) f.bones[j + n].quaternion.copy(DL[n]);
+        held = false;
+      }
+    }
+    this.deadLegIn(chain, p, tt, at0, true);
+    return held;
+  }
+
+  // (deadLegOut: whether the leg `chain` as posed (its bones' world matrices
+  // made fresh; its points in the world into LEGP, its hip first) is in the
+  // horse as horseFrame has it more than its rule lets it, and how far
+  // (legOutOfHorse's look: LEG_PAST); none if its hip is out of the leg's
+  // reach of it (legNearHorse); `keep`, its room in it (`at0`) kept to as it
+  // is (KEEP_OUT: if it is out of it, in the same look))
+  deadLegIn(chain, p, tt, at0, keep = false) {
+    const b = this.bones;
+    for (let n = 0; n < 4; n++) {
+      refresh(b[chain[n]]);
+      const v = U.v1.setFromMatrixPosition(b[chain[n]].matrixWorld).applyQuaternion(U.q).add(U.p);
+      LEGP[3 * n] = v.x;
+      LEGP[3 * n + 1] = v.y;
+      LEGP[3 * n + 2] = v.z;
+    }
+    if (!legNearHorse(p, LEGP[0], LEGP[1], LEGP[2], true)) return false;
+    return legOutOfHorse(p, tt, ITEM_HORSE, THROWN_LEG_HORSE, LEGP, 4, at0, keep, true);
   }
 
   // (dead in his throw: his knee (his calf's origin; `i` 0 his left, `j`
@@ -4286,8 +4433,14 @@ export class SkinnedHuman {
     // from his waist, rad: trunkUp; dead in his throw: each hip's height over
     // the ground as last posed (m, NaN before his first frame), the way each
     // leg was last moved on (its turn about the upright, rad) and how far
-    // his legs may be from how they lie (rad): deadKnee)
-    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown, lift: [0, 0, 0, 0], up: 0, kneeHip: [NaN, NaN], kneeTurn: [0, 0], kneeBack: 0 };
+    // his legs may be from how they lie (rad): deadKnee; each leg's room in
+    // the dying horse as he died, if never posed alive in this throw
+    // (legOutOfHorse's at0, NaN until first looked at): deadLegOut; whether
+    // his poses as he died came near enough together for his feet's lift and
+    // for his legs kept out of the horse, for all his fall (his poses' time
+    // apart so far; none yet, this one's): DEAD_NEAR)
+    const gap = Number.isNaN(this.poseGap) ? this.poseDt : this.poseGap;
+    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown, lift: [0, 0, 0, 0], up: 0, kneeHip: [NaN, NaN], kneeTurn: [0, 0], kneeBack: 0, legs0: lie.thrown ? [new Float64Array(3 * ITEM_HORSE.length).fill(NaN), new Float64Array(3 * ITEM_HORSE.length).fill(NaN)] : null, nearFeet: gap <= DEAD_NEAR[0], nearHorse: gap <= DEAD_NEAR[1] };
   }
 
   // Where his body will lie on the ground (once layDown has worked it out),
@@ -4462,6 +4615,12 @@ const FD = scratch(['a', 'k', 'h', 'r', 'm', 'w', 'd'], ['q', 'rq']);
 // (footDown's answer: how high over the ground the ankle is, m; kept here,
 // not returned, so no number is boxed for it)
 const FD_HIGH = new Float64Array(1);
+// (fall: how high over the ground bone `o`'s origin is, m; its world matrix
+// fresh, in his own space, U his root)
+function overGround(agent, o) {
+  const e = FD.a.setFromMatrixPosition(o.matrixWorld).applyQuaternion(U.q).add(U.p);
+  return e.y - agent.battle.terrain.heightAt(e.x, e.z);
+}
 const TH = scratch(['at', 'P', 'pivot', 'n', 'tgt', 'pole', 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9', 'v10', 'v11', 'v12'], ['q', 'q1', 'q2', 'q3', 'q4', 'kq', 'k'], { m: new THREE.Matrix4(), m2: new THREE.Matrix4(), e: new THREE.Euler(), bend: [0, 0, 0], head: [0, 0, 0] });
 
 // (when a key of the throw is, s: its moment (its second last number: 0 the

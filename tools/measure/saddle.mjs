@@ -232,6 +232,9 @@ function bone(a, name, out = v3()) {
   return out.fromArray([0, -0.9, 0]).applyMatrix4(leg.matrixWorld);
 }
 const POINTS = ['head', 'pelvis', 'hand_l', 'hand_r', 'foot_l', 'foot_r'];
+// (the helmets' looks the procedural head is gauged with, models.js
+// helmetGeo; '' none)
+const HEAD_LOOKS = ['', 'hood', 'fur', 'cap', 'nasal', 'spangen', 'kettle', 'spiked', 'great'];
 // (and the realistic body's elbows and knees, the joints' middles: their
 // bones' origins)
 const JOINTS = ['lowerarm_l', 'lowerarm_r', 'calf_l', 'calf_r'];
@@ -444,6 +447,8 @@ function runCase(c) {
     fr.ground = ground.f(fr.pelvis.x, fr.pelvis.z);
     // (the horse he fell from)
     fr.limbs = G.limbsOf(a);
+    // (the procedural head as drawn, and with each helmet: gauge.js drawnHead)
+    fr.dh = G.drawnHead(a, ground.f, a.body ? null : HEAD_LOOKS);
     // (the realistic body's elbows and knees: under the ground, joints)
     if (a.body) fr.joints = JOINTS.map((n) => bone(a, n));
     fr.parts = h.alive || h.rig ? horsePartsNow(h) : null;
@@ -795,6 +800,35 @@ function runCase(c) {
     out.jointsUnder5s = +jUnder.toFixed(3);
     out.skullUnderCm = +(sd * 100).toFixed(2);
   }
+  // the procedural head as drawn (gauge.js drawnHead: the head's mesh, its
+  // skull's ellipsoid; each helmet's look in place of his own) under the
+  // ground, all his fall and as he lies (cm), when (s) and how far into his
+  // fall then (air: before his pelvis is down, down: coming to lie, lying:
+  // his fall over); the way he lies (LIE's variant, mirror)
+  {
+    const cm = (v) => +(v * 100).toFixed(2);
+    let lo = Infinity;
+    let at = 0;
+    let sk = Infinity;
+    const looks = {};
+    for (const fr of frames) {
+      if (fr.dh.all < lo) {
+        lo = fr.dh.all;
+        at = fr.t;
+      }
+      sk = Math.min(sk, fr.dh.skull ?? Infinity);
+      if (fr.dh.looks) for (const [n, v] of Object.entries(fr.dh.looks)) looks[n] = Math.min(looks[n] ?? Infinity, v);
+    }
+    out.drawnHeadCm = cm(lo);
+    out.drawnHeadAt = +at.toFixed(3);
+    out.drawnHeadPhase = at < (downK >= 0 ? frames[downK].t : Infinity) ? 'air' : settledAt == null || at < settledAt - 1e-9 ? 'down' : 'lying';
+    out.drawnSkullCm = cm(sk);
+    out.lyingDrawnHeadCm = cm(last.dh.all);
+    out.lyingDrawnSkullCm = cm(last.dh.skull ?? Infinity);
+    out.drawnLooksCm = Object.fromEntries(Object.entries(looks).map(([n, v]) => [n, cm(v)]));
+    out.lyingLooksCm = Object.fromEntries(Object.entries(last.dh.looks || {}).map(([n, v]) => [n, cm(v)]));
+    out.lie = { variant: a.lie.variant, mirror: a.lie.mirror };
+  }
   out.lying = Object.fromEntries(POINTS.map((n) => [n, +((last[n].y - ground.f(last[n].x, last[n].z)) * 100).toFixed(1)]));
   {
     const sk = last.limbs.find((l) => l.name === 'head');
@@ -820,7 +854,7 @@ function runCase(c) {
     out.obstacles = c.obstacles;
     out.start = { x: pre.place.x, z: pre.place.z, yaw: pre.yaw };
     out.path = frames.filter((_, j) => j % 6 === 0).map((fr) => [+fr.pelvis.x.toFixed(2), +fr.pelvis.z.toFixed(2), +fr.foot_l.x.toFixed(2), +fr.foot_l.z.toFixed(2), +fr.foot_r.x.toFixed(2), +fr.foot_r.z.toFixed(2), +fr.t.toFixed(2)]);
-    out.trace = frames.map((fr) => ({ t: +fr.t.toFixed(3), ...Object.fromEntries(POINTS.map((n) => [n, hOf(fr[n])])), legs: fr.lowLegs, turns: fr.turns, items: fr.items.map((q) => [q.x, q.y, q.z].map((v) => +v.toFixed(3))) }));
+    out.trace = frames.map((fr) => ({ t: +fr.t.toFixed(3), ...Object.fromEntries(POINTS.map((n) => [n, hOf(fr[n])])), legs: fr.lowLegs, turns: fr.turns, dh: fr.dh ? [fr.dh.all, fr.dh.skull, fr.dh.skullMid].map((v) => +(v * 100).toFixed(1)) : null, neck: hOf(fr.neck), items: fr.items.map((q) => [q.x, q.y, q.z].map((v) => +v.toFixed(3))) }));
   }
   // the things he let fall: in the air, how far from his pelvis (m, the
   // most); at the end, how far from his body (the nearest of his capsules'
@@ -1026,6 +1060,7 @@ const summary = {
   skullUnderCm: of((x) => x.skullUnderCm),
   skullUnderOver8cm: each.filter((x) => x.skullUnderCm < -8).length,
   lyingSkullCm: of((x) => x.lyingSkullCm),
+  drawnHead: drawnSummary(each),
   lyingSlope: Object.fromEntries(POINTS.map((n) => [n, of((x) => x.lying[n], each.filter((x) => x.kind === 'slope' && !x.horseDeath))])),
   lyingSlopeOutside: each.filter((x) => x.kind === 'slope' && !x.horseDeath && POINTS.some((n) => x.lying[n] < -3 || x.lying[n] > 30)).length,
   itemsFromPelvis: of((x) => x.itemsFromPelvis),
@@ -1100,6 +1135,33 @@ const summary = {
     along: of((x) => x.along, each.filter((x) => x.horseDeath)),
   },
 };
+// (the procedural head as drawn: its spread, how many under 3, 5 and 8 cm,
+// by when and by the way he lies; with each helmet)
+function drawnSummary(list) {
+  const by = (f) => {
+    const o = {};
+    for (const x of list) {
+      const k = f(x);
+      (o[k] ||= []).push(x);
+    }
+    return Object.fromEntries(Object.entries(o).map(([k, xs]) => [k, { n: xs.length, min: Math.min(...xs.map((x) => x.drawnHeadCm)), lyingMin: Math.min(...xs.map((x) => x.lyingDrawnHeadCm)), under3: xs.filter((x) => x.drawnHeadCm < -3).length }]));
+  };
+  const looks = Object.keys(list[0].drawnLooksCm);
+  return {
+    cm: of((x) => x.drawnHeadCm),
+    under3: list.filter((x) => x.drawnHeadCm < -3).length,
+    under5: list.filter((x) => x.drawnHeadCm < -5).length,
+    under8: list.filter((x) => x.drawnHeadCm < -8).length,
+    lyingCm: of((x) => x.lyingDrawnHeadCm),
+    lyingUnder3: list.filter((x) => x.lyingDrawnHeadCm < -3).length,
+    skullCm: of((x) => x.drawnSkullCm),
+    skullUnder3: list.filter((x) => x.drawnSkullCm < -3).length,
+    lyingSkullCm: of((x) => x.lyingDrawnSkullCm),
+    byPhase: by((x) => x.drawnHeadPhase),
+    byLie: by((x) => `${x.lie.variant}${x.lie.mirror > 0 ? '+' : '-'}`),
+    looks: Object.fromEntries(looks.map((n) => [n, { min: Math.min(...list.map((x) => x.drawnLooksCm[n])), under3: list.filter((x) => x.drawnLooksCm[n] < -3).length, lyingMin: Math.min(...list.map((x) => x.lyingLooksCm[n])), lyingUnder3: list.filter((x) => x.lyingLooksCm[n] < -3).length }])),
+  };
+}
 const report = { summary, each };
 const out = arg('out');
 if (out) fs.writeFileSync(out, JSON.stringify(report, null, 1));
