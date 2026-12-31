@@ -823,21 +823,76 @@ const LOW_LEG_RATE = 8.4;
 // (dead in his throw, a leg moved on no farther than keeps it out of the
 // dying horse, the share found in this many halvings: lowDeadLegOut)
 const LOW_DEAD_HALVES = 6;
-// (and only with his poses no farther apart than this, s, as he died
-// (poseGap): this body is posed every frame (Battle.frame: 0.05 s at the
-// most), so at 40 fps and more; the realistic body's, character.js
-// DEAD_NEAR[1]. Its legs let go for good (lieRig) at the second frame in a
-// row longer than this; a frame late alone held as any, the horse's push out
-// of itself in it no more than in a frame LOW_DEAD_NEAR long. Let go at the
-// first frame longer (step 8 part 6 as first made), the dying horse rolled
-// onto the leg as it fell from where the horse had held it: one 33 ms frame
-// in eight at 60 Hz, 419 of 2916 deaths in the horse, up to 27 cm (70 over
-// 14 cm; 8567cce, held, 271, 13.8 cm; 568b0b8, never held, 479, 13.9 cm);
-// one 50 ms frame in eight, up to 31 cm (here 13.1); held through it with
-// its whole frame's push, a leg posed every frame until he died and every
-// second and fourth frame since was turned up then and dropped the next (an
-// ankle up 12 cm and down 13))
-const LOW_DEAD_NEAR = 0.025;
+// (and only with his poses no farther apart than [1] s as he died (poseGap):
+// this body is posed every frame (Battle.frame: 0.05 s at the most), so at 30
+// fps and more; the realistic body's, character.js DEAD_NEAR[1]. His limit,
+// decided as he died (lieRig): [0] if his poses came no farther apart than
+// that (40 fps and more), else [1]. His legs let go for good at the second
+// frame in a row longer than his limit (with his limit [1], than
+// LOW_DEAD_LONG); a frame late alone held as any, the horse's push out of
+// itself in a frame no more than in one [0] s long, whatever his limit. Let
+// go at the first frame longer (step 8 part 6 as first made), the dying horse
+// rolled onto the leg as it fell from where the horse had held it: one 33 ms
+// frame in eight at 60 Hz, 419 of 2916 deaths in the horse, up to 27 cm (70
+// over 14 cm; 8567cce, held, 271, 13.8 cm; 568b0b8, never held, 479, 13.9
+// cm); one 50 ms frame in eight, up to 31 cm (here 13.9); held through it
+// with its whole frame's push, a leg posed every frame until he died and
+// every second and fourth frame since was turned up then and dropped the next
+// (an ankle up 12 cm and down 13). Held only at 40 fps and more (step 8 part
+// 6), at 30 fps his far leg went through the procedural horse's barrel for
+// 0.1 to 0.2 s, as on 568b0b8 (210 of 1458 deaths past the horse rule, up to
+// 13.9 cm before te; here 139, 9.8 cm; killed in his throw's first step, his
+// far leg held up where the horse's neck or barrel came into it, 30 of 54, 12
+// over 10 cm, up to 18.4 cm; not held, 36, 24, 12.7 cm; 8567cce, 12, 1, 15.6
+// cm). [1] for all, a body posed every frame until he died held on through 33
+// ms poses since: posed every step until he died and 2 and 4 steps apart
+// since, his legs flicking in 14 of 2916 deaths (here and 568b0b8: 5), and
+// after 2, 2, 3, 4, 2, 3, 3, 2, 4 and 2 steps in turn in 24 (5), for 192 and
+// 272 past the horse rule (here 328 and 383; 8567cce, 139 and 202); as first
+// tried (step 8 part 7: a whole pose's push, no LOW_DEAD_RISE), 47 of 2862
+// deaths before te with an ankle up and down over 10 cm in a pose and the
+// next, up to 18.6 cm, and 13 legs flicking. At 60 Hz the two limits hold
+// alike (LOW_DEAD_LONG, LOW_DEAD_RISE_DT; before them [1] put 30 more of 2916
+// deaths past the rule). Pushed at 30 fps a whole pose's turn (LOW_LEG_RATE),
+// a leg the horse rolled into was put back as posed, inside its barrel
+// (lowDeadLegOut: no push out less deep), up to 18 cm past the rule, and more
+// ankles dropped over 15 cm in a 60 Hz frame (15 of 1458 deaths before te, up
+// to 17.7 cm; 568b0b8, 12, 16.0))
+const LOW_DEAD_NEAR = [0.025, 0.035];
+// (held with his limit LOW_DEAD_NEAR[1], a frame counted long for the
+// let-go (lieRig) only if longer than this, s: a frame of 25 fps (40 ms)
+// and longer, a rate that body is not held at (LOW_DEAD_NEAR[1]). Let go at
+// the second frame in a row longer than 35 ms (step 8 part 7 as first made),
+// on a 240 Hz screen at about 28 fps (33 and 37.5 ms frames, two of each in
+// turn) the dying horse rolled onto his far leg as it fell from where the
+// horse had held it: 1672 of 11664 deaths past the horse rule, up to 16.8
+// cm before te, 44 there and 243 of 432 killed in his throw's first step
+// over 14 cm (bfb06a3, never held: 1677, 14.0 cm, 5 and 4; here 1581, 14.0
+// cm, 3 and 30, and one death with his legs flicking). Held on through 40
+// and 42 ms frames too (45 ms), his frame rate falling to 25 or 24 fps as he
+// died, his legs flicked in 15 to 18 deaths of 5832 to 7290 (let go, none
+// or one); falling to 26.7 fps (37.5 ms), as here, in 7 of 11664 (let go,
+// none))
+const LOW_DEAD_LONG = 0.039;
+// (held with his limit LOW_DEAD_NEAR[1], a leg's sole rising over the
+// ground no faster than this, m/s: lowLegRise. Pushed up out of the horse as
+// his body fell on, or kept as high as his body flew down a slope, an ankle
+// went up over 10 cm over the ground in a pose and down over 10 cm the next:
+// at 30 fps in 2 of 1458 deaths, every second 60 Hz step in 3 of 2916, at an
+// uneven 30 fps in 7 of 5832, up to 11 cm (thrown.mjs; 568b0b8: none).
+// Posed every frame at 40 fps and more, as step 8 part 6 left it: a held
+// ankle rises up to 12 cm a 60 Hz frame there, its poses too near together
+// for that to show as a kick)
+const LOW_DEAD_RISE = 2;
+// (and that only on a pose longer than this, s: not at 60 Hz. Kept there
+// too (step 8 part 7 as first made), a body whose poses came 25 to 35 ms
+// apart as he died and every 60 Hz step since (uneven frames: one late now
+// and then) had his held leg kept 3.8 cm lower by it, the horse rolled into
+// it and the shortest way out of it turned it down: his sole down 9.4 cm
+// against his hip in a 60 Hz frame (here 8.7; tests/thrown.test.js, 9.5 at
+// the most). Not kept at 25 ms (uneven 30 fps frames), a sole went up 13.5
+// cm in such a pose and down 12.0 the next)
+const LOW_DEAD_RISE_DT = 0.02;
 const LOW_ARM_RATE = 9;
 const LOW_ITEM = 0.01;
 const LOW_JOINT = 0.12;
@@ -1002,6 +1057,10 @@ const LOWP = new Float64Array(6);
 // at)
 const LOWP3 = new Float64Array(9);
 const LOW_DL = { q: new THREE.Quaternion(), a: new THREE.Vector3() };
+// (lowSoleOver's: a procedural leg's root in the world, its sole's way from
+// there and the hips' turn; its own, as lowDeadLegOut reads its root and
+// the hips' turn (F.a, F.q2) again after lowLegRise)
+const LOW_SO = { a: new THREE.Vector3(), b: new THREE.Vector3(), q: new THREE.Quaternion() };
 function legWay(q, d) {
   d.copy(DOWN).applyQuaternion(q);
   const r = LEG.s.setFromUnitVectors(DOWN, d).invert().multiply(q);
@@ -4486,15 +4545,17 @@ export class Agent {
         // (and his feet no higher over the ground than this since: lieRig;
         // dead in his throw, each leg's room in the dying horse as he died
         // (legOutOfHorse's at0, NaN until first looked at): lowDeadLegOut;
-        // whether his poses came near enough together for it, decided at
-        // his fall's first pose as shown (null till then), and false for
-        // good as they come farther apart (whether the last frame was long):
-        // LOW_DEAD_NEAR; the time into his fall the horse last held each leg
-        // where it was or pushed it out (NaN: never), each sole's height
-        // over its hip and the hip in the world as
-        // last posed, its pose's sole over its hip then, and the sole's
-        // height when its fall began: its fall, lowLegFall)
-        prev: lie.shown && !lie.ride ? { s: 0, q: [r.legL.quaternion.clone(), r.legR.quaternion.clone()], arms: [r.armL.quaternion.clone(), r.armR.quaternion.clone()], as: 0, fy: [Infinity, Infinity], legs0: lie.thrown ? [new Float64Array(2 * LOW_DEAD_HORSE.length).fill(NaN), new Float64Array(2 * LOW_DEAD_HORSE.length).fill(NaN)] : null, near: null, longFrame: false, heldS: [NaN, NaN], legY: [NaN, NaN], hipY: [NaN, NaN], poseY: [NaN, NaN], fallY: [NaN, NaN] } : null,
+        // how far apart his poses may come for it, decided at his fall's
+        // first pose as shown (null till then; 0: not held), and 0 for good
+        // as they come farther apart (whether the last frame was long):
+        // LOW_DEAD_NEAR; each sole's height over the ground as last posed
+        // with his limit LOW_DEAD_NEAR[1] (NaN till then): lowLegRise; the
+        // time into his fall the horse last held each leg where it was or
+        // pushed it out (NaN: never), each sole's height over its hip and
+        // the hip in the world as last posed, its pose's sole over its hip
+        // then, and the sole's height when its fall began: its fall,
+        // lowLegFall)
+        prev: lie.shown && !lie.ride ? { s: 0, q: [r.legL.quaternion.clone(), r.legR.quaternion.clone()], arms: [r.armL.quaternion.clone(), r.armR.quaternion.clone()], as: 0, fy: [Infinity, Infinity], legs0: lie.thrown ? [new Float64Array(2 * LOW_DEAD_HORSE.length).fill(NaN), new Float64Array(2 * LOW_DEAD_HORSE.length).fill(NaN)] : null, near: null, longFrame: false, soleG: [NaN, NaN], heldS: [NaN, NaN], legY: [NaN, NaN], hipY: [NaN, NaN], poseY: [NaN, NaN], fallY: [NaN, NaN] } : null,
         // (killed in a blow, his hips moved and turned and his legs held
         // by the stance as he died (lowBody, _lowTouched): eased back from
         // there as he falls, as lowBody's own reset would put them, his
@@ -4621,33 +4682,37 @@ export class Agent {
       // time, t0 + s; each leg's room in it as he died, no more of it once
       // out: lowDeadLegOut; in a pose as shown (`dt` the time since the
       // last: animateRig, not lyingPoints'), and his poses as he died no
-      // farther apart than LOW_DEAD_NEAR s, decided once for his fall, as
-      // the realistic body's. This body is posed every frame (Battle.frame:
-      // 0.05 s at the most), so at 40 fps and more; at 20 fps, 50 ms apart,
-      // his legs flicked to and fro and kicked up and down as much as 22 cm
-      // (of 2754 deaths before te, 3 and more big turns back 1 to 29, kicks
-      // 0 to 72); at 25 and 30 fps, a held leg turned up out of the horse a
-      // whole pose's turn (LOW_LEG_RATE) and let down the next kicked (25
-      // fps: an ankle up and down over 10 cm in 14 of 1188 deaths before
-      // te, up to 18 cm; 30 fps: in one of 2808, 10.1 cm, and two of 1404
-      // flicked; 568b0b8: none). And let go for good at the second frame in a
-      // row longer than LOW_DEAD_NEAR (`dt`; one late frame alone held as
-      // any): kept on as his poses came farther apart (uneven frames, the
-      // frame rate falling), a leg was turned up a long pose's turn and let
-      // down the next (frames 2 to 4 steps apart: 7 ankles up and down over
-      // 10 cm, up to 18 cm, and 10 legs flicking, of 2808 deaths before te;
-      // posed every step until he died and every 3rd since: 72, up to 22 cm;
-      // 568b0b8: none). Let go, it falls from where the horse last held it
-      // (lowLegFall).)
+      // farther apart than LOW_DEAD_NEAR[1] s, decided once for his fall, as
+      // the realistic body's: held then with poses up to [0] s apart if they
+      // came no farther apart than that as he died, else up to [1]. This
+      // body is posed every frame (Battle.frame: 0.05 s at the most), so at
+      // 30 fps and more; at 20 fps, 50 ms apart, his legs flicked to and fro
+      // and kicked up and down as much as 22 cm (of 2754 deaths before te, 3
+      // and more big turns back 1 to 29, kicks 0 to 72); at 25 and 30 fps, a
+      // held leg turned up out of the horse a whole pose's turn
+      // (LOW_LEG_RATE) and let down the next kicked (8567cce; 25 fps: an
+      // ankle up and down over 10 cm in 14 of 1188 deaths before te, up to
+      // 18 cm; 30 fps: in one of 2808, 10.1 cm, and two of 1404 flicked;
+      // 568b0b8: none): so pushed no more than [0] s's turn a pose, and with
+      // his limit [1] its sole rising over the ground no faster than
+      // LOW_DEAD_RISE. And let go for good at the second frame in a row
+      // longer than his limit (`dt`; one late frame alone held as any): kept
+      // on as his poses came farther apart (uneven frames, the frame rate
+      // falling), a leg was turned up a long pose's turn and let down the
+      // next (frames 2 to 4 steps apart: 7 ankles up and down over 10 cm, up
+      // to 18 cm, and 10 legs flicking, of 2808 deaths before te; posed every
+      // step until he died and every 3rd since: 72, up to 22 cm; 568b0b8:
+      // none); with his limit [1], longer than LOW_DEAD_LONG. Let go, it
+      // falls from where the horse last held it (lowLegFall).)
       const p = this.fallPlan;
       const tt = lie.thrown && s !== Infinity ? p.t0 + Math.min(s, p.time) : Infinity;
-      if (k.prev && k.prev.near === null && dt !== Infinity) k.prev.near = !(this.poseGap > LOW_DEAD_NEAR);
+      if (k.prev && k.prev.near === null && dt !== Infinity) k.prev.near = this.poseGap > LOW_DEAD_NEAR[1] ? 0 : this.poseGap > LOW_DEAD_NEAR[0] ? LOW_DEAD_NEAR[1] : LOW_DEAD_NEAR[0];
       if (k.prev && k.prev.near && dt !== Infinity) {
-        const long = dt > LOW_DEAD_NEAR;
-        if (long && k.prev.longFrame) k.prev.near = false;
+        const long = dt > (k.prev.near > LOW_DEAD_NEAR[0] ? LOW_DEAD_LONG : k.prev.near);
+        if (long && k.prev.longFrame) k.prev.near = 0;
         k.prev.longFrame = long;
       }
-      const near = k.prev && tt !== Infinity && tt < p.te && dt !== Infinity && k.prev.near;
+      const near = k.prev && tt !== Infinity && tt < p.te && dt !== Infinity && k.prev.near > 0;
       if (near) horseFrame(p, Math.min(s, p.time), this.battle.terrain, true);
       for (let i = 0; i < 2; i++) {
         const leg = i ? r.legR : r.legL;
@@ -4681,11 +4746,15 @@ export class Agent {
           }
           // (moved on no farther than keeps it out of the dying horse, or
           // turned up out of it as the horse comes into it (no more in a
-          // frame than in one LOW_DEAD_NEAR long), and its foot let down
+          // frame than in one LOW_DEAD_NEAR[0] long; held with poses up to
+          // [1] apart, its sole rising over the ground no faster than
+          // LOW_DEAD_RISE since it was last posed, in a pose longer than
+          // LOW_DEAD_RISE_DT), and its foot let down
           // after no lower than the horse has lifted it: a limp leg carried
           // over the horse's back, not let fall through it (568b0b8: his far
           // leg through its barrel))
-          const held = near ? this.lowDeadLegOut(leg, k.prev.q[i], p, tt - p.ts, k.prev.legs0[i], Math.min(most, LOW_LEG_RATE * LOW_DEAD_NEAR)) : 0;
+          const top = near && k.prev.near > LOW_DEAD_NEAR[0] && dt > LOW_DEAD_RISE_DT && k.prev.soleG[i] === k.prev.soleG[i] ? k.prev.soleG[i] + LOW_DEAD_RISE * dt : Infinity;
+          const held = near ? this.lowDeadLegOut(leg, k.prev.q[i], p, tt - p.ts, k.prev.legs0[i], Math.min(most, LOW_LEG_RATE * LOW_DEAD_NEAR[0]), top) : 0;
           if (held) {
             this.lowAbove(leg, r.hips, LOW_SOLE, -Infinity);
             k.prev.fy[i] = Math.max(k.prev.fy[i], LOW_HIGH[0]);
@@ -4705,6 +4774,9 @@ export class Agent {
             if (!(k.prev.fallY[i] === k.prev.fallY[i])) k.prev.fallY[i] = k.prev.hipY[i] + k.prev.legY[i];
           } else k.prev.legY[i] = NaN;
           k.prev.q[i].copy(leg.quaternion);
+          // (held with poses up to LOW_DEAD_NEAR[1] apart, its sole's height
+          // over the ground as posed now: lowLegRise)
+          if (near && k.prev.near > LOW_DEAD_NEAR[0]) k.prev.soleG[i] = this.lowSoleOver(leg, leg.quaternion);
         }
       }
       if (s !== Infinity && k.prev) k.prev.s = s;
@@ -4875,11 +4947,12 @@ export class Agent {
   // into it), turned up out of it about its root from as it was, its
   // ankle's way from the hip to where legOutOfHorse moved it, no more than
   // `most` rad, or, if that leaves it deeper in it than as it is posed now,
-  // as it is posed now. Its room in the horse (`at0`) then no more than it
+  // as it is posed now. Held, its sole then no higher over the ground than
+  // `top` m (lowLegRise). Its room in the horse (`at0`) then no more than it
   // has as it is left. Whether it was held so (not as posed now): 0 not,
   // character.js DEAD_LEG_UP held where it was or pushed out (it falls from
   // there: lieRig, fallTurn), DEAD_LEG_ON moved on.)
-  lowDeadLegOut(o, prev, p, t, at0, most) {
+  lowDeadLegOut(o, prev, p, t, at0, most, top = Infinity) {
     const r = this.rig;
     const root = r.root;
     const k = root.scale.x;
@@ -4912,6 +4985,7 @@ export class Agent {
       o.quaternion.copy(now);
       held = false;
     }
+    if (held && top < Infinity) this.lowLegRise(o, prev, top);
     this.lowDeadLegIn(o, pq, at, p, t, at0, true);
     return !held ? 0 : lo === 0 ? DEAD_LEG_UP : DEAD_LEG_ON;
   }
@@ -4929,6 +5003,41 @@ export class Agent {
   lowHipY(o) {
     const r = this.rig;
     return F.a.copy(o.position).applyQuaternion(r.hips.quaternion).add(r.hips.position).multiplyScalar(r.root.scale.x).applyQuaternion(r.root.quaternion).y + r.root.position.y;
+  }
+
+  // (the procedural leg `o`'s sole (LOW_SOLE down it) over the ground under
+  // it, turned `q` on the hips, m: lowLegRise)
+  lowSoleOver(o, q) {
+    const r = this.rig;
+    const k = r.root.scale.x;
+    const at = LOW_SO.a.copy(o.position).applyQuaternion(r.hips.quaternion).add(r.hips.position).multiplyScalar(k).applyQuaternion(r.root.quaternion).add(r.root.position);
+    const v = LOW_SO.b.set(0, -LOW_SOLE * k, 0).applyQuaternion(q).applyQuaternion(LOW_SO.q.copy(r.root.quaternion).multiply(r.hips.quaternion));
+    return at.y + v.y - this.battle.terrain.heightAt(at.x + v.x, at.z + v.z);
+  }
+
+  // (dead in his throw, his leg `o` the dying horse holds with his poses up
+  // to LOW_DEAD_NEAR[1] apart: moved on from as it was (`prev`) towards as
+  // it is now no farther than keeps its sole no higher than `top` m over the
+  // ground, the share found in LOW_DEAD_HALVES halvings; as it was, if that
+  // was higher (lowDeadLegOut). Pushed up out of the horse as his body fell
+  // on, or kept as high as his body flew down a slope, it went up over 10 cm
+  // in a 33 ms pose and down over 10 cm the next: LOW_DEAD_RISE)
+  lowLegRise(o, prev, top) {
+    if (this.lowSoleOver(o, o.quaternion) <= top) return;
+    const now = LEG.s.copy(o.quaternion);
+    if (this.lowSoleOver(o, prev) > top) {
+      o.quaternion.copy(prev);
+      return;
+    }
+    let lo = 0;
+    let hi = 1;
+    for (let n = 0; n < LOW_DEAD_HALVES; n++) {
+      const m = 0.5 * (lo + hi);
+      o.quaternion.slerpQuaternions(prev, now, m);
+      if (this.lowSoleOver(o, o.quaternion) <= top) lo = m;
+      else hi = m;
+    }
+    o.quaternion.slerpQuaternions(prev, now, lo);
   }
 
   // (dead in his throw, his leg `o` the dying horse has held: moved on from

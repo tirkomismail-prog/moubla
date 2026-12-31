@@ -1249,6 +1249,13 @@ const THROWN_DEAD_DEEP = [0.025, 0.045];
 export const DEAD_NEAR = [0.05, 0.0375];
 const DEAD_LET_GO = 2;
 const DEAD_FEET_SWING = 0.005;
+// (dead in his throw, a leg the dying horse has let go turned up out of the
+// ground about its hip, its turn worked out this many times, each for the
+// ground under where the last one took its ankle (looseFoot: on a 13° slope
+// the ground under the ankle moves with it as it turns; worked out once, it
+// came as much as 1.6 cm lower than worked out five times, twice 0.2 cm,
+// three times 0.03 cm)
+const LOOSE_TRIES = 3;
 // (poseGap: the time between his poses, s, its last ones weighed this much
 // a pose against those before; the procedural body's too, Agent.poseGap)
 export const POSE_GAP_W = 0.25;
@@ -3667,6 +3674,7 @@ export class SkinnedHuman {
           const held = this.deadLegOut(f, i, p, tt, legs0[i], most);
           f.held[i] = held > 0;
           if (!held) continue;
+          f.loose[i] = true;
           f.footTop[i] = Math.max(f.footTop[i], overGround(agent, b[FEET[i]]));
           // (held where it was or pushed out, or first caught by the
           // horse: it falls from here, from rest)
@@ -3724,11 +3732,52 @@ export class SkinnedHuman {
         if (!rise) this.deadKnee(agent, f, i, j, most);
         // (his poses near enough together, his foot then as high as it lies,
         // but for THROWN_DEAD_DEEP[0], as far as his thigh's rate leaves room
-        // for; not a foot swinging through the ground: DEAD_NEAR)
-        if (feet && overGround(agent, b[FEET[i]]) >= swing && this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], lying, i, 1, true)) {
-          this.deadRate(f, j, most);
-          refresh(b[CALVES[i]]);
-          refresh(b[FEET[i]]);
+        // for; not a foot swinging through the ground: DEAD_NEAR. And no lower
+        // than it was before (LIFT_Q): a thigh the ground's last pass had
+        // turned past its rate, the rate took it back towards as it was last
+        // posed, and a leg pointing down from hips come down since took its
+        // foot into the ground (8567cce on: posed 2 and 4 steps apart in turn,
+        // 10.3 cm under it, and after 2, 2, 3, 4, 2, 3, 3, 2, 4 and 2 steps in
+        // turn, 13.9 cm; 568b0b8 and here, 6.8 and 8.4; bfb06a3, posed every
+        // step until he died and every 3rd since, 39.5 cm for a pose, its knee
+        // over the ground).
+        // A leg the dying horse has let go (f.loose, not held this pose) first
+        // turned up about its hip as far as keeps its foot that high, whatever
+        // the turn takes (looseFoot), as high as it lies once his poses have
+        // come farther apart than DEAD_NEAR[1] (poseGap: its rate spent
+        // swinging it on towards how it lies, the lift after it does not get
+        // so high); then lifted, as far as its rate leaves room for, as high
+        // as it lies. Its fall over as its foot first touched the ground
+        // (FD_HIGH, f.heldS), his hips still 60 cm up and coming down onto
+        // it, it was swung a long pose's turn on through the ground towards
+        // how it lies, and the ground's passes, their rate spent and the hard
+        // one's turn worked out for the ground under the foot where it was,
+        // left it in it on a slope (bfb06a3, posed every step until he died
+        // and every 3rd or 4th since: in 7 deaths of 2862 before te, 3.6 to
+        // 6.7 cm (39.5 with the lift after them); 8567cce: those feet 5.3 to
+        // 6.2 cm over it); and lifted only as high as THROWN_DEAD_DEEP[0]
+        // under how it lies, as much as 3.4 cm lower than 8567cce's (94
+        // deaths of the fine sweeps). Turned up so as high as it lies at 60 Hz
+        // too (as first tried), a thigh turned faster than THROWN_DEAD_RATE in
+        // 6 deaths more, up to 0.256 rad a 60 Hz frame (14 of 2916 for 8))
+        if (feet) {
+          const loose = f.loose !== null && f.loose[i] && !f.held[i];
+          if (loose) this.looseFoot(agent, i, this.poseGap > DEAD_NEAR[1] ? RIDE_FALL.foot * k : lying);
+          const was = overGround(agent, b[FEET[i]]);
+          if (was >= swing) {
+            LIFT_Q.copy(b[THIGHS[i]].quaternion);
+            if (this.liftOut(agent, b[THIGHS[i]], b[FEET[i]], loose ? RIDE_FALL.foot * k : lying, i, 1, true)) {
+              this.deadRate(f, j, most);
+              refresh(b[CALVES[i]]);
+              refresh(b[FEET[i]]);
+              if (overGround(agent, b[FEET[i]]) < was) {
+                b[THIGHS[i]].quaternion.copy(LIFT_Q);
+                refresh(b[THIGHS[i]]);
+                refresh(b[CALVES[i]]);
+                refresh(b[FEET[i]]);
+              }
+            }
+          }
         }
       }
       // (a leg the horse holds: its knee and ankle over the ground, as it is
@@ -4200,6 +4249,57 @@ export class SkinnedHuman {
       const q = f.bones[j + n].quaternion;
       q.slerpQuaternions(f.prevQ[j + n], U.a.copy(q), lo);
     }
+  }
+
+  // (dead in his throw, his leg `i` the dying horse has let go: its thigh
+  // turned up about the hip in the world, about the level line across the
+  // leg's way (the body's forward line mixed in near the upright, as
+  // liftOut's), as far as puts its ankle `clear` m over the ground under
+  // where the turn takes it, whatever the turn takes: worked out for the
+  // ground under the ankle as it is, then for the ground under where that
+  // turn takes it, LOOSE_TRIES times in all (liftOut's, for the ground under
+  // it where it was, came short on a slope); as high as it turns if it
+  // cannot get so high; not at all if it is that high. Its ankle's height
+  // over the hip turned th: A cos th + B sin th (the line level, its own
+  // height no part of it), the highest at th = top. The leg's world
+  // matrices fresh as they were, and after (fall).)
+  looseFoot(agent, i, clear) {
+    const b = this.bones;
+    const terrain = agent.battle.terrain;
+    const h = LF.h.setFromMatrixPosition(b[FEET[i]].matrixWorld).applyQuaternion(U.q).add(U.p);
+    let g = terrain.heightAt(h.x, h.z) + clear;
+    if (h.y >= g) return;
+    const o = LF.o.setFromMatrixPosition(b[THIGHS[i]].matrixWorld).applyQuaternion(U.q).add(U.p);
+    const v = LF.v.subVectors(h, o);
+    const len = v.length();
+    if (len < 1e-6) return;
+    const a = LF.a.set(-v.z / len, 0, v.x / len);
+    const level = a.length();
+    if (level < LIFT_AXIS) {
+      const fwd = LF.f.set(0, 0, i ? -1 : 1).applyQuaternion(U.q);
+      fwd.y = 0;
+      if (fwd.dot(a) < 0) fwd.negate();
+      a.addScaledVector(fwd, LIFT_AXIS - level);
+    }
+    if (a.lengthSq() < 1e-12) return;
+    a.normalize();
+    const A = v.y;
+    const B = LF.w.crossVectors(a, v).y;
+    const R = Math.hypot(A, B);
+    if (R < 1e-6) return;
+    const top = Math.atan2(B, A);
+    if (!(top > 0)) return;
+    let th = 0;
+    for (let n = 1; ; n++) {
+      th = Math.max(0, top - Math.acos(clamp((g - o.y) / R, -1, 1)));
+      if (n === LOOSE_TRIES) break;
+      const e = LF.w.copy(v).applyAxisAngle(a, th).add(o);
+      g = terrain.heightAt(e.x, e.z) + clear;
+    }
+    if (!(th > 0)) return;
+    rotateWorld(b[THIGHS[i]], LF.q.setFromAxisAngle(a.applyQuaternion(U.c.copy(U.q).invert()), th));
+    refresh(b[CALVES[i]]);
+    refresh(b[FEET[i]]);
   }
 
   // (deadLegFall's: his leg `i`'s ankle's height over its hip in the world
@@ -4700,9 +4800,11 @@ export class SkinnedHuman {
     // each leg where it was or pushed it out (NaN: never, or its foot down
     // since), each one's ankle over its hip and the hip in the world as last
     // posed, its pose's ankle over its hip then, and the ankle's height when
-    // its fall began: legFloors, deadLegFall)
+    // its fall began: legFloors, deadLegFall; whether the horse has held each
+    // leg at any pose, its foot then kept out of the ground once it is let
+    // go: looseFoot)
     const gap = Number.isNaN(this.poseGap) ? this.poseDt : this.poseGap;
-    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown, lift: [0, 0, 0, 0], up: 0, kneeHip: [NaN, NaN], kneeTurn: [0, 0], kneeBack: 0, legs0: lie.thrown ? [new Float64Array(3 * ITEM_HORSE.length).fill(NaN), new Float64Array(3 * ITEM_HORSE.length).fill(NaN)] : null, nearFeet: gap <= DEAD_NEAR[0], nearHorse: gap <= DEAD_NEAR[1], longPose: 0, held: lie.thrown ? [false, false] : null, heldS: lie.thrown ? [NaN, NaN] : null, legY: lie.thrown ? [NaN, NaN] : null, hipY: lie.thrown ? [NaN, NaN] : null, poseY: lie.thrown ? [NaN, NaN] : null, fallY: lie.thrown ? [NaN, NaN] : null, kneeOver: lie.thrown ? [NaN, NaN] : null, ankleOver: lie.thrown ? [NaN, NaN] : null };
+    this.fallen = { bones, from, to, pelvisFrom, feetFrom, feetQFrom, feetTo, feetQTo, polesFrom, polesTo, lying, keys, prevQ: null, prevS: 0, footTop: [Infinity, Infinity], kneesFrom, bends, footLift, kneesDown, lift: [0, 0, 0, 0], up: 0, kneeHip: [NaN, NaN], kneeTurn: [0, 0], kneeBack: 0, legs0: lie.thrown ? [new Float64Array(3 * ITEM_HORSE.length).fill(NaN), new Float64Array(3 * ITEM_HORSE.length).fill(NaN)] : null, nearFeet: gap <= DEAD_NEAR[0], nearHorse: gap <= DEAD_NEAR[1], longPose: 0, held: lie.thrown ? [false, false] : null, heldS: lie.thrown ? [NaN, NaN] : null, legY: lie.thrown ? [NaN, NaN] : null, hipY: lie.thrown ? [NaN, NaN] : null, poseY: lie.thrown ? [NaN, NaN] : null, fallY: lie.thrown ? [NaN, NaN] : null, kneeOver: lie.thrown ? [NaN, NaN] : null, ankleOver: lie.thrown ? [NaN, NaN] : null, loose: lie.thrown ? [false, false] : null };
   }
 
   // Where his body will lie on the ground (once layDown has worked it out),
@@ -4877,6 +4979,9 @@ const FD = scratch(['a', 'k', 'h', 'r', 'm', 'w', 'd'], ['q', 'rq']);
 // (footDown's answer: how high over the ground the ankle is, m; kept here,
 // not returned, so no number is boxed for it)
 const FD_HIGH = new Float64Array(1);
+// (fall's feet lift: the thigh's turn before it; looseFoot's)
+const LIFT_Q = new THREE.Quaternion();
+const LF = scratch(['h', 'o', 'v', 'a', 'w', 'f'], ['q']);
 // (fall: how high over the ground bone `o`'s origin is, m; its world matrix
 // fresh, in his own space, U his root)
 function overGround(agent, o) {

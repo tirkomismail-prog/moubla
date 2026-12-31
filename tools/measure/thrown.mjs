@@ -139,6 +139,19 @@
 // horse's hold (--gaps 1,1,1,1,1,1,1,3 on the medium preset, a 50 ms pose in
 // eight; 1,1,1,1,1,1,1,2 and 3 on the lowest) and uneven 30 and 40 fps
 // (--hz 120 --gaps 4,4,4,5,4,4,3,4; 3,3,3,4,3,3,2,3).
+// Dead in his throw (step 8 part 7): his ankles' lowest over the ground from
+// his death on, and which and when (deadFootLowCm, deadFootLowOf; the plan's
+// limit 3 cm: deadFootUnder3, k.before footUnder3): a leg the dying horse
+// let go, falling onto the ground as his body came down onto it
+// (character.js looseFoot). And the procedural body's: the dying horse's
+// hold of his legs as he died, how far apart his poses may come for it
+// (lowHoldMs, ms: Agent's LOW_DEAD_NEAR, 25 posed at 40 fps and more, 35 at
+// 30 fps, 0 not held; -1 held, on code from before part 7), when it let
+// them go for good (lowLetGoS, s after his death; lowLetGo, how many), and
+// his soles' fastest rise over the ground from a pose to the next of a leg
+// it held, with his limit 35 ms, before te (lowHeldSoleRiseMs, m/s; over
+// 2.05, lowHeldSoleRiseOver2: a leg held at 30 fps rising no faster than
+// LOW_DEAD_RISE but for the horse's push and the ground's).
 // --corner (step 8b): in place of these, horses killed riding into the
 // map's corner (the last way left, falls.js cutThrow: no way of the throw
 // on ground he could walk on all the way) and straight at its edge, 0.05 to
@@ -183,6 +196,19 @@ const { mulberry32 } = await import(`${ROOT}/src/core/rng.js`);
 const { stature: statureOf } = await import(`${ROOT}/src/battle/stature.js`);
 const falls = await import(`${ROOT}/src/battle/falls.js`);
 const STEP5 = !!falls.THROW;
+// (the procedural body dead in his throw: whether the dying horse held each
+// leg in the pose being made, as Agent.lowDeadLegOut answers (null: not
+// looked at, his legs out of its reach or let go): runCase's fr.lowHeld,
+// partTwo's lowHeldSoleRiseMs. Its answer only kept, nothing changed)
+const LOW_HELD = [null, null];
+if (Agent.prototype.lowDeadLegOut) {
+  const out = Agent.prototype.lowDeadLegOut;
+  Agent.prototype.lowDeadLegOut = function (o, ...rest) {
+    const held = out.call(this, o, ...rest);
+    LOW_HELD[o === this.rig.legR ? 1 : 0] = held > 0;
+    return held;
+  };
+}
 Math.random = mulberry32(seed);
 const rnd = mulberry32(seed + 1);
 
@@ -826,6 +852,33 @@ function partTwo(a, c, tp, frames, out, h, place, deadTurn) {
       }
     }
     X.deadLegFlicks = flicks;
+    // (step 8 part 7, the procedural body: the dying horse's hold of his
+    // legs as he died, how far apart his poses may come for it, ms
+    // (lowHoldMs: 25 posed at 40 fps and more, 35 at 30, 0 not held; -1
+    // held, its limit not kept, as before part 7), and when it let them go
+    // for good, s after his death (lowLetGoS: null, never); his soles'
+    // fastest rise over the ground from one pose to the next, before te, of
+    // a leg it held in that pose and looked at in the one before, his limit
+    // 35 ms and the pose longer than 20 ms, m/s (lowHeldSoleRiseMs: where
+    // Agent.lowLegRise keeps such a leg's sole rising no faster than
+    // LOW_DEAD_RISE, from LOW_DEAD_RISE_DT on; over it, the horse's push out
+    // of itself or the ground's after it; 0 on code from before part 7.
+    // Step 8 part 7 as first made: every pose of his limit, both legs, held
+    // or not, 231 deaths over 2.05 m/s at 60 Hz, where the rule never acts)
+    if (!a.body) {
+      const held = frames.slice(d).find((f) => f.lowHold !== null && f.lowHold !== undefined);
+      X.lowHoldMs = !held ? null : held.lowHold === true ? -1 : Math.round(held.lowHold * 1000);
+      const go = frames.findIndex((f, j) => j > d && !f.lowHold && frames[j - 1].lowHold);
+      X.lowLetGoS = go > 0 ? r3(frames[go].t - frames[d].t) : null;
+      let rise = 0;
+      for (let j = d + 1; j < frames.length; j++) {
+        const f = frames[j];
+        const dt = f.t - frames[j - 1].t;
+        if (!(f.lowHold > 0.03) || dt <= 0.02 + 1e-9 || (tp && f.t > tp.te) || !f.lowHeld || !frames[j - 1].lowHeld) continue;
+        for (let i = 0; i < 2; i++) if (f.lowHeld[i] && frames[j - 1].lowHeld[i] !== null) rise = Math.max(rise, (gy(f.ankle[i]) - gy(frames[j - 1].ankle[i])) / dt);
+      }
+      X.lowHeldSoleRiseMs = r3(rise);
+    }
   }
   if (d >= 1 && tp) {
     const ref = frames[d - 1];
@@ -954,6 +1007,26 @@ function partTwo(a, c, tp, frames, out, h, place, deadTurn) {
     X.deadFootOverPelvisCm = r3(over * 100);
     X.deadFootOverPelvisReboundCm = r3(reboundP * 100);
     X.deadFootAtDeathCm = r3(Math.max(...h0) * 100);
+    // (step 8 part 7: his ankles' lowest over the ground from his death on,
+    // which and when (`l@t`: his left, t s after his horse was killed); the
+    // procedural body's its soles (character.js looseFoot: bfb06a3, posed
+    // every step until he died and every 3rd since, a let-go leg's ankle 39.5
+    // cm in the ground for a pose))
+    {
+      let low = Infinity;
+      let of = null;
+      for (let j = d; j < frames.length; j++) {
+        for (let i = 0; i < 2; i++) {
+          const g = gy(frames[j].ankle[i]);
+          if (g < low) {
+            low = g;
+            of = `${i ? 'r' : 'l'}@${frames[j].t.toFixed(3)}`;
+          }
+        }
+      }
+      X.deadFootLowCm = r3(low * 100);
+      X.deadFootLowOf = of;
+    }
     X.deadHeadRiseCm = r3(headUp * 100);
     X.deadNeckRiseCm = r3(neckUp * 100);
     X.deadPitchUpDeg = r3(pitchUp);
@@ -1465,6 +1538,7 @@ function runCase(c) {
     since = 0;
     gap++;
     const p0 = performance.now();
+    LOW_HELD[0] = LOW_HELD[1] = null;
     poseAll(a, pdt);
     if (a.alive || !a.settled) {
       poseUs += (performance.now() - p0) * 1000;
@@ -1487,6 +1561,13 @@ function runCase(c) {
     fr.limbs = G.limbsOf(a);
     // (his legs' bones' turns, for flicks: partTwo, deadLegFlicks)
     fr.legQ = legBones(a).map((o) => o.quaternion.clone());
+    // (the procedural body dead in his throw: how far apart his poses may
+    // come with his legs held out of the dying horse, as Agent.lieRig has it
+    // (null till decided, 0 not or no longer held: LOW_DEAD_NEAR); partTwo,
+    // lowHoldMs, lowLetGoS)
+    if (!a.body) fr.lowHold = a.lie && a.lie.rig && a.lie.rig.prev ? a.lie.rig.prev.near : null;
+    // (and whether it held each leg in this pose: LOW_HELD)
+    if (!a.body) fr.lowHeld = [LOW_HELD[0], LOW_HELD[1]];
     bodyPoints(a, fr);
     // (the procedural head as drawn, and with each helmet: gauge.js drawnHead)
     if (!a.body && !a.alive) fr.dh = G.drawnHead(a, ground.f, HEAD_LOOKS);
@@ -2333,6 +2414,10 @@ function partThreeSummary() {
       boneRateOver: n((r) => r.x && r.x.deadTurnMax > 14 / 60 + 0.005),
       pelvisKink2MaxCm: mx((r) => r.x && r.x.deadPelvisKink2Cm),
       rootTurn2MaxDeg: mx((r) => r.x && r.x.deadRootTurn2Deg),
+      // (step 8 part 7: his ankles' lowest over the ground dead, and how many
+      // under the plan's 3 cm)
+      footLowMinCm: mn((r) => r.x && r.x.deadFootLowCm),
+      footUnder3: n((r) => r.x && r.x.deadFootLowCm < -3),
       footRiseMaxCm: mx((r) => r.x && r.x.deadFootRiseCm),
       footRiseOver5: n((r) => r.x && r.x.deadFootRiseCm > 5),
       footReboundOver1: n((r) => r.x && r.x.deadFootReboundCm > 1),
@@ -2394,6 +2479,8 @@ function partTwoSummary() {
   return {
     deaths: xs.filter(dead).length,
     deadByPhase: tally((x) => x.diedPhase, dead),
+    deadFootLowCm: spread(xv((x) => x.deadFootLowCm)),
+    deadFootUnder3: count((x) => x.deadFootLowCm < -3),
     deadFootRiseCm: spread(xv((x) => x.deadFootRiseCm)),
     deadFootRiseOver5: count((x) => x.deadFootRiseCm > 5),
     deadFootRiseOffHorseCm: spread(xv((x) => x.deadFootRiseOffHorseCm)),
@@ -2408,6 +2495,11 @@ function partTwoSummary() {
     deadKneeKickCm: spread(xv((x) => x.deadKneeKickCm)),
     deadLegFlicks: spread(xv((x) => x.deadLegFlicks)),
     deadLegFlickOver3: count((x) => x.deadLegFlicks >= 3),
+    lowHeldSoleRiseMs: spread(xv((x) => x.lowHeldSoleRiseMs)),
+    lowHeldSoleRiseOver2: count((x) => x.lowHeldSoleRiseMs > 2.05),
+    lowHoldMs: tally((x) => x.lowHoldMs, (r) => r.x.lowHoldMs !== undefined),
+    lowLetGo: count((x) => x.lowLetGoS != null),
+    lowLetGoS: spread(xv((x) => x.lowLetGoS)),
     deadFootReboundCm: spread(xv((x) => x.deadFootReboundCm)),
     deadFootReboundOver1: count((x) => x.deadFootReboundCm > 1),
     deadFootOverPelvisCm: spread(xv((x) => x.deadFootOverPelvisCm)),
