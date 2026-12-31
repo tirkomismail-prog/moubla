@@ -22,6 +22,7 @@ import { stature } from '../src/battle/stature.js';
 import * as falls from '../src/battle/falls.js';
 import { drawnHead, horsePartsPosed, horseRule, limbsOf, pairGaps } from '../src/battle/gauge.js';
 import { lowest } from '../src/battle/grips.js';
+import { LEG_ANKLE, LEG_KNEE } from '../src/battle/models.js';
 
 const LIM = 126;
 const DT = 1 / 60;
@@ -809,8 +810,12 @@ test('the drawn horse and body as they are thrown: his body out of the sliding h
 // (`seed`: thrown's; `pace`: his body posed (and looked at) every `pace`th
 // step only, on by the time since, as a frame of that many steps poses him:
 // Battle.frame, at 30 fps two; `gaps`: after each of these steps in turn, as
-// uneven frames pose him)
-function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = null, seed = null, pace = 1, gaps = null } = {}) {
+// uneven frames pose him; `gap0`: posed every `gap0` s while he lives and in
+// the step he dies in (his poses that far apart before his throw too), and
+// so as asked only from that pose on, `gaps` from the first: posed every
+// frame near the camera as he dies, and farther apart since; `dt`: the step,
+// s, for 1.6 s)
+function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = null, seed = null, pace = 1, gaps = null, gap0 = null, dt = DT } = {}) {
   const { battle, a, k, h: horse, place } = thrown(speed, { h, standard: true, id, yaw, seed });
   if (hp != null) a.hp = hp;
   const p = a.throwPlan;
@@ -821,23 +826,31 @@ function poseThrow(speed, { h = () => 0, id = 7, yaw = 0.4, hp = null, blowAt = 
   // frames); his poses as far apart before his throw as in it, as a battle
   // posing him so all along has them (SkinnedHuman.poseGap, DEAD_NEAR), and
   // so after the first, posed on from the last of those ridden (ride: posed
-  // every fourth frame, no camera near, SkinnedHuman.due))
+  // every fourth frame, no camera near, SkinnedHuman.due), or `gap0` apart)
   const steps = gaps || [pace];
-  const gap0 = (DT * steps.reduce((s, x) => s + x, 0)) / steps.length;
-  a.body.poseGap = gap0;
+  const first = gap0 ?? (dt * steps.reduce((s, x) => s + x, 0)) / steps.length;
+  a.body.poseGap = first;
   const frames = [];
   let since = 0;
   let g = 0;
-  for (let n = 0; n < 96; n++) {
+  let early = gap0 != null ? Math.max(1, Math.round(gap0 / dt)) : 0;
+  for (let n = 0; n < Math.round(1.6 / dt); n++) {
     if (horse.rig.skinned) horse.rig.frameNo = 0;
-    step(battle, DT, () => {
-      if (blowAt != null && a.alive && Math.abs(p.now + DT - blowAt) < DT / 2) a.takeDamage(1000, k, 'cut', {});
+    step(battle, dt, () => {
+      if (blowAt != null && a.alive && Math.abs(p.now + dt - blowAt) < dt / 2) a.takeDamage(1000, k, 'cut', {});
     });
-    if (++since < steps[g % steps.length]) continue;
+    since++;
+    if (early) {
+      if (a.alive && since < early) continue;
+      if (!a.alive) {
+        early = 0;
+        g = -1;
+      }
+    } else if (since < steps[g % steps.length]) continue;
     a.body.frameNo = 0;
-    a.animate(since * DT);
+    a.animate(since * dt);
     since = 0;
-    if (++g === 1) a.body.poseGap = gap0;
+    if (++g === 1) a.body.poseGap = first;
     a.rig.root.updateMatrixWorld(true);
     // (`n`: its step)
     const fr = { n, t: p.now, alive: a.alive, root: a.rig.root.position.clone(), rq: a.rig.root.quaternion.clone(), limbs: limbsOf(a), parts: horsePartsPosed(horse) };
@@ -2341,8 +2354,11 @@ test('the procedural body dead in its throw, its head as drawn out of the ground
 
 // (stage 4.6, step 8 part 5: dead in his throw before he lands, his body
 // out of the dying horse as the living's is: gauge.js horseRule from his
-// leaving the saddle, limbsOf against horsePartsPosed)
-test('dead in his throw as his horse dies under him or as he leaves its saddle (a blow at 0.05, 0.1, 0.117 or 0.15 s; 12, 6 and 3 m/s; flat ground and a 13° slope across; the horse falling either way), posed every step, at 30 fps (two steps a pose) and with uneven frames (after 1, 2, 1 and 3 steps in turn: his poses as he died near enough together, DEAD_NEAR): his body out of the dying horse as it slides and falls, as drawn, as the living\'s is (gauge.js horseRule from his leaving the saddle: apart then, never closer than -1 cm; in it then, no deeper (0.5 cm) and out of it 0.15 s after; in the pose he dies in within 3 cm of that, his root\'s own break as he dies), his far leg carried over its back (SkinnedHuman.deadLegOut); the medium preset (568b0b8: his far leg through its barrel, up to 37 cm past the rule)', { skip: !built && 'dist/characters.js not built' }, async () => {
+// leaving the saddle, limbsOf against horsePartsPosed. Step 8 part 6: a pose
+// 50 ms after the last alone held as any, his legs let go only at a second
+// long one among the two poses before it (SkinnedHuman.fall, DEAD_NEAR); as
+// first made, let go at it, the horse rolled onto his far leg as it fell)
+test('dead in his throw as his horse dies under him or as he leaves its saddle (a blow at 0.05, 0.1, 0.117 or 0.15 s; 12, 6 and 3 m/s; flat ground and a 13° slope across; the horse falling either way), posed every step, at 30 fps (two steps a pose) and with uneven frames (after 1, 2, 1 and 3 steps in turn: his poses near enough together, DEAD_NEAR; a late pose alone held as any, SkinnedHuman.fall): his body out of the dying horse as it slides and falls, as drawn, as the living\'s is (gauge.js horseRule from his leaving the saddle: apart then, never closer than -1 cm; in it then, no deeper (0.5 cm) and out of it 0.15 s after; in the pose he dies in within 3 cm of that, his root\'s own break as he dies), his far leg carried over its back (SkinnedHuman.deadLegOut); the medium preset (568b0b8: his far leg through its barrel, up to 37 cm past the rule)', { skip: !built && 'dist/characters.js not built' }, async () => {
   await loadRealistic();
   seeded(46570, () => {
     warmDeath(46570);
@@ -2443,5 +2459,382 @@ test('the procedural body dead in its throw at 20 fps (three steps a frame, as l
         }
       }
     }
+  });
+});
+
+// (step 8 part 6: a far leg the dying horse lets go falls under its own
+// weight, in the world: against its hip no faster than a limp leg swings
+// down from rest, and not ridden up by his trunk as he dives and rolls. Each
+// run's worst: an ankle's drop against its hip and in the world, cm a 60 Hz
+// frame, and the longest time an ankle is more than 40 cm over his pelvis,
+// s; the worst run of all of each named)
+function fallWorst(all, name, rows) {
+  let hip = 0;
+  let world = 0;
+  let high = 0;
+  for (let j = 1; j < rows.length; j++) {
+    const f = rows[j];
+    const p = rows[j - 1];
+    for (let i = 0; i < f.ankle.length; i++) {
+      world = Math.max(world, (p.ankle[i] - f.ankle[i]) / f.per);
+      hip = Math.max(hip, (p.ankle[i] - p.hip[i] - (f.ankle[i] - f.hip[i])) / f.per);
+    }
+    if (Math.max(...f.ankle) - f.pelvis > 0.4) high += f.per / 60;
+  }
+  for (const [key, v] of [['hip', hip], ['world', world], ['high', high]]) if (!(v <= all[key].v)) all[key] = { v, name };
+}
+
+test('dead in his throw as his horse dies under him or as he leaves its saddle (a blow at 0.05, 0.1, 0.117 or 0.15 s; 12, 6 and 3 m/s; flat ground and a 13° slope across), posed every step, at 30 fps (two steps a pose) and with uneven frames (after 1, 2, 1 and 3 steps in turn): his far leg, carried over the dying horse\'s back (SkinnedHuman.deadLegOut), falls from where the horse last held it no faster than under its own weight, in the world (SkinnedHuman.legFloors, deadLegFall, DEAD_LEG_FALL: a limp leg about a still hip from rest, its ankle 5.2 cm a 60 Hz frame at the most let go level, 9 cm let go upright; and with his body as it falls): from his death on, neither ankle drops against its hip more than 9.5 cm a 60 Hz frame, nor more than 15 cm in the world, nor is more than 40 cm over his pelvis longer than 0.15 s (8567cce: let go at THROWN_DEAD_RATE at once, up to 17.9 and 22.7 cm; step 8 part 6 as first made, its turn on his hip bounded, the leg rode up with his trunk, 0.43 s, up to 70 cm over his pelvis)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46570, () => {
+    warmDeath(46570);
+    const all = { hip: { v: -Infinity }, world: { v: -Infinity }, high: { v: -Infinity } };
+    for (const [label, steps] of [['posed every step', [1]], ['2 steps a pose', [2]], ['1, 2, 1 and 3 steps a pose', [1, 2, 1, 3]]]) {
+      for (const ground of ['flat', 'across']) {
+        for (const speed of [12, 6, 3]) {
+          for (const [blowAt, seed] of [0.05, 0.1, 0.117, 0.15].flatMap((x) => [[x, 46572], [x, 46571]])) {
+            const name = `${label}, ${ground} ${speed} m/s, a blow at ${blowAt}, seed ${seed}`;
+            const { a, frames } = poseThrow(speed, { h: GROUNDS[ground], blowAt, id: 4, seed, gaps: steps });
+            const d = frames.findIndex((fr) => !fr.alive);
+            assert.ok(!a.alive && d >= 0, `${name}: dead`);
+            const rows = frames.slice(d).map((f, j, F) => ({ per: j ? f.n - F[j - 1].n : 1, ankle: [f.foot_l.y, f.foot_r.y], hip: [f.thigh_l.y, f.thigh_r.y], pelvis: f.pelvis.y }));
+            fallWorst(all, name, rows);
+          }
+        }
+      }
+    }
+    assert.ok(all.hip.v <= 0.095, `${all.hip.name}: an ankle dropped ${(all.hip.v * 100).toFixed(1)} cm against its hip in a 60 Hz frame`);
+    assert.ok(all.world.v <= 0.15, `${all.world.name}: an ankle dropped ${(all.world.v * 100).toFixed(1)} cm in a 60 Hz frame`);
+    assert.ok(all.high.v <= 0.15, `${all.high.name}: an ankle more than 40 cm over his pelvis for ${all.high.v.toFixed(3)} s`);
+  });
+});
+
+test('the procedural body dead in its throw as his horse dies under him or as he leaves its saddle (the same blows and grounds, thrown at 12 and 6 m/s): posed every frame at 60 and 40 fps, his far leg carried out of the dying horse (Agent.lowDeadLegOut) falls from where the horse last held it no faster than under its own weight, in the world (Agent.lowLegFall; character.js DEAD_LEG_FALL, fallTurn, freeDrop); at 30 fps and with uneven frames (after 1, 2, 1 and 3 steps of 1/60 s in turn) the horse does not hold it (LOW_DEAD_NEAR) and it falls as posed: from his death on, neither sole drops against its hip more than 9.5 cm a 60 Hz frame, nor more than 15 cm in the world (8567cce: let go at LOW_LEG_RATE at once, up to 11.4 and 18.5 cm)', () => {
+  seeded(46571, () => {
+    const all = { hip: { v: -Infinity }, world: { v: -Infinity }, high: { v: -Infinity } };
+    for (const [fps, steps] of [[60, [1]], [40, [1]], [60, [2]], [60, [1, 2, 1, 3]]]) {
+      const dt = 1 / fps;
+      for (const ground of ['flat', 'across']) {
+        for (const speed of [12, 6]) {
+          for (const [blowAt, seed] of [0.05, 0.1, 0.117, 0.15].flatMap((x) => [[x, 46572], [x, 46571]])) {
+            const name = `lowest, ${fps} fps, ${steps.join(', ')} steps a pose, ${ground} ${speed} m/s, a blow at ${blowAt}, seed ${seed}`;
+            const h = GROUNDS[ground];
+            const { battle, a, k } = thrown(speed, { h, id: 4, seed });
+            // (his poses as far apart before his throw as in it: Agent.poseGap)
+            a.poseGap = (dt * steps.reduce((s, x) => s + x, 0)) / steps.length;
+            const rows = [];
+            let since = 0;
+            let g = 0;
+            for (let n = 0; n < Math.round(1.3 / dt); n++) {
+              const t = (n + 1) * dt;
+              step(battle, dt, () => {
+                if (a.alive && Math.abs(t - blowAt) < dt / 2) a.takeDamage(1000, k, 'cut', {});
+              });
+              if (++since < steps[g % steps.length]) continue;
+              a.animate(since * dt);
+              const per = since * dt * 60;
+              since = 0;
+              g++;
+              a.rig.root.updateMatrixWorld(true);
+              if (a.alive) continue;
+              const legs = [a.rig.legL, a.rig.legR];
+              rows.push({ per, ankle: legs.map((leg) => new THREE.Vector3(0, -0.9, 0).applyMatrix4(leg.matrixWorld).y), hip: legs.map((leg) => new THREE.Vector3().setFromMatrixPosition(leg.matrixWorld).y), pelvis: new THREE.Vector3().setFromMatrixPosition(a.rig.hips.matrixWorld).y });
+            }
+            assert.ok(!a.alive, `${name}: dead`);
+            fallWorst(all, name, rows);
+          }
+        }
+      }
+    }
+    assert.ok(all.hip.v <= 0.095, `${all.hip.name}: a sole dropped ${(all.hip.v * 100).toFixed(1)} cm against its hip in a 60 Hz frame`);
+    assert.ok(all.world.v <= 0.15, `${all.world.name}: a sole dropped ${(all.world.v * 100).toFixed(1)} cm in a 60 Hz frame`);
+  });
+});
+
+// (step 8 part 6: an ankle's and a knee's points on the procedural leg,
+// models.js; consecutive dead poses' points over the ground: a kick, up over
+// 10 cm in a pose and down over 10 cm the next; the worst such (the lesser
+// of the two), its pose and point)
+const KICK_ANKLE = new THREE.Vector3(...LEG_ANKLE);
+const KICK_KNEE = new THREE.Vector3(...LEG_KNEE);
+const KICK_POINTS = ['left ankle', 'left knee', 'right ankle', 'right knee'];
+function worstKick(rows) {
+  let worst = { m: -Infinity };
+  for (let j = 1; j + 1 < rows.length; j++) {
+    for (let i = 0; i < rows[j].y.length; i++) {
+      const up = rows[j].y[i] - rows[j - 1].y[i];
+      const down = rows[j].y[i] - rows[j + 1].y[i];
+      const m = Math.min(up, down);
+      if (m > worst.m) worst = { m, up, down, i, t: rows[j].t };
+    }
+  }
+  return worst;
+}
+const kickSaid = (w) => `${w.name}: ${KICK_POINTS[w.i]} kicked up ${(w.up * 100).toFixed(1)} cm and down ${(w.down * 100).toFixed(1)} cm at ${w.t.toFixed(3)} s`;
+// (the procedural leg's ankles and knees over the ground, a leg's in a row)
+function lowLegOver(a, h) {
+  const y = [];
+  for (const leg of [a.rig.legL, a.rig.legR]) {
+    for (const q of [KICK_ANKLE, KICK_KNEE]) {
+      const v = q.clone().applyMatrix4(leg.matrixWorld);
+      y.push(v.y - h(v.x, v.z));
+    }
+  }
+  return y;
+}
+
+test('the procedural body dead as his horse dies under him or as he leaves its saddle (a blow at 0.017 to 0.117 s; 12, 6 and 3 m/s; flat ground and a 13° slope up, down and across), posed with uneven frames (after 2, 2, 3, 4, 2, 3, 3, 2, 4 and 2 steps in turn) or every step until he dies and farther apart since (those, 2 and 4 steps in turn, every 3rd step: the camera moving off, the frame rate falling): no ankle or knee kicked up over 10 cm in a pose and down over 10 cm the next (his legs held out of the dying horse only with his poses no farther apart than LOW_DEAD_NEAR, and let go for good at the second frame in a row farther apart: Agent.lieRig) (8567cce: held on, a leg turned up a long pose\'s turn and let down the next, up to 26 cm up and 31 down)', () => {
+  seeded(46591, () => {
+    let all = { m: -Infinity };
+    for (const [label, gaps, first] of [
+      ['2, 2, 3, 4, 2, 3, 3, 2, 4 and 2 steps a pose, as far apart before', [2, 2, 3, 4, 2, 3, 3, 2, 4, 2], false],
+      ['every step until he dies, then 2, 2, 3, 4, 2, 3, 3, 2, 4 and 2', [2, 2, 3, 4, 2, 3, 3, 2, 4, 2], true],
+      ['every step until he dies, then 2 and 4 in turn', [2, 4], true],
+      ['every step until he dies, then every 3rd', [3], true],
+    ]) {
+      for (const ground of ['flat', 'up', 'down', 'across']) {
+        for (const speed of [12, 6, 3]) {
+          for (const blowAt of [0.017, 0.033, 0.05, 0.083, 0.117]) {
+            const h = GROUNDS[ground];
+            const { battle, a, k } = thrown(speed, { h, id: 4, seed: 46592 });
+            // (his poses as far apart before his throw as in it, or a step
+            // apart: Agent.poseGap)
+            a.poseGap = first ? DT : (DT * gaps.reduce((s, x) => s + x, 0)) / gaps.length;
+            const rows = [];
+            let since = 0;
+            let g = 0;
+            let need = first ? 1 : gaps[g++];
+            for (let n = 0; n < 60; n++) {
+              const t = (n + 1) * DT;
+              step(battle, DT, () => {
+                if (a.alive && Math.abs(t - blowAt) < DT / 2) a.takeDamage(1000, k, 'cut', {});
+              });
+              if (++since < need) continue;
+              a.animate(since * DT);
+              since = 0;
+              need = a.alive && first ? 1 : gaps[g++ % gaps.length];
+              a.rig.root.updateMatrixWorld(true);
+              if (!a.alive) rows.push({ t, y: lowLegOver(a, h) });
+            }
+            assert.ok(!a.alive, 'dead');
+            const w = worstKick(rows);
+            if (w.m > all.m) all = { ...w, name: `${label}, ${ground} ${speed} m/s, a blow at ${blowAt}` };
+          }
+        }
+      }
+    }
+    assert.ok(all.m <= 0.1, kickSaid(all));
+  });
+});
+
+test('the realistic body dead as his horse dies under him or as he leaves its saddle (a blow at 0.033 to 0.133 s; 12 and 6 m/s; flat ground and a 13° slope up, down and across), posed every step until he dies and farther apart since (every 3rd or every 4th step; 2 and 4 steps in turn: the camera moving off, the frame rate falling): no ankle or knee kicked up over 10 cm in a pose and down over 10 cm the next, over 15 cm at 2 and 4 steps in turn (his legs let go by the dying horse for good at a pose farther apart than DEAD_NEAR[1] with another among the two before it, a leg it held left where it was, as high over the ground, at that pose: SkinnedHuman.fall, legsLeft; at 2 and 4 steps in turn the first long pose held as a late frame alone, a leg the horse carries up in the short pose before it come down with his body in it: up to 13 cm, docs/soldiers-plan.md, step 8 part 6) (8567cce: held on, a leg turned up a long pose\'s turn and moved on or let go the next, up to 41 cm up and 42 down)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46593, () => {
+    warmDeath(46593);
+    for (const [gaps, most] of [[[3], 0.1], [[4], 0.1], [[2, 4], 0.15]]) {
+      let all = { m: -Infinity };
+      for (const ground of ['flat', 'up', 'down', 'across']) {
+        for (const speed of [12, 6]) {
+          for (const blowAt of [0.033, 0.067, 0.1, 0.133]) {
+            const h = GROUNDS[ground];
+            const { a, frames } = poseThrow(speed, { h, blowAt, id: 4, seed: 46594, gaps, gap0: DT });
+            assert.ok(!a.alive, 'dead');
+            const d = frames.findIndex((fr) => !fr.alive);
+            const rows = frames.slice(d).map((fr) => ({ t: fr.t, y: ['foot_l', 'calf_l', 'foot_r', 'calf_r'].map((n) => fr[n].y - h(fr[n].x, fr[n].z)) }));
+            const w = worstKick(rows);
+            if (w.m > all.m) all = { ...w, name: `every step until he dies, then ${gaps.join(' and ')} steps a pose, ${ground} ${speed} m/s, a blow at ${blowAt}` };
+          }
+        }
+      }
+      assert.ok(all.m <= most, kickSaid(all));
+    }
+  });
+});
+
+test('dead as his horse dies under him or as he leaves its saddle (a blow at 0.04 to 0.16 s; 12, 6 and 3 m/s; flat ground and a 13° slope up, down and across), posed every frame at a steady 25 fps (steps of 1/25 s) on both presets, and the procedural body at 30 fps: his legs not held out of the dying horse (DEAD_NEAR[1], LOW_DEAD_NEAR), no ankle or knee kicked up over 10 cm in a pose and down over 10 cm the next (8567cce: held, a leg turned up a whole pose\'s turn and moved on the next, up to 13 cm up and 12 down on the medium preset, 19 and 20 on the lowest at 25 fps)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46595, () => {
+    warmDeath(46595);
+    let all = { m: -Infinity };
+    for (const [standard, fps] of [[true, 25], [false, 25], [false, 30]]) {
+      const dt = 1 / fps;
+      for (const ground of ['flat', 'up', 'down', 'across']) {
+        for (const speed of [12, 6, 3]) {
+          for (const blowAt of [0.04, 0.08, 0.12, 0.16]) {
+            const h = GROUNDS[ground];
+            const { battle, a, k } = thrown(speed, { h, id: 4, seed: 46596, standard });
+            if (a.body) a.body.poseGap = dt;
+            else a.poseGap = dt;
+            const p = a.throwPlan;
+            const rows = [];
+            for (let n = 0; n < Math.round(1.2 * fps); n++) {
+              step(battle, dt, () => {
+                if (a.alive && Math.abs(p.now + dt - blowAt) < dt / 2) a.takeDamage(1000, k, 'cut', {});
+              });
+              if (a.body) a.body.frameNo = 0;
+              a.animate(dt);
+              a.rig.root.updateMatrixWorld(true);
+              if (a.alive) continue;
+              let y;
+              if (a.body) {
+                y = ['foot_l', 'calf_l', 'foot_r', 'calf_r'].map((name) => {
+                  const v = new THREE.Vector3().setFromMatrixPosition(a.body.bones[name].matrixWorld).applyMatrix4(a.body.object.matrixWorld);
+                  return v.y - h(v.x, v.z);
+                });
+              } else y = lowLegOver(a, h);
+              rows.push({ t: (n + 1) * dt, y });
+            }
+            assert.ok(!a.alive, 'dead');
+            const w = worstKick(rows);
+            if (w.m > all.m) all = { ...w, name: `${standard ? 'medium' : 'lowest'} ${fps} fps, ${ground} ${speed} m/s, a blow at ${blowAt}` };
+          }
+        }
+      }
+    }
+    assert.ok(all.m <= 0.1, kickSaid(all));
+  });
+});
+
+test('dead in his throw as his horse dies under him or as he leaves its saddle (a blow at 0.05, 0.1, 0.117 or 0.15 s; 12, 6 and 3 m/s; flat ground and a 13° slope across), posed at an uneven 30 fps (after 4, 4, 4, 5, 4, 4, 3 and 4 steps of 1/120 s in turn: a pose 42 ms after the last now and then): his far leg still carried over the dying horse\'s back, one pose a little late not letting it go (SkinnedHuman.fall, DEAD_NEAR): his body out of the dying horse as the living\'s is (gauge.js horseRule, as at a steady 30 fps), and no ankle or knee kicked up over 10 cm in a pose and down over 10 cm the next; the medium preset (decided far over 35 ms and let go at the first pose farther apart, as step 8 part 6 was first designed: his far leg let into the horse, 26.5 cm into it at 12 m/s on flat ground, a blow at 0.05 s; 568b0b8, through its barrel, 10.6 cm)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46597, () => {
+    warmDeath(46597);
+    const dt = 1 / 120;
+    for (const ground of ['flat', 'across']) {
+      for (const speed of [12, 6, 3]) {
+        for (const [blowAt, seed] of [0.05, 0.1, 0.117, 0.15].flatMap((x) => [[x, 46572], [x, 46571]])) {
+          const name = `${ground} ${speed} m/s, a blow at ${blowAt}, seed ${seed}`;
+          const h = GROUNDS[ground];
+          const { a, p, frames } = poseThrow(speed, { h, blowAt, id: 4, seed, gaps: [4, 4, 4, 5, 4, 4, 3, 4], dt });
+          const d = frames.findIndex((fr) => !fr.alive);
+          assert.ok(!a.alive && d >= 0, `${name}: dead`);
+          let launch = null;
+          const rule = { into: -Infinity, deeper: -Infinity, late: -Infinity };
+          const first = { into: -Infinity, deeper: -Infinity, late: -Infinity };
+          for (let j = 0; j < frames.length; j++) {
+            const t = (frames[j].n + 1) * dt;
+            const fr = frames[j];
+            const gaps = pairGaps(fr.limbs, fr.parts);
+            if (!launch && t >= p.ts - 1e-9) launch = gaps;
+            if (!launch || fr.alive) continue;
+            horseRule(launch, gaps, t - p.ts, j === d ? first : rule);
+          }
+          assert.ok(first.into <= 0.03 && first.deeper <= 0.03, `${name}: as he dies, into the horse ${first.into.toFixed(3)} m, deeper ${first.deeper.toFixed(3)}`);
+          assert.ok(rule.into <= 0 && rule.deeper <= 0 && rule.late <= 0, `${name}: into the horse ${rule.into.toFixed(3)} m, deeper ${rule.deeper.toFixed(3)}, still in ${rule.late.toFixed(3)} 0.15 s after he left the saddle`);
+          const w = worstKick(frames.slice(d).map((fr) => ({ t: fr.t, y: ['foot_l', 'calf_l', 'foot_r', 'calf_r'].map((n) => fr[n].y - h(fr[n].x, fr[n].z)) })));
+          assert.ok(w.m <= 0.1, kickSaid({ ...w, name }));
+        }
+      }
+    }
+  });
+});
+
+// (step 8 part 6, review: a frame late now and then inside the dying horse's
+// hold, as on the weak laptop (2 % of the medium preset's frames take 3
+// refreshes in the player's view; the lowest preset at 59 fps): not letting
+// the legs go)
+test('dead in his throw as his horse dies under him or as he leaves its saddle (a blow at 0.05, 0.1, 0.117 or 0.15 s; 12, 6 and 3 m/s; flat ground and a 13° slope across), posed every step but for one pose in eight 50 ms after the last (after 1, 1, 1, 1, 1, 1, 1 and 3 steps in turn: a late frame): his far leg still carried over the dying horse\'s back through it (SkinnedHuman.fall: a late pose alone held as any), his body out of the dying horse as the living\'s is (gauge.js horseRule), and no ankle or knee kicked up over 10 cm in a pose and down over 10 cm the next; the medium preset (step 8 part 6 as first made, let go at the late pose, the horse rolled onto his far leg as it fell: up to 38 cm into it)', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46598, () => {
+    warmDeath(46598);
+    let all = { m: -Infinity };
+    for (const ground of ['flat', 'across']) {
+      for (const speed of [12, 6, 3]) {
+        for (const [blowAt, seed] of [0.05, 0.1, 0.117, 0.15].flatMap((x) => [[x, 46572], [x, 46571]])) {
+          const name = `${ground} ${speed} m/s, a blow at ${blowAt}, seed ${seed}`;
+          const h = GROUNDS[ground];
+          const { a, p, frames } = poseThrow(speed, { h, blowAt, id: 4, seed, gaps: [1, 1, 1, 1, 1, 1, 1, 3] });
+          const d = frames.findIndex((fr) => !fr.alive);
+          assert.ok(!a.alive && d >= 0, `${name}: dead`);
+          let launch = null;
+          const rule = { into: -Infinity, deeper: -Infinity, late: -Infinity };
+          const first = { into: -Infinity, deeper: -Infinity, late: -Infinity };
+          for (let j = 0; j < frames.length; j++) {
+            const t = (frames[j].n + 1) * DT;
+            const fr = frames[j];
+            const gaps = pairGaps(fr.limbs, fr.parts);
+            if (!launch && t >= p.ts - 1e-9) launch = gaps;
+            if (!launch || fr.alive) continue;
+            horseRule(launch, gaps, t - p.ts, j === d ? first : rule);
+          }
+          assert.ok(first.into <= 0.03 && first.deeper <= 0.03, `${name}: as he dies, into the horse ${first.into.toFixed(3)} m, deeper ${first.deeper.toFixed(3)}`);
+          assert.ok(rule.into <= 0 && rule.deeper <= 0 && rule.late <= 0, `${name}: into the horse ${rule.into.toFixed(3)} m, deeper ${rule.deeper.toFixed(3)}, still in ${rule.late.toFixed(3)} 0.15 s after he left the saddle`);
+          const w = worstKick(frames.slice(d).map((fr) => ({ t: fr.t, y: ['foot_l', 'calf_l', 'foot_r', 'calf_r'].map((n) => fr[n].y - h(fr[n].x, fr[n].z)) })));
+          if (w.m > all.m) all = { ...w, name };
+        }
+      }
+    }
+    assert.ok(all.m <= 0.1, kickSaid(all));
+  });
+});
+
+test('the procedural body dead in its throw as his horse dies under him or as he leaves its saddle (the same blows, speeds and grounds), posed every frame but for one frame in eight 33 ms after the last (a frame dropped at 60 Hz): his legs still carried out of the dying horse through it (Agent.lieRig: a frame a little late alone held as any, the horse\'s push in it no more than in a frame LOW_DEAD_NEAR long), none of him more than 10 cm past the horse rule (gauge.js horseRule) after the pose he dies in (8567cce, held, as here: 9.4 cm; at a steady 60 Hz, 9), and no ankle or knee kicked up over 10 cm in a pose and down over 10 cm the next (step 8 part 6 as first made, let go at the late frame, the horse rolled onto his far leg as it fell: up to 21 cm past the rule; 568b0b8, never held, 14)', () => {
+  seeded(46599, () => {
+    let all = { m: -Infinity };
+    let deep = { m: -Infinity };
+    for (const ground of ['flat', 'across']) {
+      for (const speed of [12, 6, 3]) {
+        for (const [blowAt, seed] of [0.05, 0.1, 0.117, 0.15].flatMap((x) => [[x, 46572], [x, 46571]])) {
+          const name = `lowest ${ground} ${speed} m/s, a blow at ${blowAt}, seed ${seed}`;
+          const h = GROUNDS[ground];
+          const { battle, a, k, h: horse } = thrown(speed, { h, id: 4, seed });
+          const p = a.throwPlan;
+          const steps = [1, 1, 1, 1, 1, 1, 1, 2];
+          a.poseGap = DT;
+          let launch = null;
+          let first = true;
+          let since = 0;
+          let g = 0;
+          const rule = { into: -Infinity, deeper: -Infinity, late: -Infinity };
+          const rows = [];
+          for (let n = 0; n < 78; n++) {
+            const t = (n + 1) * DT;
+            step(battle, DT, () => {
+              if (a.alive && Math.abs(t - blowAt) < DT / 2) a.takeDamage(1000, k, 'cut', {});
+            });
+            if (++since < steps[g % steps.length]) continue;
+            a.animate(since * DT);
+            since = 0;
+            g++;
+            a.rig.root.updateMatrixWorld(true);
+            const gaps = pairGaps(limbsOf(a), horsePartsPosed(horse));
+            if (!launch && t >= p.ts - 1e-9) launch = gaps;
+            if (a.alive) continue;
+            rows.push({ t, y: lowLegOver(a, h) });
+            if (!launch) continue;
+            if (first) first = false;
+            else horseRule(launch, gaps, t - p.ts, rule);
+          }
+          assert.ok(!a.alive, `${name}: dead`);
+          const m = Math.max(rule.into, rule.deeper, rule.late);
+          if (m > deep.m) deep = { m, name, rule };
+          const w = worstKick(rows);
+          if (w.m > all.m) all = { ...w, name };
+        }
+      }
+    }
+    assert.ok(deep.m <= 0.1, `${deep.name}: into the horse ${deep.rule.into.toFixed(3)} m, deeper ${deep.rule.deeper.toFixed(3)}, still in ${deep.rule.late.toFixed(3)}`);
+    assert.ok(all.m <= 0.1, kickSaid(all));
+  });
+});
+
+test('dead in his throw as his horse dies under him or as he leaves its saddle (a blow at 0.033 to 0.133 s; 12 and 6 m/s; flat ground and a 13° slope up, down and across), posed every frame until he dies (every 2nd step of 1/120 s) and then 42 ms apart (every 5th): his legs let go by the dying horse at the second pose so late (SkinnedHuman.fall), a leg it held left where it was, as high over the ground, then (legsLeft), no ankle or knee kicked up over 10 cm in a pose and down over 10 cm the next; the medium preset', { skip: !built && 'dist/characters.js not built' }, async () => {
+  await loadRealistic();
+  seeded(46600, () => {
+    warmDeath(46600);
+    let all = { m: -Infinity };
+    for (const ground of ['flat', 'up', 'down', 'across']) {
+      for (const speed of [12, 6]) {
+        for (const blowAt of [0.033, 0.067, 0.1, 0.133]) {
+          const h = GROUNDS[ground];
+          const { a, frames } = poseThrow(speed, { h, blowAt, id: 4, seed: 46601, gaps: [5], gap0: 1 / 60, dt: 1 / 120 });
+          assert.ok(!a.alive, 'dead');
+          const d = frames.findIndex((fr) => !fr.alive);
+          const w = worstKick(frames.slice(d).map((fr) => ({ t: fr.t, y: ['foot_l', 'calf_l', 'foot_r', 'calf_r'].map((n) => fr[n].y - h(fr[n].x, fr[n].z)) })));
+          if (w.m > all.m) all = { ...w, name: `every frame until he dies, then 42 ms apart, ${ground} ${speed} m/s, a blow at ${blowAt}` };
+        }
+      }
+    }
+    assert.ok(all.m <= 0.1, kickSaid(all));
   });
 });

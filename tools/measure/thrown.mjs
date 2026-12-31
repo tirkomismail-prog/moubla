@@ -114,6 +114,31 @@
 // the ground from his leaving the saddle until the horse lets them go
 // against as he left it (liveFootRiseCm: the living throw's far leg over
 // the horse's back, to set the dead one's against).
+// Dead in his throw (step 8 part 6), killed in his first step too: his
+// ankles' fastest drop in a 60 Hz frame from his death on, in the world
+// (deadAnkleDropCm: his body's own fall in it) and against their hips
+// (deadAnkleHipDropCm: a limp leg falls 5.2 to 9 cm a frame at the most,
+// character.js DEAD_LEG_FALL), that drop's speed-up from pose to pose
+// (deadAnkleHipJerkCm, his body's turn in it), and his ankles and knees up
+// over 10 cm in a pose and down over 10 cm the next (deadAnkleKicks,
+// deadKneeKicks; the worst, the lesser of the two: …KickCm); the procedural
+// body's ankle its sole here (LOW_LEG[1]), its knee LOW_LEG[0]. And his legs'
+// bones turning back from one pose to the next, both turns over 0.1 rad
+// (deadLegFlicks: their count; a flick, 3 and more a death, look.mjs's
+// rule), against the dying horse's hold of his legs (SkinnedHuman.deadLegOut,
+// Agent.lowDeadLegOut: DEAD_NEAR[1], LOW_DEAD_NEAR). --gap0 S: his body
+// posed every S s while he lives and in the step he dies in (and his poses
+// that far apart before his throw), the cadence asked (--pace, --gaps, its
+// gaps from the first) only from that pose on: a body posed every frame near
+// the camera as he dies (--gap0 0.0166667) whose poses then come farther
+// apart (the camera moving off, the frame rate falling) (step 8 part 6, as
+// first made: only his poses' time apart before his throw set so, posed at
+// the cadence asked while he lived, its smoothed gap (poseGap) drifting to
+// it before he died: a third or so of these deaths decided near). Step 8
+// part 6's review also sweeps a late frame now and then inside the dying
+// horse's hold (--gaps 1,1,1,1,1,1,1,3 on the medium preset, a 50 ms pose in
+// eight; 1,1,1,1,1,1,1,2 and 3 on the lowest) and uneven 30 and 40 fps
+// (--hz 120 --gaps 4,4,4,5,4,4,3,4; 3,3,3,4,3,3,2,3).
 // --corner (step 8b): in place of these, horses killed riding into the
 // map's corner (the last way left, falls.js cutThrow: no way of the throw
 // on ground he could walk on all the way) and straight at its edge, 0.05 to
@@ -122,7 +147,7 @@
 // ground, cm: deadThighCm) and how far past the walkable limit he ends
 // (endPastM), with the rest.
 //
-//   node tools/measure/thrown.mjs [--low] [--out FILE] [--seed N] [--root DIR] [--only i,j] [--grid | --kgrid [--sweep]] [--hz N] [--pace N | --gaps a,b,...]
+//   node tools/measure/thrown.mjs [--low] [--out FILE] [--seed N] [--root DIR] [--only i,j] [--grid | --kgrid [--sweep]] [--hz N] [--pace N | --gaps a,b,...] [--gap0 S]
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -423,6 +448,19 @@ function bone(a, name, out = v3()) {
   return out.fromArray([0, -0.9, 0]).applyMatrix4(leg.matrixWorld);
 }
 const POINTS = ['head', 'pelvis', 'hand_l', 'hand_r', 'foot_l', 'foot_r'];
+// (his legs' bones, a leg's in a row: the realistic thigh, calf and foot;
+// the procedural legs: deadLegFlicks)
+const LEG_BONES_MED = ['thigh_l', 'calf_l', 'foot_l', 'thigh_r', 'calf_r', 'foot_r'];
+const legBones = (a) => (a.body ? LEG_BONES_MED.map((n) => a.body.bones[n]) : [a.rig.legL, a.rig.legR]);
+// (a turn from q0 to q1, as a rotation vector (its axis times its angle),
+// into `out`)
+const TQ = [new THREE.Quaternion(), new THREE.Quaternion()];
+function turnVec(q0, q1, out) {
+  const q = TQ[0].copy(q1).multiply(TQ[1].copy(q0).invert());
+  if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+  const sn = Math.hypot(q.x, q.y, q.z);
+  return out.set(q.x, q.y, q.z).multiplyScalar(sn > 1e-12 ? (2 * Math.atan2(sn, q.w)) / sn : 0);
+}
 const TURNERS_MED = ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'head', 'thigh_l', 'calf_l', 'foot_l', 'thigh_r', 'calf_r', 'foot_r', 'upperarm_l', 'lowerarm_l', 'upperarm_r', 'lowerarm_r'];
 function turners(a) {
   if (a.body) return TURNERS_MED.map((n) => a.body.bones[n]);
@@ -441,6 +479,7 @@ const DT = 1 / (Number(arg('hz')) || 60);
 const FRAMES = Math.round(2.2 / DT);
 const PACE = Number(arg('pace')) || 1;
 const GAPS = arg('gaps') ? arg('gaps').split(',').map(Number) : null;
+const GAP0 = arg('gap0') ? Number(arg('gap0')) : 0;
 const mean = (xs) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null);
 const r3 = (x) => (x == null || !Number.isFinite(x) ? x ?? null : +x.toFixed(3));
 // (the way a horse's root points about the upright: its forward along the
@@ -727,6 +766,67 @@ function partTwo(a, c, tp, frames, out, h, place, deadTurn) {
   const at = (t) => frames.reduce((x, y) => (Math.abs(y.t - t) < Math.abs(x.t - t) ? y : x));
   // ---- dead in the throw: every death
   const d = frames.findIndex((f) => !f.alive);
+  // (step 8 part 6: from his death on, his ankles' fastest drop in a 60 Hz
+  // frame, in the world (deadAnkleDropCm, his body's own fall in it) and
+  // against their hips (deadAnkleHipDropCm: a limp leg swinging down about
+  // a still hip under its own weight, 5.2 cm a frame at the most let go
+  // level, 9 let go upright, character.js DEAD_LEG_FALL); that drop's
+  // speed-up from one pose to the next, cm a 60 Hz frame each frame
+  // (deadAnkleHipJerkCm: 1.5 g at the ankle is 0.41, his body's turn adds
+  // to it); his ankles and knees kicked up over 10 cm over the ground in a
+  // pose and down over 10 cm the next (deadAnkleKicks, deadKneeKicks; the
+  // worst, the lesser of the two, cm); killed in his first step too)
+  if (d >= 0) {
+    let drop = 0;
+    let hip = 0;
+    let jerk = 0;
+    const kick = [0, 0, 0, 0];
+    for (let i = 0; i < 2; i++) {
+      let v0 = NaN;
+      let t0 = 0;
+      for (let j = d + 1; j < frames.length; j++) {
+        const f = frames[j];
+        const p = frames[j - 1];
+        const dt = f.t - p.t;
+        drop = Math.max(drop, (p.ankle[i].y - f.ankle[i].y) / (dt * 60));
+        const v = (p.ankle[i].y - p.hip[i].y - (f.ankle[i].y - f.hip[i].y)) / (dt * 60);
+        hip = Math.max(hip, v);
+        if (v0 === v0) jerk = Math.max(jerk, (v - v0) / ((dt + t0) * 30));
+        v0 = v;
+        t0 = dt;
+        if (j + 1 >= frames.length) continue;
+        const n = frames[j + 1];
+        for (let o = 0; o < 2; o++) {
+          const pt = o ? 'knee' : 'ankle';
+          const up = gy(f[pt][i]) - gy(p[pt][i]);
+          const down = gy(f[pt][i]) - gy(n[pt][i]);
+          if (up > 0.1 && down > 0.1) kick[2 * o]++;
+          kick[2 * o + 1] = Math.max(kick[2 * o + 1], Math.min(up, down));
+        }
+      }
+    }
+    X.deadAnkleDropCm = r3(drop * 100);
+    X.deadAnkleHipDropCm = r3(hip * 100);
+    X.deadAnkleHipJerkCm = r3(jerk * 100);
+    X.deadAnkleKicks = kick[0];
+    X.deadAnkleKickCm = r3(kick[1] * 100);
+    X.deadKneeKicks = kick[2];
+    X.deadKneeKickCm = r3(kick[3] * 100);
+    // (his legs' bones turning back from one pose to the next, both turns
+    // over 0.1 rad against each other: a big reversal, look.mjs's; their
+    // count from his death on (deadLegFlicks; a flick, 3 and more a death))
+    let flicks = 0;
+    const w0 = frames[d].legQ.map(() => new THREE.Vector3());
+    const w1 = new THREE.Vector3();
+    for (let j = d + 1; j < frames.length; j++) {
+      for (let b = 0; b < w0.length; b++) {
+        turnVec(frames[j - 1].legQ[b], frames[j].legQ[b], w1);
+        if (j > d + 1 && w1.length() > 0.1 && w0[b].length() > 0.1 && w1.dot(w0[b]) < 0) flicks++;
+        w0[b].copy(w1);
+      }
+    }
+    X.deadLegFlicks = flicks;
+  }
   if (d >= 1 && tp) {
     const ref = frames[d - 1];
     X.diedT = r3(ref.t);
@@ -1185,8 +1285,10 @@ function runCase(c) {
   // (his poses as far apart before his throw as in it, as a battle posing
   // him so all along has them (character.js poseGap, Agent.poseGap: his
   // fall's near or far, DEAD_NEAR); the frames ridden above are posed every
-  // step, for the jumps measured against them)
-  const gap0 = DT * (GAPS ? GAPS.reduce((s, x) => s + x, 0) / GAPS.length : PACE);
+  // step, for the jumps measured against them. --gap0 S: S s apart instead,
+  // as a body posed every frame near the camera whose poses then come
+  // farther apart, and posed so until he dies: GAP0)
+  const gap0 = GAP0 || DT * (GAPS ? GAPS.reduce((s, x) => s + x, 0) / GAPS.length : PACE);
   if (a.body) a.body.poseGap = gap0;
   else a.poseGap = gap0;
   const k = man({ team: 1, x: a.pos.x + lx * 1.5, z: a.pos.z + lz * 1.5, loadout: { weapons: ['sword_fine'], shield: null, armor: 'padded', helmet: null } }, 400000 + c.i);
@@ -1299,6 +1401,10 @@ function runCase(c) {
   // (--gaps: the steps since his last pose, and the gap's turn)
   let since = 0;
   let gap = 0;
+  // (--gap0: posed every gap0 s while he lives and in the step he dies in,
+  // the cadence asked from that pose on, its gaps from the first)
+  const step0 = GAP0 ? Math.max(1, Math.round(GAP0 / DT)) : 0;
+  let early = step0 > 0;
   for (let f = 0; f < FRAMES; f++) {
     battle.time += DT;
     battle.rebuildGrid();
@@ -1348,7 +1454,13 @@ function runCase(c) {
     if (a.alive && busyUntil == null && !a.busy()) busyUntil = t;
     if (!a.alive && diedAt == null) diedAt = t;
     since++;
-    if (GAPS ? since < GAPS[gap % GAPS.length] : (f + 1) % PACE) continue;
+    if (early) {
+      if (a.alive && since < step0) continue;
+      if (!a.alive) {
+        early = false;
+        gap = -1;
+      }
+    } else if (GAPS ? since < GAPS[gap % GAPS.length] : step0 ? since < PACE : (f + 1) % PACE) continue;
     const pdt = since * DT;
     since = 0;
     gap++;
@@ -1373,6 +1485,8 @@ function runCase(c) {
     fr.itemQ = [a.weaponMesh, a.activeShield && a.activeShield() ? a.shieldMesh : null].map((m) => (m && m.parent ? m.getWorldQuaternion(new THREE.Quaternion()) : null));
     if (a.body) for (const n of ['lowerarm_l', 'lowerarm_r']) fr[n] = bone(a, n);
     fr.limbs = G.limbsOf(a);
+    // (his legs' bones' turns, for flicks: partTwo, deadLegFlicks)
+    fr.legQ = legBones(a).map((o) => o.quaternion.clone());
     bodyPoints(a, fr);
     // (the procedural head as drawn, and with each helmet: gauge.js drawnHead)
     if (!a.body && !a.alive) fr.dh = G.drawnHead(a, ground.f, HEAD_LOOKS);
@@ -2252,6 +2366,19 @@ function partThreeSummary() {
       horseDeadBreachMaxCm: mx((r) => (r.horseDeadWorst && r.horseDeadWorst.b > 0 ? r.horseDeadWorst.b * 100 : null)),
       footRiseOffHorseMaxCm: mx((r) => r.x && r.x.deadFootRiseOffHorseCm),
       footRiseOffHorseOver5: n((r) => r.x && r.x.deadFootRiseOffHorseCm > 5),
+      // (step 8 part 6: the dead ankles' drop a 60 Hz frame, in the world and
+      // against the hip, and its speed-up; kicks of the ankles and knees)
+      ankleDropMaxCm: mx((r) => r.x && r.x.deadAnkleDropCm),
+      ankleDropOver15: n((r) => r.x && r.x.deadAnkleDropCm > 15),
+      ankleHipDropMaxCm: mx((r) => r.x && r.x.deadAnkleHipDropCm),
+      ankleHipDropOver9: n((r) => r.x && r.x.deadAnkleHipDropCm > 9),
+      ankleHipJerkMaxCm: mx((r) => r.x && r.x.deadAnkleHipJerkCm),
+      ankleKicks: n((r) => r.x && r.x.deadAnkleKicks > 0),
+      ankleKickMaxCm: mx((r) => r.x && r.x.deadAnkleKickCm),
+      kneeKicks: n((r) => r.x && r.x.deadKneeKicks > 0),
+      kneeKickMaxCm: mx((r) => r.x && r.x.deadKneeKickCm),
+      // (and his legs flicking: 3 and more big reversals)
+      legFlicks: n((r) => r.x && r.x.deadLegFlicks >= 3),
     };
   }
   return by;
@@ -2271,6 +2398,16 @@ function partTwoSummary() {
     deadFootRiseOver5: count((x) => x.deadFootRiseCm > 5),
     deadFootRiseOffHorseCm: spread(xv((x) => x.deadFootRiseOffHorseCm)),
     deadFootRiseOffHorseOver5: count((x) => x.deadFootRiseOffHorseCm > 5),
+    deadAnkleDropCm: spread(xv((x) => x.deadAnkleDropCm)),
+    deadAnkleDropOver15: count((x) => x.deadAnkleDropCm > 15),
+    deadAnkleHipDropCm: spread(xv((x) => x.deadAnkleHipDropCm)),
+    deadAnkleHipDropOver9: count((x) => x.deadAnkleHipDropCm > 9),
+    deadAnkleKicks: count((x) => x.deadAnkleKicks > 0),
+    deadAnkleKickCm: spread(xv((x) => x.deadAnkleKickCm)),
+    deadKneeKicks: count((x) => x.deadKneeKicks > 0),
+    deadKneeKickCm: spread(xv((x) => x.deadKneeKickCm)),
+    deadLegFlicks: spread(xv((x) => x.deadLegFlicks)),
+    deadLegFlickOver3: count((x) => x.deadLegFlicks >= 3),
     deadFootReboundCm: spread(xv((x) => x.deadFootReboundCm)),
     deadFootReboundOver1: count((x) => x.deadFootReboundCm > 1),
     deadFootOverPelvisCm: spread(xv((x) => x.deadFootOverPelvisCm)),
